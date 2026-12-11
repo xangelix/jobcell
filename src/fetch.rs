@@ -39,7 +39,7 @@ pub fn client(allow_private: bool) -> reqwest::Client {
         .dns_resolver(Arc::new(GuardedResolver { allow_private }))
         .redirect(redirects)
         .connect_timeout(Duration::from_secs(30))
-        .user_agent(concat!("capstan/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("jobcell/", env!("CARGO_PKG_VERSION")))
         .build()
         .expect("static reqwest config")
 }

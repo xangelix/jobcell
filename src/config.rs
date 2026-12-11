@@ -140,7 +140,7 @@ impl Config {
             s3_public_endpoint: var("S3_PUBLIC_ENDPOINT").unwrap_or_else(|| s3_endpoint.clone()),
             s3_endpoint,
             s3_region: var("S3_REGION").unwrap_or_else(|| "us-east-1".into()),
-            s3_bucket: var("S3_BUCKET").unwrap_or_else(|| "capstan".into()),
+            s3_bucket: var("S3_BUCKET").unwrap_or_else(|| "jobcell".into()),
             s3_access_key: req("S3_ACCESS_KEY")?,
             s3_secret_key: req("S3_SECRET_KEY")?,
 

@@ -15,7 +15,7 @@ fn main() -> std::io::Result<()> {
     match std::env::args().nth(1).as_deref() {
         Some("healthcheck") => std::process::exit(healthcheck()),
         Some("--version" | "version") => {
-            println!("capstan {}", env!("CARGO_PKG_VERSION"));
+            println!("jobcell {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
         _ => {}
@@ -94,7 +94,7 @@ fn healthcheck() -> i32 {
 }
 
 /// `ntex::main` builds the ntex system (with SIGINT/SIGTERM handling) around this.
-#[ntex::main(name = "capstan", signals = true)]
+#[ntex::main(name = "jobcell", signals = true)]
 async fn serve(listen: String) -> std::io::Result<()> {
     http::serve(&listen).await
 }

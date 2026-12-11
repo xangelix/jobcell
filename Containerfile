@@ -9,9 +9,9 @@ COPY src ./src
 COPY examples ./examples
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked --bin capstan --example example-job \
+    cargo build --release --locked --bin jobcell --example example-job \
  && mkdir -p /out/bin /out/scratch \
- && cp target/release/capstan target/release/examples/example-job /out/bin/
+ && cp target/release/jobcell target/release/examples/example-job /out/bin/
 
 # glibc + libgcc + CA certs, no shell or package manager. Runs as uid 65532.
 FROM gcr.io/distroless/cc-debian13:nonroot
@@ -23,5 +23,5 @@ ENV LISTEN_ADDR=0.0.0.0:8080 \
     SCRATCH_DIR=/scratch \
     JOB_COMMAND=/usr/local/bin/example-job
 EXPOSE 8080
-# Healthcheck: `capstan healthcheck` (see compose.yml; OCI images carry none).
-ENTRYPOINT ["/usr/local/bin/capstan"]
+# Healthcheck: `jobcell healthcheck` (see compose.yml; OCI images carry none).
+ENTRYPOINT ["/usr/local/bin/jobcell"]

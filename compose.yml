@@ -1,4 +1,4 @@
-name: capstan
+name: jobcell
 
 services:
   rustfs:
@@ -28,7 +28,7 @@ services:
       retries: 6
       start_period: 20s
 
-  capstan:
+  jobcell:
     build:
       context: .
       dockerfile: Containerfile
@@ -46,7 +46,7 @@ services:
       # Host+port the *client* uses to reach rustfs. It is baked into (and signed
       # in) every presigned URL, so it can't be rewritten by a proxy afterwards.
       S3_PUBLIC_ENDPOINT: ${S3_PUBLIC_ENDPOINT:-http://localhost:9000}
-      S3_BUCKET: capstan
+      S3_BUCKET: jobcell
       S3_ACCESS_KEY: ${RUSTFS_ACCESS_KEY}
       S3_SECRET_KEY: ${RUSTFS_SECRET_KEY}
       MAX_CONCURRENT_JOBS: ${MAX_CONCURRENT_JOBS:-2}
@@ -63,7 +63,7 @@ services:
     stop_grace_period: 30s
     healthcheck:
       # Distroless image: no curl, so the binary checks itself.
-      test: ["CMD", "/usr/local/bin/capstan", "healthcheck"]
+      test: ["CMD", "/usr/local/bin/jobcell", "healthcheck"]
       interval: 15s
       timeout: 5s
       retries: 3
@@ -74,6 +74,6 @@ volumes:
   # storage sized for your largest concurrent jobs. To pin it to a disk:
   #   scratch:
   #     driver: local
-  #     driver_opts: { type: none, o: bind, device: /mnt/fast-disk/capstan-scratch }
+  #     driver_opts: { type: none, o: bind, device: /mnt/fast-disk/jobcell-scratch }
   # (and `chown 65532:65532` that directory: the image runs as distroless "nonroot").
   scratch:

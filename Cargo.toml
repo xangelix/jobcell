@@ -1,10 +1,10 @@
 [package]
-name = "capstan"
+name = "jobcell"
 version = "0.1.0"
 edition = "2024"
 description = "A small job server whose only state is an S3 bucket"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/xangelix/capstan"
+repository = "https://github.com/xangelix/jobcell"
 
 [dependencies]
 # SHA-256 and HMAC (SigV4 signing, key hashing), and rustls' crypto provider.

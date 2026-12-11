@@ -1,7 +1,7 @@
 //! Demo job (the default `JOB_COMMAND`). It's written in Rust because the
 //! runtime image is distroless and has no shell.
 //!
-//! Contract with capstan:
+//! Contract with jobcell:
 //!   cwd / $JOB_WORK_DIR  scratch dir on the block-storage volume (deleted afterwards)
 //!   $JOB_PARAMS          path to params.json (the "params" from POST /jobs)
 //!   $JOB_INPUT_DIR       the submitted "inputs", fetched before the job starts
@@ -28,7 +28,7 @@ use std::time::Duration;
 use aws_lc_rs::digest::{Context, SHA256, digest};
 
 fn env(name: &str) -> Result<String, String> {
-    std::env::var(name).map_err(|_| format!("{name} not set (run me via capstan)"))
+    std::env::var(name).map_err(|_| format!("{name} not set (run me via jobcell)"))
 }
 
 fn num(params: &serde_json::Value, key: &str, default: u64) -> Result<u64, String> {

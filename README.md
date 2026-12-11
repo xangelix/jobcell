@@ -1,11 +1,11 @@
-# capstan
+# jobcell
 
-capstan is a small job server (ntex, ~2.5k lines of Rust including comments). It runs long, IO-heavy jobs on local block storage, uploads the results to RustFS (or any S3, through a small built-in SigV4 client), and gives the caller presigned download URLs. There is no database: the bucket holds all persistent state.
+jobcell is a small job server (ntex, ~2.5k lines of Rust including comments). It runs long, IO-heavy jobs on local block storage, uploads the results to RustFS (or any S3, through a small built-in SigV4 client), and gives the caller presigned download URLs. There is no database: the bucket holds all persistent state.
 
-It knows nothing about what a job does. A job is a command with a file contract (params and input files in, output files out), so one capstan image plus one job command makes one service: see [Building a job image](#building-a-job-image).
+It knows nothing about what a job does. A job is a command with a file contract (params and input files in, output files out), so one jobcell image plus one job command makes one service: see [Building a job image](#building-a-job-image).
 
 ```
-client ──POST /jobs──────▶ capstan ──fetch inputs──▶ $JOB_INPUT_DIR
+client ──POST /jobs──────▶ jobcell ──fetch inputs──▶ $JOB_INPUT_DIR
        ◀─202 {id}───────      │──spawn──▶ $JOB_COMMAND (cwd on /scratch volume)
                               │                      │ writes files to $JOB_OUTPUT_DIR
        ──GET /jobs/{id}?wait=60 (long-poll)          ▼
@@ -24,7 +24,7 @@ curl -s -H "Authorization: Bearer $KEY" -d '{"params":{"size_mb":100,"files":3,"
 # {"id":"default.7c0f…","state":"queued","queue_position":1,…}
 
 curl -s -H "Authorization: Bearer $KEY" "localhost:8080/jobs/default.7c0f…?wait=60"
-# {"state":"succeeded","files":[{"name":"result-1.bin","size":104857600,"url":"http://localhost:9000/capstan/jobs/default/alice/default.7c0f…/files/result-1.bin?X-Amz-…"}],
+# {"state":"succeeded","files":[{"name":"result-1.bin","size":104857600,"url":"http://localhost:9000/jobcell/jobs/default/alice/default.7c0f…/files/result-1.bin?X-Amz-…"}],
 #  "log_url":"…","expires_at":…,"urls_expire_at":…}
 ```
 
@@ -45,7 +45,7 @@ States: `queued → running → uploading → succeeded | failed`. A cancelled j
 
 Job ids are `{instance}.{uuid}`: any id says which instance owns it (see [Several instances](#several-instances)).
 
-**Inputs.** Each input is fetched (`GET`, following redirects) into `$JOB_INPUT_DIR/{name}` when the job starts, before the command runs, and fetched again if the job is re-run after a restart. Typically the URLs are presigned links into the caller's own bucket, so capstan never holds the caller's credentials. Names match `[A-Za-z0-9._-]` and don't start with a dot. A `4xx` fails the job at once (an expired link, a missing object); network errors, `5xx` and `429` are retried. URLs are never returned by the API, and query strings (where presigned signatures live) are stripped from logs and errors. By default, URLs that are or resolve to loopback, private, link-local and other non-public addresses are refused, so a tenant can't make the server fetch from its own network; set `INPUT_ALLOW_PRIVATE=true` when inputs live on a private object store.
+**Inputs.** Each input is fetched (`GET`, following redirects) into `$JOB_INPUT_DIR/{name}` when the job starts, before the command runs, and fetched again if the job is re-run after a restart. Typically the URLs are presigned links into the caller's own bucket, so jobcell never holds the caller's credentials. Names match `[A-Za-z0-9._-]` and don't start with a dot. A `4xx` fails the job at once (an expired link, a missing object); network errors, `5xx` and `429` are retried. URLs are never returned by the API, and query strings (where presigned signatures live) are stripped from logs and errors. By default, URLs that are or resolve to loopback, private, link-local and other non-public addresses are refused, so a tenant can't make the server fetch from its own network; set `INPUT_ALLOW_PRIVATE=true` when inputs live on a private object store.
 
 **Outputs.** By default every file the job writes is kept in the server's bucket and served through presigned `files[].url`. A declared output is delivered instead: when the job succeeds, `$JOB_OUTPUT_DIR/{name}` is uploaded with one `PUT` to its URL (typically presigned into the caller's bucket, at most 5 GiB) and listed under `delivered` (name and size) rather than `files`. A declared output the job didn't write fails the job. Output URLs follow the same rules as input URLs: same name charset, never returned by the API, non-public addresses refused unless `INPUT_ALLOW_PRIVATE=true`. So a job can read from and write to the caller's storage while the server never holds the caller's credentials.
 
@@ -98,29 +98,29 @@ For debugging, `gcr.io/distroless/cc-debian13:debug-nonroot` adds a busybox shel
 
 ## Building a job image
 
-capstan stays generic; a job image wires it to one command in its own Containerfile: build capstan from this repo, add the job command, and set `JOB_COMMAND` (and `JOB_MODE`):
+jobcell stays generic; a job image wires it to one command in its own Containerfile: build jobcell from this repo, add the job command, and set `JOB_COMMAND` (and `JOB_MODE`):
 
 ```dockerfile
-FROM docker.io/library/rust:1-trixie AS capstan
-RUN git clone --depth 1 https://github.com/xangelix/capstan /src && \
-    cd /src && cargo build --release --locked --bin capstan
+FROM docker.io/library/rust:1-trixie AS jobcell
+RUN git clone --depth 1 https://github.com/xangelix/jobcell /src && \
+    cd /src && cargo build --release --locked --bin jobcell
 
 FROM docker.io/library/debian:trixie-slim
-COPY --from=capstan /src/target/release/capstan /usr/local/bin/capstan
+COPY --from=jobcell /src/target/release/jobcell /usr/local/bin/jobcell
 COPY --from=build /out/my-job /usr/local/bin/my-job          # your command
 RUN mkdir /scratch && chown 65532:65532 /scratch
 USER 65532:65532
 ENV JOB_COMMAND=/usr/local/bin/my-job JOB_MODE=worker LISTEN_ADDR=0.0.0.0:8080 SCRATCH_DIR=/scratch
-HEALTHCHECK CMD ["/usr/local/bin/capstan", "healthcheck"]
-ENTRYPOINT ["/usr/local/bin/capstan"]
+HEALTHCHECK CMD ["/usr/local/bin/jobcell", "healthcheck"]
+ENTRYPOINT ["/usr/local/bin/jobcell"]
 ```
 
-The capstan binary needs only glibc and libgcc. The job command gets the server's environment minus its secrets, so job-specific settings (model paths, devices) are plain env vars on the container. `capstan --version` makes a cheap smoke test.
+The jobcell binary needs only glibc and libgcc. The job command gets the server's environment minus its secrets, so job-specific settings (model paths, devices) are plain env vars on the container. `jobcell --version` makes a cheap smoke test.
 
 ## How the state works without a database
 
 ```
-capstan bucket
+jobcell bucket
 ├── jobs/{instance}/{tenant}/{job id}/
 │   ├── manifest.json     job state, rewritten on every transition
 │   ├── job.log
@@ -146,7 +146,7 @@ capstan bucket
 | `S3_ENDPOINT` | required | Internal address, e.g. `http://rustfs:9000`. |
 | `S3_PUBLIC_ENDPOINT` | `S3_ENDPOINT` | Address clients use; it is signed into the URLs. |
 | `S3_ACCESS_KEY` / `S3_SECRET_KEY` | required | |
-| `S3_BUCKET` / `S3_REGION` | `capstan` / `us-east-1` | |
+| `S3_BUCKET` / `S3_REGION` | `jobcell` / `us-east-1` | |
 | `JOB_COMMAND` | required | Executable to run per job (or as each persistent worker). |
 | `JOB_MODE` | `oneshot` | `oneshot`: one process per job. `worker`: persistent workers (see above). |
 | `WORKER_READY_TIMEOUT_SECS` | `1800` | Worker mode: how long a worker may take to report ready. |
@@ -190,7 +190,7 @@ Clients route: keep the list of instance URLs, ask each `GET /status` for free c
 - **No takeover of a dead instance's jobs.** The key layout is ready for it: an instance could write a heartbeat object, and a peer could adopt a stale instance's unfinished jobs by rewriting their manifests with a conditional PUT (`If-Match` on the ETag), which R2, S3 and RustFS (1.0.7, tested) all enforce atomically.
 - `GET /jobs` and the janitor `GET` every manifest. That's fine up to thousands of jobs; past that, encode expiry into the key or keep an index.
 - No end-to-end checksum is stored with results. If you need one, have the job write a `SHA256SUMS` file (the example job logs checksums).
-- In production, give capstan a RustFS IAM user limited to its bucket instead of the root credentials, and put TLS in front of both ports.
+- In production, give jobcell a RustFS IAM user limited to its bucket instead of the root credentials, and put TLS in front of both ports.
 
 ## License
 
