@@ -1213,6 +1213,12 @@ impl Engine {
                 Err(e) => Outcome::Failed(e),
             },
             _ = cancelled(cancel) => return Outcome::Cancelled,
+            // The upload phase has a deadline of its own, so no store (a
+            // tenant's, slow on purpose) keeps the slot past it.
+            _ = tokio::time::sleep(self.cfg.upload_timeout) => Outcome::Failed(format!(
+                "uploading timed out after {}s (UPLOAD_TIMEOUT_SECS)",
+                self.cfg.upload_timeout.as_secs()
+            )),
         };
         self.with_log(id, &paths.log, outcome).await
     }

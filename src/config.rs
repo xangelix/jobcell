@@ -48,6 +48,10 @@ pub struct Config {
     pub max_queued_jobs: usize,
     pub max_attempts: u32,
     pub job_timeout: Duration,
+    /// The upload phase's own deadline (results, logs aside, and declared
+    /// outputs), after the command: `UPLOAD_TIMEOUT_SECS`, by default
+    /// `JOB_TIMEOUT_SECS`.
+    pub upload_timeout: Duration,
     pub max_params_bytes: usize,
 
     /// Inputs per job (`inputs` on submit), each fetched by URL before the job runs.
@@ -310,6 +314,7 @@ impl Config {
     pub fn from_env() -> Result<Self, String> {
         let s3_endpoint = req("S3_ENDPOINT")?;
         let result_ttl = Duration::from_secs(num("RESULT_TTL_SECS", 3 * 24 * 3600)?);
+        let job_timeout = num("JOB_TIMEOUT_SECS", 9 * 3600)?;
         let (job_user, jobs_as_server) =
             crate::isolation::job_user_setting(var("JOB_USER").as_deref())?;
         let cfg = Config {
@@ -344,7 +349,8 @@ impl Config {
             max_concurrent_jobs: num("MAX_CONCURRENT_JOBS", 2)?.max(1),
             max_queued_jobs: num("MAX_QUEUED_JOBS", 100)?,
             max_attempts: num("MAX_ATTEMPTS", 3)?.max(1),
-            job_timeout: Duration::from_secs(num("JOB_TIMEOUT_SECS", 9 * 3600)?),
+            job_timeout: Duration::from_secs(job_timeout),
+            upload_timeout: Duration::from_secs(num("UPLOAD_TIMEOUT_SECS", job_timeout)?.max(1)),
             max_params_bytes: num("MAX_PARAMS_BYTES", 64 * 1024)?,
 
             max_inputs: num("MAX_INPUTS", 16)?,

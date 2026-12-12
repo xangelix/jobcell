@@ -1602,3 +1602,56 @@ fn r2_a_manifest_copy_shares_its_part_urls() {
         1000
     );
 }
+
+/// Review finding 3: a tenant's store held a job slot past
+/// JOB_TIMEOUT_SECS: the upload phase waited only on the upload and a
+/// cancel, and a completion answer that trickles a byte at a time never
+/// stalls. Now the upload phase has a deadline (UPLOAD_TIMEOUT_SECS), the
+/// slot comes free, and the touched upload is aborted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_a_trickling_store_does_not_keep_the_slot_past_the_deadline() {
+    let (s3, caller, bin, scratch) = (
+        FakeS3::start(),
+        FakeS3::start(),
+        TempDir::new(),
+        TempDir::new(),
+    );
+    let (trickler, _) = testutil::trickler(200, Duration::ZERO);
+    let mut cfg = testutil::config(&s3, &scratch.0, &by_params(&bin), None);
+    cfg.upload_idle_timeout = Duration::from_secs(1);
+    cfg.upload_timeout = Duration::from_secs(2);
+    (cfg.max_concurrent_jobs, cfg.input_allow_private) = (1, true);
+    let engine = Engine::start(cfg).await.unwrap();
+    let mut mp = caller_upload(&caller, "out/fine.txt", PART, 1, true);
+    mp.complete_url = format!("http://{trickler}/complete?uploadId=u");
+    let sub = Submission {
+        params: json!("fine"),
+        outputs: vec![multipart_output("fine.txt", mp)],
+        ..Submission::default()
+    };
+    let started = Instant::now();
+    let a = engine.submit(TENANT, sub, None).await.unwrap().view;
+    let b = submit(&engine, TENANT, json!("fine")).await;
+    let va = finished(&engine, &a.id).await;
+    let vb = finished(&engine, &b.id).await;
+    let took = started.elapsed();
+    eprintln!(
+        "r3: {:?} after {took:?}; the next job {:?}",
+        va.error, vb.state
+    );
+    assert_eq!(va.state, JobState::Failed);
+    assert!(
+        va.error
+            .as_deref()
+            .unwrap()
+            .contains("uploading timed out after 2s"),
+        "{:?}",
+        va.error
+    );
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    assert_eq!(vb.state, JobState::Succeeded, "{:?}", vb.error);
+    eventually("the touched upload to be aborted", || {
+        caller.aborted().len() == 1
+    })
+    .await;
+}

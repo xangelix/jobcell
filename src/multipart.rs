@@ -141,16 +141,28 @@ pub async fn unless_idle<T>(
     }
 }
 
+/// How long any one answer may take to read, whatever its pace: a
+/// completion's, which S3 may keep sending whitespace in for minutes while
+/// it assembles a large object, or one from the server's own bucket.
+pub const ANSWER_DEADLINE: Duration = Duration::from_secs(15 * 60);
+
 /// A response's body, a chunk at a time, each within `idle` of the one
-/// before: at most `max` bytes (`Ok(None)` past it; the rest is never read).
+/// before and all of it within `total`: at most `max` bytes (`Ok(None)`
+/// past it; the rest is never read).
 pub async fn read_body(
     mut resp: reqwest::Response,
     max: usize,
     idle: Duration,
+    total: Duration,
 ) -> Result<Option<Vec<u8>>, String> {
+    let deadline = tokio::time::Instant::now() + total;
     let mut body = Vec::new();
     loop {
-        let chunk = match tokio::time::timeout(idle, resp.chunk()).await {
+        let next = deadline.min(tokio::time::Instant::now() + idle);
+        let chunk = match tokio::time::timeout_at(next, resp.chunk()).await {
+            Err(_) if tokio::time::Instant::now() >= deadline => {
+                return Err(format!("the answer took longer than {total:?}"));
+            }
             Err(_) => return Err(format!("stalled for {idle:?}")),
             Ok(Err(e)) => return Err(crate::fetch::error_chain(&e.without_url())),
             Ok(Ok(None)) => return Ok(Some(body)),
@@ -437,6 +449,27 @@ mod tests {
             took >= Duration::from_millis(500) && took < Duration::from_millis(1500),
             "{took:?}"
         );
+    }
+
+    /// Review finding 3: an answer was read with the idle timer reset per
+    /// chunk, so one that trickled a byte at a time never ended. It now has a
+    /// total deadline too.
+    #[tokio::test]
+    async fn an_answer_that_trickles_is_cut_off_at_its_deadline() {
+        let (addr, _) = crate::testutil::trickler(200, Duration::ZERO);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client.get(format!("http://{addr}/")).send().await.unwrap();
+        let started = tokio::time::Instant::now();
+        let read = read_body(
+            resp,
+            1 << 20,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .await;
+        let took = started.elapsed();
+        assert_eq!(read, Err("the answer took longer than 1s".into()));
+        assert!(took < Duration::from_millis(1500), "{took:?}");
     }
 
     #[test]

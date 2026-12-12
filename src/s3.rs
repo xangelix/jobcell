@@ -434,7 +434,8 @@ impl Client {
             .await
         {
             Ok(resp) => {
-                let body = multipart::read_body(resp, usize::MAX, self.parts.idle).await;
+                let (idle, total) = (self.parts.idle, multipart::ANSWER_DEADLINE);
+                let body = multipart::read_body(resp, usize::MAX, idle, total).await;
                 body.map_err(Error::Transport)
             }
             Err(Error::Status(StatusCode::NOT_FOUND, _)) => Ok(None),
@@ -536,10 +537,15 @@ impl Client {
 
     /// A response's body as text, read within the idle timeout.
     async fn text(&self, resp: reqwest::Response) -> Result<String> {
-        multipart::read_body(resp, usize::MAX, self.parts.idle)
-            .await
-            .map_err(Error::Transport)
-            .map(|b| String::from_utf8_lossy(&b.unwrap_or_default()).into_owned())
+        multipart::read_body(
+            resp,
+            usize::MAX,
+            self.parts.idle,
+            multipart::ANSWER_DEADLINE,
+        )
+        .await
+        .map_err(Error::Transport)
+        .map(|b| String::from_utf8_lossy(&b.unwrap_or_default()).into_owned())
     }
 
     fn path(&self, key: &str) -> String {
@@ -618,7 +624,7 @@ impl Client {
             return Ok(resp);
         }
         // S3 errors are XML: <Error><Code>NoSuchBucket</Code><Message>…</Message></Error>.
-        let text = multipart::read_body(resp, 64 * 1024, idle)
+        let text = multipart::read_body(resp, 64 * 1024, idle, idle)
             .await
             .ok()
             .flatten()

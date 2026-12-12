@@ -365,7 +365,7 @@ async fn deliver_parts(
             .ok_or_else(|| Attempt::stalled(&completing, idle))?
             .map_err(|e| Attempt::network(&completing, e))?;
         let resp = Attempt::check(&completing, resp, idle).await?;
-        let body = multipart::read_body(resp, COMPLETE_BODY_MAX, idle)
+        let body = multipart::read_body(resp, COMPLETE_BODY_MAX, idle, multipart::ANSWER_DEADLINE)
             .await
             .map_err(|e| Attempt(format!("{completing}: {e}"), true))?
             .ok_or_else(|| {
@@ -452,7 +452,7 @@ impl Attempt {
         if status.is_success() {
             return Ok(resp);
         }
-        let body = multipart::read_body(resp, ERROR_BODY_MAX, idle)
+        let body = multipart::read_body(resp, ERROR_BODY_MAX, idle, idle)
             .await
             .ok()
             .flatten()
