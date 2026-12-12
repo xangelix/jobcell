@@ -79,6 +79,7 @@ impl Worker {
         scratch: &Path,
         slot: usize,
         timeout: Duration,
+        user: Option<crate::isolation::JobUser>,
     ) -> Result<Worker, String> {
         let mut cmd = Command::new(command);
         cmd.current_dir(scratch)
@@ -90,6 +91,9 @@ impl Worker {
             .process_group(0)
             .kill_on_drop(true);
         crate::isolation::scrub_env(&mut cmd);
+        if let Some(user) = user {
+            user.apply(&mut cmd);
+        }
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("starting {}: {e}", command.display()))?;

@@ -29,6 +29,9 @@ pub struct Config {
     pub job_mode: JobMode,
     /// How long a worker may take to say it's ready (model downloads included).
     pub worker_ready_timeout: Duration,
+    /// `JOB_USER`: run jobs as this user and group instead of the server's
+    /// own (see `isolation.rs`).
+    pub job_user: Option<crate::isolation::JobUser>,
     pub max_concurrent_jobs: usize,
     pub max_queued_jobs: usize,
     pub max_attempts: u32,
@@ -177,6 +180,9 @@ impl Config {
                 }
             },
             worker_ready_timeout: Duration::from_secs(num("WORKER_READY_TIMEOUT_SECS", 1800)?),
+            job_user: var("JOB_USER")
+                .map(|v| crate::isolation::JobUser::parse(&v))
+                .transpose()?,
             max_concurrent_jobs: num("MAX_CONCURRENT_JOBS", 2)?.max(1),
             max_queued_jobs: num("MAX_QUEUED_JOBS", 100)?,
             max_attempts: num("MAX_ATTEMPTS", 3)?.max(1),

@@ -17,7 +17,7 @@ use tracing::Instrument as _;
 
 use crate::config::{Config, JobMode};
 use crate::fetch;
-use crate::isolation;
+use crate::isolation::{self, JobUser};
 use crate::job::{
     FileEntry, FileView, Input, JobState, JobView, Manifest, Output, StatusView, now,
 };
@@ -93,6 +93,7 @@ struct WorkerPool {
     command: PathBuf,
     scratch: PathBuf,
     ready_timeout: Duration,
+    user: Option<JobUser>,
 }
 
 impl WorkerPool {
@@ -116,16 +117,17 @@ impl WorkerPool {
     /// Start a worker for `slot`, retrying with backoff until one is ready.
     fn spawn(&self, slot: usize, first_delay: Duration) {
         let (tx, ready) = (self.idle_tx.clone(), self.ready.clone());
-        let (command, scratch, timeout) = (
+        let (command, scratch, timeout, user) = (
             self.command.clone(),
             self.scratch.clone(),
             self.ready_timeout,
+            self.user,
         );
         tokio::spawn(async move {
             let mut delay = first_delay;
             loop {
                 tokio::time::sleep(delay).await;
-                match Worker::start(&command, &scratch, slot, timeout).await {
+                match Worker::start(&command, &scratch, slot, timeout, user).await {
                     Ok(worker) => {
                         ready.fetch_add(1, Ordering::SeqCst);
                         let _ = tx.send(worker);
@@ -176,6 +178,9 @@ impl Engine {
         // Before any job runs: jobs must not read this process's memory
         // or environment.
         isolation::protect_server()?;
+        if let Some(user) = cfg.job_user {
+            user.check()?;
+        }
         let store = Store::new(&cfg)?;
 
         // RustFS may still be starting; retry the first contact for a bit.
@@ -189,8 +194,12 @@ impl Engine {
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
 
+        if let Some(user) = cfg.job_user {
+            isolation::prepare_scratch(&cfg.scratch_dir, user)?;
+            tracing::info!("jobs run as uid {}, gid {}", user.uid, user.gid);
+        }
         // Anything left in scratch belongs to a previous process; it is unrecoverable.
-        if let Err(e) = clear_dir(&cfg.scratch_dir).await {
+        if let Err(e) = clear_dir(&cfg.scratch_dir, cfg.job_user).await {
             return Err(format!("scratch dir {}: {e}", cfg.scratch_dir.display()));
         }
 
@@ -203,6 +212,7 @@ impl Engine {
                 command: cfg.job_command.clone(),
                 scratch: cfg.scratch_dir.clone(),
                 ready_timeout: cfg.worker_ready_timeout,
+                user: cfg.job_user,
             }
         });
         if let Some(pool) = &workers {
@@ -678,7 +688,7 @@ impl Engine {
         }
         let workdir = self.cfg.scratch_dir.join(&id);
         let outcome = self.execute(&id, &workdir, &mut cancel).await;
-        if let Err(e) = tokio::fs::remove_dir_all(&workdir).await {
+        if let Err(e) = remove_work_dir(&workdir, self.cfg.job_user).await {
             tracing::warn!("cleaning {}: {e}", workdir.display());
         }
         drop(permit);
@@ -846,6 +856,9 @@ impl Engine {
                 .process_group(0)
                 .kill_on_drop(true);
             isolation::scrub_env(&mut cmd);
+            if let Some(user) = self.cfg.job_user {
+                user.apply(&mut cmd);
+            }
             cmd.spawn()
         })();
         let mut child =
@@ -1209,18 +1222,34 @@ async fn kill_tree(child: &mut tokio::process::Child) {
     }
 }
 
-async fn clear_dir(dir: &Path) -> std::io::Result<()> {
+async fn clear_dir(dir: &Path, user: Option<JobUser>) -> std::io::Result<()> {
     tokio::fs::create_dir_all(dir).await?;
     let mut rd = tokio::fs::read_dir(dir).await?;
     while let Some(entry) = rd.next_entry().await? {
         let path = entry.path();
         if entry.file_type().await?.is_dir() {
-            tokio::fs::remove_dir_all(&path).await?;
+            remove_work_dir(&path, user).await?;
         } else {
             tokio::fs::remove_file(&path).await?;
         }
     }
     Ok(())
+}
+
+/// Remove a job's work dir. With `JOB_USER`, what the server can't remove
+/// (the job took the group's access to its own files away) is removed as
+/// the job's user, then the emptied dir by the server.
+async fn remove_work_dir(dir: &Path, user: Option<JobUser>) -> std::io::Result<()> {
+    let removed = tokio::fs::remove_dir_all(dir).await;
+    let (Err(e), Some(user)) = (&removed, user) else {
+        return removed;
+    };
+    if e.kind() != std::io::ErrorKind::PermissionDenied {
+        return removed;
+    }
+    let path = dir.to_path_buf();
+    safefs::blocking(move || isolation::remove_as(&path, user)).await?;
+    tokio::fs::remove_dir(dir).await
 }
 
 #[cfg(test)]

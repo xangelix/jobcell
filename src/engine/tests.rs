@@ -537,3 +537,98 @@ async fn h2_a_job_cannot_read_the_server_s_environment() {
         "the job read the server's environment from /proc/$PPID/environ"
     );
 }
+
+/// H2, `JOB_USER`: the server refuses to start when it can't run jobs as
+/// another user, rather than run them as itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_job_user_needs_setuid_and_setgid() {
+    let caps = crate::isolation::effective_caps().unwrap();
+    if caps & 0xc0 == 0xc0 {
+        eprintln!("skipped: this process holds CAP_SETUID and CAP_SETGID");
+        return;
+    }
+    let (s3, scratch) = (FakeS3::start(), TempDir::new());
+    let mut cfg = testutil::config(&s3, &scratch.0, "true");
+    cfg.job_user = Some(JobUser {
+        uid: 65533,
+        gid: 65533,
+    });
+    let err = match Engine::start(cfg).await {
+        Ok(_) => panic!("started without the capabilities JOB_USER needs"),
+        Err(e) => e,
+    };
+    assert!(err.contains("CAP_SETUID"), "{err}");
+}
+
+/// H2, `JOB_USER` (review answer 1): jobs run as another user, so a job
+/// can't read a file only the server can (a webhook key, mode 0400), can't
+/// signal the server, and still can't read its environment; its results and
+/// log still arrive, and its work dir is removed even after the job locked
+/// the server out of part of it.
+///
+/// It needs CAP_SETUID and CAP_SETGID and two users, so it is ignored by
+/// default. Run it in a user namespace (the test binary and temp dir must be
+/// reachable by both users, hence the bind mount):
+///
+/// ```text
+/// unshare --map-auto --map-root-user --mount -- sh -c 'mount --bind <dir> /mnt &&
+///   setpriv --reuid=1000 --regid=1000 --groups=2000 --inh-caps=+setuid,+setgid \
+///     --ambient-caps=+setuid,+setgid -- env TMPDIR=/mnt/tmp JOBCELL_TEST_JOB_USER=1001:2000 \
+///     /mnt/bin/<test binary> --ignored --exact engine::tests::h2_jobs_run_as_job_user'
+/// ```
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs CAP_SETUID, CAP_SETGID and a second user: see its doc"]
+async fn h2_jobs_run_as_job_user() {
+    use std::os::unix::fs::PermissionsExt;
+    let user = JobUser::parse(&std::env::var("JOBCELL_TEST_JOB_USER").unwrap()).unwrap();
+    let (s3, bin, scratch, secrets) = (
+        FakeS3::start(),
+        TempDir::new(),
+        TempDir::new(),
+        TempDir::new(),
+    );
+    let secret = secrets.0.join("callback.key");
+    std::fs::write(&secret, "jcfix-server-only-canary").unwrap();
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o400)).unwrap();
+    let cmd = script(
+        &bin,
+        "contained-job",
+        &format!(
+            "#!/bin/sh\nid -u > \"$JOB_OUTPUT_DIR/uid.txt\"\necho a log line\n\
+             cat {} > \"$JOB_OUTPUT_DIR/secret.txt\" 2>/dev/null || echo denied > \"$JOB_OUTPUT_DIR/secret.txt\"\n\
+             if kill -0 $PPID 2>/dev/null; then echo yes; else echo no; fi > \"$JOB_OUTPUT_DIR/signal.txt\"\n\
+             tr '\\0' '\\n' < /proc/$PPID/environ > \"$JOB_OUTPUT_DIR/environ.txt\" 2>/dev/null\n\
+             mkdir \"$JOB_WORK_DIR/locked\" && echo x > \"$JOB_WORK_DIR/locked/f\" && chmod 000 \"$JOB_WORK_DIR/locked\"\n\
+             true\n",
+            secret.display()
+        ),
+    );
+    let mut cfg = testutil::config(&s3, &scratch.0, &cmd);
+    cfg.job_user = Some(user);
+    let engine = Engine::start(cfg).await.expect("engine starts");
+    let a = submit(&engine, TENANT, json!({})).await;
+    let v = until(&engine, TENANT, &a.id, 20, |v| v.state.is_terminal())
+        .await
+        .expect("the job ends");
+    assert_eq!(v.state, JobState::Succeeded, "{:?}", v.error);
+    let file = |n: &str| {
+        let bytes = s3
+            .object(&format!("jobs/test/{TENANT}/{}/files/{n}", a.id))
+            .unwrap_or_default();
+        String::from_utf8_lossy(&bytes).trim().to_string()
+    };
+    assert_eq!(file("uid.txt"), user.uid.to_string());
+    assert_eq!(file("secret.txt"), "denied");
+    assert_eq!(file("signal.txt"), "no");
+    assert!(!file("environ.txt").contains("PATH="));
+    let log = s3
+        .object(&format!("jobs/test/{TENANT}/{}/job.log", a.id))
+        .unwrap_or_default();
+    assert!(contains(&log, "a log line"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while scratch.0.join(&a.id).exists() {
+        assert!(Instant::now() < deadline, "the work dir was not removed");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    eprintln!("H2: JOB_USER {}:{} contained the job", user.uid, user.gid);
+}
