@@ -2003,3 +2003,146 @@ async fn n1_a_finished_job_keeps_no_input_url_or_params() {
     assert!(m["params"].is_null(), "{m}");
     assert!(!m.to_string().contains(SIG) && !m.to_string().contains("canary"));
 }
+
+/// A job that writes "HEAD" to its log, then makes the log sparse and
+/// `log_len` bytes long (a job taken over could; no scratch space used),
+/// and writes `fine.txt`; `"wait"` params make it sleep first.
+fn huge_log(bin: &TempDir, log_len: &str) -> String {
+    script(
+        bin,
+        "huge-log",
+        &format!(
+            "#!/bin/sh\necho HEAD\ntruncate -s {log_len} /proc/self/fd/1\n\
+             echo fine > \"$JOB_OUTPUT_DIR/fine.txt\"\n"
+        ),
+    )
+}
+
+/// Review N2: the log upload had no size limit: a job could make its log
+/// sparse and up to 5 TiB long, and the server hashed and uploaded all of
+/// it. Past LOG_MAX_BYTES the log keeps its head and tail, and says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn n2_a_huge_log_is_cut_to_its_head_and_tail() {
+    let (s3, bin, scratch) = (FakeS3::start(), TempDir::new(), TempDir::new());
+    let mut cfg = testutil::config(&s3, &scratch.0, &huge_log(&bin, "64M"), None);
+    cfg.log_max_bytes = 4 * MIB as u64;
+    let engine = Engine::start(cfg).await.unwrap();
+    let job = submit(&engine, TENANT, json!({})).await;
+    let v = finished(&engine, &job.id).await;
+    assert_eq!(v.state, JobState::Succeeded, "{:?}", v.error);
+    let log = s3
+        .object(&format!("jobs/test/{TENANT}/{}/job.log", job.id))
+        .unwrap();
+    eprintln!("n2: a 64 MiB log went up as {} bytes", log.len());
+    assert!(log.len() <= 4 * MIB + 512, "{} bytes", log.len());
+    assert!(log.starts_with(b"HEAD\n"));
+    let note = "[jobcell: this log is 67108864 bytes, more than LOG_MAX_BYTES (4194304)";
+    assert!(testutil_contains(&log, note), "no note of the cut");
+}
+
+fn testutil_contains(hay: &[u8], needle: &str) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle.as_bytes())
+}
+
+/// Review N2: a cancel while the log was uploading was lost: DELETE
+/// answered 202, and the job finished `succeeded`, results and all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn n2_a_cancel_during_the_log_upload_ends_the_job_cancelled() {
+    let (s3, bin, scratch) = (FakeS3::start(), TempDir::new(), TempDir::new());
+    let hold = Hold::on(&s3, |r| r.method == "PUT" && r.path.ends_with("/job.log"));
+    let engine = start(&s3, &scratch, &by_params(&bin)).await;
+    let job = submit(&engine, TENANT, json!("fine")).await;
+    hold.wait_held().await;
+    let answer = engine.cancel(TENANT, &job.id).await.unwrap();
+    assert!(matches!(answer, CancelResult::Cancelling));
+    hold.release();
+    // Gone: its manifest deleted. (The held log PUT, its body already
+    // read by the fake, may still land afterwards: an orphaned file the
+    // janitor deletes, as a real store could leave it too.)
+    let manifest_key = format!("jobs/test/{TENANT}/{}/manifest.json", job.id);
+    eventually("the job to be gone", || s3.object(&manifest_key).is_none()).await;
+    let got = engine.get(TENANT, &job.id, Duration::ZERO).await;
+    eprintln!(
+        "n2: after a cancel during its log upload, the job: {:?}",
+        got.as_ref().map(|v| v.state)
+    );
+    assert!(
+        matches!(got, Err(EngineError::NotFound)),
+        "{:?}",
+        got.map(|v| v.state)
+    );
+}
+
+/// Review N2: the log upload ran outside the upload deadline: a store
+/// slow to take the log kept the job's slot past UPLOAD_TIMEOUT_SECS. Now
+/// past the deadline the job keeps no log, and the slot is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn n2_the_log_upload_keeps_to_the_upload_deadline() {
+    let (s3, bin, scratch) = (FakeS3::start(), TempDir::new(), TempDir::new());
+    let hold = Hold::on_every(&s3, |r| r.method == "PUT" && r.path.ends_with("/job.log"));
+    let mut cfg = testutil::config(&s3, &scratch.0, &by_params(&bin), None);
+    (
+        cfg.upload_timeout,
+        cfg.upload_idle_timeout,
+        cfg.max_concurrent_jobs,
+    ) = (Duration::from_secs(2), Duration::from_secs(30), 1);
+    let engine = Engine::start(cfg).await.unwrap();
+    let started = Instant::now();
+    let a = submit(&engine, TENANT, json!("fine")).await;
+    let b = submit(&engine, TENANT, json!("fine")).await;
+    let va = finished(&engine, &a.id).await;
+    let took = started.elapsed();
+    hold.release();
+    let vb = finished(&engine, &b.id).await;
+    eprintln!(
+        "n2: a log the store doesn't take: the job {:?} after {took:?}, log {:?}",
+        va.state,
+        va.log_url.is_some()
+    );
+    assert_eq!(va.state, JobState::Succeeded, "{:?}", va.error);
+    assert!(va.log_url.is_none(), "the job kept a log it never uploaded");
+    assert!(
+        took < Duration::from_secs(8),
+        "{took:?}: the slot was held past the deadline"
+    );
+    assert_eq!(vb.state, JobState::Succeeded, "{:?}", vb.error);
+}
+
+/// Review N2: a cancel just as the job is recorded as finished is never
+/// lost: it either cancels the job (202) or, if the job is already being
+/// recorded, waits for that and deletes it as a finished job (204).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn n2_a_cancel_while_the_job_is_recorded_is_not_lost() {
+    let (s3, bin, scratch) = (FakeS3::start(), TempDir::new(), TempDir::new());
+    let hold = Hold::on(&s3, |r| {
+        r.method == "PUT"
+            && r.path.ends_with("/manifest.json")
+            && testutil_contains(&r.body, "\"state\":\"succeeded\"")
+    });
+    let engine = start(&s3, &scratch, &by_params(&bin)).await;
+    let job = submit(&engine, TENANT, json!("fine")).await;
+    hold.wait_held().await;
+    let (e, id) = (engine.clone(), job.id.clone());
+    let cancel = tokio::spawn(async move { e.cancel(TENANT, &id).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    hold.release();
+    let answer = cancel.await.unwrap().unwrap();
+    let got = engine.get(TENANT, &job.id, Duration::ZERO).await;
+    eprintln!(
+        "n2: a cancel while the job was recorded: {}; the job then: {:?}",
+        match answer {
+            CancelResult::Cancelling => "202",
+            CancelResult::Deleted => "204",
+        },
+        got.as_ref().map(|v| v.state)
+    );
+    assert!(
+        matches!(answer, CancelResult::Deleted),
+        "the cancel was taken, then lost"
+    );
+    assert!(
+        matches!(got, Err(EngineError::NotFound)),
+        "{:?}",
+        got.map(|v| v.state)
+    );
+}

@@ -996,6 +996,7 @@ pub fn config_for(
         max_attempts: 3,
         job_timeout: Duration::from_secs(60),
         upload_timeout: Duration::from_secs(60),
+        log_max_bytes: 64 * 1024 * 1024,
         max_params_bytes: 64 * 1024,
         max_inputs: 4,
         max_input_bytes: 0,

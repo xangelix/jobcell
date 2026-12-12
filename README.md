@@ -38,7 +38,7 @@ All endpoints except `/healthz` require `Authorization: Bearer <api key>`.
 | `GET` | `/jobs/{id}?wait=N` | Job status. If the job is still in progress, `wait` long-polls for up to N seconds (capped at `MAX_WAIT_SECS`) until the state changes. A running job shows its latest `progress`. Once `succeeded`, the response contains presigned `files[].url`. A `failed` job has `error`. Both have `log_url`. A job with a `callback_url` shows its `callback_events` and each webhook delivery's status under `deliveries`. |
 | `GET` | `/status` | This instance's capacity: `{"instance", "slots", "running", "queued", "max_queued"}`. For clients choosing between instances. |
 | `GET` | `/jobs` | The caller's unexpired jobs, newest first. No URLs. |
-| `DELETE` | `/jobs/{id}` | Queued or running: kills the job and deletes it (`202`). Finished: deletes its results now (`204`). |
+| `DELETE` | `/jobs/{id}` | Queued or running: kills the job and deletes it (`202`); the job always ends cancelled, whatever it was doing (uploading its results or its log included). Finished: deletes its results now (`204`), and so for a job just being recorded as finished, once it is. |
 | `GET` | `/healthz` | Liveness. |
 
 States: `queued → running → uploading → succeeded | failed`. A cancelled job is deleted, so it becomes `404`.
@@ -184,7 +184,7 @@ Callback URLs come from tenants, so the server guards them more strictly than in
 | `$JOB_PROGRESS` | Optional: write JSON here (write a temp file, then rename over it) and `GET /jobs/{id}` shows it as `progress` while the job runs, e.g. `{"message": "transcribing", "fraction": 0.4}`. A regular file of at most 16 KiB; anything else is ignored. |
 | `$JOB_ERROR_FILE` | Optional: on failure, write a short reason here and it becomes the job's `error` (instead of just the exit status). A regular file of at most 16 KiB, like `$JOB_PROGRESS`. |
 | `$JOB_ID`, `$JOB_TENANT`, `$JOB_ATTEMPT` | |
-| stdout + stderr | Captured to `job.log` and exposed as `log_url`. |
+| stdout + stderr | Captured to `job.log` and exposed as `log_url`. A log longer than `LOG_MAX_BYTES` (64 MiB) keeps its first and last halves of that, with a note between them of how much was left out. It is uploaded within the upload phase's deadline (`UPLOAD_TIMEOUT_SECS`): past it, the job keeps no log. |
 | exit code | `0` = succeeded; anything else = failed. |
 | signals | `SIGTERM` to the whole process group on cancel, timeout, or shutdown. `SIGKILL` 15s later. |
 
@@ -312,7 +312,8 @@ Any other way to give the server those capabilities works too (file capabilities
 | `MAX_QUEUED_JOBS` | `100` | Beyond this, `POST` returns `503`. |
 | `MAX_ATTEMPTS` | `3` | Runs interrupted by restarts before giving up. |
 | `JOB_TIMEOUT_SECS` | `32400` (9h) | Covers fetching the inputs and running the command. |
-| `UPLOAD_TIMEOUT_SECS` | `JOB_TIMEOUT_SECS` | The upload phase's own deadline, after the command: results and declared outputs (the log is uploaded after it). Past it the job fails, and what it was uploading is aborted, so a job holds its slot at most `JOB_TIMEOUT_SECS` + `UPLOAD_TIMEOUT_SECS` (and the idle timeouts of the log upload). |
+| `UPLOAD_TIMEOUT_SECS` | `JOB_TIMEOUT_SECS` | The upload phase's own deadline, from the command's end: results, declared outputs and the log. Past it the job fails, what it was uploading is aborted, and a log not yet up is left out (the job keeps none), so a job holds its slot at most `JOB_TIMEOUT_SECS` (and the 15 s a stopped job gets to exit) + `UPLOAD_TIMEOUT_SECS`. |
+| `LOG_MAX_BYTES` | `67108864` (64 MiB) | A longer `job.log` is uploaded as its first and last halves of this, with a note between them of what was left out. At least 64 KiB. |
 | `RESULT_TTL_SECS` | `259200` (3d) | Counted from when the job finishes. |
 | `PRESIGN_TTL_SECS` | `3600` | Max 7 days (SigV4 limit). |
 | `JANITOR_INTERVAL_SECS` | `900` | |

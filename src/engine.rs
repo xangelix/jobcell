@@ -82,6 +82,9 @@ struct Active {
     cancel: watch::Sender<bool>,
     /// Process-group id of the running command (0 = not running).
     pgid: Arc<AtomicU32>,
+    /// Being recorded as finished, not cancelled: a cancel from now on waits
+    /// for that, then deletes the job as a finished one.
+    finishing: bool,
 }
 
 /// A job's live manifest, shared by its runner and its webhook deliverer.
@@ -821,12 +824,22 @@ impl Engine {
     }
 
     pub async fn cancel(&self, tenant: &str, id: &str) -> Result<CancelResult, EngineError> {
-        {
+        let finishing = {
             let active = self.active.lock().unwrap();
-            if let Some(a) = active.get(id).filter(|a| a.tenant == tenant) {
-                a.cancel.send_replace(true);
-                return Ok(CancelResult::Cancelling);
+            match active.get(id).filter(|a| a.tenant == tenant) {
+                // `finish` reads the flag under this lock: the job ends cancelled.
+                Some(a) if !a.finishing => {
+                    a.cancel.send_replace(true);
+                    return Ok(CancelResult::Cancelling);
+                }
+                Some(a) => Some(a.cell.manifest.subscribe()),
+                None => None,
             }
+        };
+        // Already being recorded as finished: once it is, it is deleted as a
+        // finished job, below.
+        if let Some(mut rx) = finishing {
+            let _ = rx.wait_for(|m| m.state.is_terminal()).await;
         }
         let Some(m) = self.store.get_manifest(tenant, id).await? else {
             return Err(EngineError::NotFound);
@@ -1005,6 +1018,7 @@ impl Engine {
             cell: cell.clone(),
             cancel: cancel_tx,
             pgid: Arc::new(AtomicU32::new(0)),
+            finishing: false,
         };
         self.active.lock().unwrap().insert(id.clone(), active);
         if with_callback {
@@ -1135,10 +1149,35 @@ impl Engine {
             Some(pool) => self.run_on_worker(pool, &m, &paths, deadline, cancel).await,
             None => self.run_process(&m, &paths, deadline, cancel).await,
         };
-        if let Err(outcome) = ran {
+        // The command has ended: the upload phase's deadline runs from here,
+        // for the results and the log alike.
+        let upload_deadline = tokio::time::Instant::now() + self.cfg.upload_timeout;
+        let outcome = match ran {
+            Err(outcome @ (Outcome::Cancelled | Outcome::Interrupted)) => return outcome,
+            Err(outcome) => outcome,
+            Ok(()) => {
+                self.upload_results(id, &m, (&scratch, &job), upload_deadline, cancel)
+                    .await
+            }
+        };
+        if let Outcome::Cancelled = outcome {
             return outcome;
         }
+        self.with_log(id, &paths.log, outcome, upload_deadline, cancel)
+            .await
+    }
 
+    /// The results and declared outputs, within the upload phase's
+    /// `deadline`, given up on a cancel.
+    async fn upload_results(
+        &self,
+        id: &str,
+        m: &Manifest,
+        (scratch, job): (&Path, &Path),
+        deadline: tokio::time::Instant,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Outcome {
+        let (scratch, job) = (scratch.to_path_buf(), job.to_path_buf());
         tracing::info!("command finished, uploading results");
         if let Err(e) = self
             .update(id, |m| set_state(m, JobState::Uploading, now()))
@@ -1212,15 +1251,15 @@ impl Engine {
                 }
                 Err(e) => Outcome::Failed(e),
             },
-            _ = cancelled(cancel) => return Outcome::Cancelled,
+            _ = cancelled(cancel) => Outcome::Cancelled,
             // The upload phase has a deadline of its own, so no store (a
             // tenant's, slow on purpose) keeps the slot past it.
-            _ = tokio::time::sleep(self.cfg.upload_timeout) => Outcome::Failed(format!(
+            _ = tokio::time::sleep_until(deadline) => Outcome::Failed(format!(
                 "uploading timed out after {}s (UPLOAD_TIMEOUT_SECS)",
                 self.cfg.upload_timeout.as_secs()
             )),
         };
-        self.with_log(id, &paths.log, outcome).await
+        outcome
     }
 
     /// Per-job mode: run `JOB_COMMAND` once for this job. `Err` carries the
@@ -1278,7 +1317,7 @@ impl Engine {
             _ = tokio::time::sleep_until(deadline) => {
                 kill_tree(&mut child).await;
                 pgid.store(0, Ordering::SeqCst);
-                return Err(self.with_log(id, &p.log, self.timed_out()).await);
+                return Err(self.timed_out());
             }
             _ = cancelled(cancel) => {
                 kill_tree(&mut child).await;
@@ -1295,7 +1334,7 @@ impl Engine {
                 let error = self
                     .job_error(id, None, &format!("job exited with {s}"))
                     .await;
-                Err(self.with_log(id, &p.log, Outcome::Failed(error)).await)
+                Err(Outcome::Failed(error))
             }
             Err(e) => Err(Outcome::Failed(format!("waiting for job: {e}"))),
         }
@@ -1347,7 +1386,7 @@ impl Engine {
                 pgid.store(0, Ordering::SeqCst);
                 worker.kill().await;
                 self.respawn(worker.slot);
-                return Err(self.with_log(id, &p.log, self.timed_out()).await);
+                return Err(self.timed_out());
             }
             _ = cancelled(cancel) => {
                 pgid.store(0, Ordering::SeqCst);
@@ -1369,7 +1408,7 @@ impl Engine {
             worker::Reply::Failed(error) => {
                 pool.put(worker);
                 let error = self.job_error(id, error, "job failed").await;
-                Err(self.with_log(id, &p.log, Outcome::Failed(error)).await)
+                Err(Outcome::Failed(error))
             }
             worker::Reply::Died(reason) => {
                 // A crash mid-job usually means this input crashes it: fail
@@ -1377,7 +1416,7 @@ impl Engine {
                 tracing::warn!("worker {} died: {reason}", worker.slot);
                 self.respawn(worker.slot);
                 let error = self.job_error(id, None, &reason).await;
-                Err(self.with_log(id, &p.log, Outcome::Failed(error)).await)
+                Err(Outcome::Failed(error))
             }
         }
     }
@@ -1490,29 +1529,77 @@ impl Engine {
 
     /// Upload the job log (best effort) and record that it exists. From the
     /// server's own handle on it: never by path.
-    async fn with_log(&self, id: &str, log: &std::fs::File, outcome: Outcome) -> Outcome {
-        let m = self.snapshot(id);
-        let uploaded = match log.try_clone() {
-            Ok(log) => {
-                self.store
-                    .upload_file(log, &self.store.log_key(&m.tenant, id))
-                    .await
-            }
-            Err(e) => Err(S3Error::Io(e)),
-        };
-        match uploaded {
-            Ok(_) => {
-                let set = |m: &mut Manifest| m.has_log = true;
-                self.cell(id).manifest.send_modify(set);
-            }
-            Err(e) => tracing::warn!("uploading log: {e}"),
+    ///
+    /// Within the upload phase's `deadline` (past it the job keeps no log,
+    /// and its outcome stands), and given up on a cancel (the job is then
+    /// cancelled). A log longer than `LOG_MAX_BYTES` goes up as its first and
+    /// last halves of that, with a note of what was left out between them.
+    async fn with_log(
+        &self,
+        id: &str,
+        log: &std::fs::File,
+        outcome: Outcome,
+        deadline: tokio::time::Instant,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Outcome {
+        tokio::select! {
+            uploaded = self.upload_log(id, log) => match uploaded {
+                Ok(()) => {
+                    let set = |m: &mut Manifest| m.has_log = true;
+                    self.cell(id).manifest.send_modify(set);
+                }
+                Err(e) => tracing::warn!("uploading log: {e}"),
+            },
+            _ = cancelled(cancel) => return Outcome::Cancelled,
+            _ = tokio::time::sleep_until(deadline) => tracing::warn!(
+                "the log was not uploaded within UPLOAD_TIMEOUT_SECS: the job keeps none"
+            ),
         }
         outcome
+    }
+
+    /// Upload the log from the server's handle on it, cut to its head and
+    /// tail past `LOG_MAX_BYTES` (a copy at the scratch dir's top, which
+    /// only the server can write, removed after).
+    async fn upload_log(&self, id: &str, log: &std::fs::File) -> Result<(), S3Error> {
+        let key = self.store.log_key(&self.cell(id).tenant, id);
+        let (len, max) = (log.metadata()?.len(), self.cfg.log_max_bytes);
+        if len <= max {
+            return self
+                .store
+                .upload_file(log.try_clone()?, &key)
+                .await
+                .map(drop);
+        }
+        let (log, root) = (log.try_clone()?, self.cfg.scratch_dir.clone());
+        let rel = PathBuf::from(format!("{id}.log"));
+        let (r, n) = (root.clone(), rel.clone());
+        let cut = safefs::blocking(move || cut_log(&log, len, max, &r, &n)).await?;
+        let uploaded = self.store.upload_file(cut, &key).await.map(drop);
+        let _ = tokio::fs::remove_file(root.join(rel)).await;
+        uploaded
     }
 
     async fn finish(&self, id: &str, outcome: Outcome) {
         let cell = self.cell(id);
         if let Outcome::Cancelled = outcome {
+            return self.finish_cancelled(id, &cell).await;
+        }
+        // A cancel that came after the job's last look at it is not lost:
+        // checked here under `active`'s lock, which a cancel takes too; from
+        // here on a cancel waits for the job to be recorded, then deletes it.
+        let cancelled = {
+            let mut active = self.active.lock().unwrap();
+            match active.get_mut(id) {
+                Some(a) if *a.cancel.borrow() => true,
+                Some(a) => {
+                    a.finishing = true;
+                    false
+                }
+                None => false,
+            }
+        };
+        if cancelled {
             return self.finish_cancelled(id, &cell).await;
         }
 
@@ -1930,6 +2017,41 @@ impl Engine {
         }
         Ok(deleted)
     }
+}
+
+/// A copy of `log` (`len` bytes, more than `max`) at `root/rel`: its first
+/// and last `max / 2` bytes, and a note between them of what was left out.
+fn cut_log(
+    log: &std::fs::File,
+    len: u64,
+    max: u64,
+    root: &Path,
+    rel: &Path,
+) -> std::io::Result<std::fs::File> {
+    use std::io::Write as _;
+    use std::os::unix::fs::FileExt as _;
+    let half = max / 2;
+    let mut out = safefs::create_file(root, rel, safefs::Perms::exact(0o600))?;
+    let copy = |from: u64, n: u64, out: &mut std::fs::File| -> std::io::Result<()> {
+        let mut buf = vec![0; 1 << 20];
+        let mut done = 0;
+        while done < n {
+            let k = (n - done).min(buf.len() as u64) as usize;
+            log.read_exact_at(&mut buf[..k], from + done)?;
+            out.write_all(&buf[..k])?;
+            done += k as u64;
+        }
+        Ok(())
+    };
+    copy(0, half, &mut out)?;
+    write!(
+        out,
+        "\n\n[jobcell: this log is {len} bytes, more than LOG_MAX_BYTES ({max}): its first \
+         and last {half} bytes are kept, and the {} between them left out here]\n\n",
+        len - 2 * half
+    )?;
+    copy(len - half, half, &mut out)?;
+    Ok(out)
 }
 
 /// Move a job to `state` at `at`, queueing a webhook delivery if its

@@ -52,6 +52,9 @@ pub struct Config {
     /// outputs), after the command: `UPLOAD_TIMEOUT_SECS`, by default
     /// `JOB_TIMEOUT_SECS`.
     pub upload_timeout: Duration,
+    /// `LOG_MAX_BYTES`: a longer log is uploaded as its first and last
+    /// halves of this, with a note of what was left out.
+    pub log_max_bytes: u64,
     pub max_params_bytes: usize,
 
     /// Inputs per job (`inputs` on submit), each fetched by URL before the job runs.
@@ -351,6 +354,7 @@ impl Config {
             max_attempts: num("MAX_ATTEMPTS", 3)?.max(1),
             job_timeout: Duration::from_secs(job_timeout),
             upload_timeout: Duration::from_secs(num("UPLOAD_TIMEOUT_SECS", job_timeout)?.max(1)),
+            log_max_bytes: num("LOG_MAX_BYTES", 64 * 1024 * 1024u64)?.max(64 * 1024),
             max_params_bytes: num("MAX_PARAMS_BYTES", 64 * 1024)?,
 
             max_inputs: num("MAX_INPUTS", 16)?,
