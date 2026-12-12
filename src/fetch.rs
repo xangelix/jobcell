@@ -5,8 +5,9 @@
 //! from loopback, private, link-local and similar addresses: a tenant
 //! shouldn't be able to point it at the host's own network (a cloud metadata
 //! endpoint, an internal admin page). The check covers DNS answers, IP
-//! literals and redirects. `INPUT_ALLOW_PRIVATE=true` lifts it, for local
-//! setups where inputs live on a private object store.
+//! literals and redirects, and the connection goes to exactly the addresses
+//! that were checked: proxy settings are ignored. `INPUT_ALLOW_PRIVATE=true`
+//! lifts it, for local setups where inputs live on a private object store.
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
@@ -39,6 +40,9 @@ pub fn client(allow_private: bool) -> reqwest::Client {
     reqwest::Client::builder()
         .dns_resolver(Arc::new(GuardedResolver { allow_private }))
         .redirect(redirects)
+        // A proxy would resolve and connect for us, past the guard above,
+        // so `HTTP(S)_PROXY` and `ALL_PROXY` are ignored.
+        .no_proxy()
         .connect_timeout(Duration::from_secs(30))
         .user_agent(concat!("jobcell/", env!("CARGO_PKG_VERSION")))
         .build()
@@ -339,11 +343,29 @@ fn literal_non_public(url: &Url) -> bool {
     }
 }
 
-/// Globally routable unicast (a stable stand-in for `IpAddr::is_global`).
-fn is_public(ip: IpAddr) -> bool {
+/// Globally reachable unicast: a stable stand-in for `IpAddr::is_global`,
+/// stricter where in doubt. The one check for inputs, outputs (and webhook
+/// callbacks): an address is public only if IANA's special-purpose registries
+/// call it globally reachable.
+///
+/// - IPv4: not private, loopback, link-local, shared (CGNAT), "this
+///   network", IETF protocol assignments (`192.0.0.0/24`, which holds a
+///   legacy cloud metadata address), the retired 6to4 relay anycast
+///   (`192.88.99.0/24`), benchmarking, documentation, multicast, reserved or
+///   broadcast.
+/// - IPv6 forms that carry an IPv4 address are judged by that address:
+///   IPv4-mapped (`::ffff:a.b.c.d`), IPv4-compatible (`::a.b.c.d`),
+///   IPv4-translated (`::ffff:0:a.b.c.d`, SIIT), NAT64 (`64:ff9b::/96`) and
+///   6to4 (`2002::/16`).
+/// - Other IPv6: only global unicast (`2000::/3`), minus the IETF protocol
+///   assignments (`2001::/23`: Teredo, benchmarking, ORCHID, …) and the
+///   documentation blocks (`2001:db8::/32`, `3fff::/20`). So loopback,
+///   unspecified, unique local, link-local, site-local, multicast,
+///   discard-only, local-use NAT64 and every unassigned block are not.
+pub(crate) fn is_public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
-            let [a, b, ..] = v4.octets();
+            let [a, b, c, _] = v4.octets();
             !(v4.is_private()
                 || v4.is_loopback()
                 || v4.is_link_local()
@@ -353,20 +375,37 @@ fn is_public(ip: IpAddr) -> bool {
                 || v4.is_multicast()
                 || a == 0
                 || (a == 100 && (64..128).contains(&b)) // shared address space (CGNAT)
+                || (a == 192 && b == 0 && c == 0) // IETF protocol assignments
+                || (a == 192 && b == 88 && c == 99) // 6to4 relay anycast (retired)
                 || (a == 198 && (b == 18 || b == 19)) // benchmarking
                 || a >= 240) // reserved
         }
         IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_public(IpAddr::V4(v4));
+            let s = v6.segments();
+            let v4 = |hi: u16, lo: u16| {
+                IpAddr::V4(std::net::Ipv4Addr::from(
+                    (u32::from(hi) << 16) | u32::from(lo),
+                ))
+            };
+            match s {
+                // IPv4-mapped and IPv4-translated (SIIT).
+                [0, 0, 0, 0, 0, 0xffff, hi, lo] | [0, 0, 0, 0, 0xffff, 0, hi, lo] => {
+                    is_public(v4(hi, lo))
+                }
+                // IPv4-compatible (deprecated), but not `::` or `::1`.
+                [0, 0, 0, 0, 0, 0, hi, lo] => (hi, lo) > (0, 1) && is_public(v4(hi, lo)),
+                // NAT64, well-known prefix.
+                [0x64, 0xff9b, 0, 0, 0, 0, hi, lo] => is_public(v4(hi, lo)),
+                // 6to4.
+                [0x2002, hi, lo, ..] => is_public(v4(hi, lo)),
+                // IETF protocol assignments (Teredo, benchmarking, …).
+                [0x2001, b, ..] if b < 0x200 => false,
+                // Documentation.
+                [0x2001, 0x0db8, ..] => false,
+                [0x3fff, b, ..] if b < 0x1000 => false,
+                // Global unicast is 2000::/3; nothing outside it is public.
+                [first, ..] => first & 0xe000 == 0x2000,
             }
-            let first = v6.segments()[0];
-            !(v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (first & 0xfe00) == 0xfc00 // unique local
-                || (first & 0xffc0) == 0xfe80 // link local
-                || (first == 0x2001 && v6.segments()[1] == 0x0db8)) // documentation
         }
     }
 }
@@ -395,6 +434,60 @@ mod tests {
             "::ffff:10.0.0.1",
         ] {
             assert!(!is_public(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    /// M2 (review test R6): 192.0.0.0/24 (IETF protocol assignments, RFC
+    /// 6890) is not globally reachable, and 192.0.0.192 is a legacy cloud
+    /// metadata address. 192.88.99.0/24 is the retired 6to4 relay anycast.
+    #[test]
+    fn special_purpose_ipv4_blocks_are_not_public() {
+        let open: Vec<&str> = ["192.0.0.192", "192.0.0.1", "192.0.0.170", "192.88.99.1"]
+            .into_iter()
+            .filter(|ip| is_public(ip.parse().unwrap()))
+            .collect();
+        assert!(open.is_empty(), "public for inputs: {open:?}");
+        for ip in ["192.0.1.1", "192.31.196.1", "192.88.98.1", "192.169.0.1"] {
+            assert!(is_public(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    /// L2 (review test R7) and I2 (R8): IPv6 forms that carry an IPv4
+    /// address (NAT64, 6to4, IPv4-compatible, SIIT's IPv4-translated) are
+    /// judged by that address, and only global unicast (`2000::/3`) outside
+    /// the special-purpose blocks is public.
+    #[test]
+    fn ipv6_forms_that_carry_ipv4_and_special_blocks() {
+        let open: Vec<&str> = [
+            "64:ff9b::a9fe:a9fe", // NAT64 of 169.254.169.254
+            "64:ff9b::a00:1",     // NAT64 of 10.0.0.1
+            "64:ff9b:1::a00:1",   // local-use NAT64
+            "2002:a9fe:a9fe::1",  // 6to4 of 169.254.169.254
+            "2002:7f00:1::1",     // 6to4 of 127.0.0.1
+            "::a00:1",            // IPv4-compatible 10.0.0.1
+            "::ffff:0:7f00:1",    // IPv4-translated 127.0.0.1
+            "::ffff:0:a9fe:a9fe", // IPv4-translated 169.254.169.254
+            "2001::1",            // Teredo
+            "2001:2::1",          // benchmarking
+            "3fff::1",            // documentation (RFC 9637)
+            "100::1",             // discard-only
+            "100:0:0:1::1",       // dummy prefix (RFC 9780)
+            "fec0::1",            // site-local
+            "5f00::1",            // SRv6 SIDs
+            "::2",                // reserved
+        ]
+        .into_iter()
+        .filter(|ip| is_public(ip.parse().unwrap()))
+        .collect();
+        assert!(open.is_empty(), "public for input fetching: {open:?}");
+        for ip in [
+            "2606:4700:4700::1111",
+            "2a00:1450:4001::1",
+            "64:ff9b::808:808", // NAT64 of 8.8.8.8
+            "2002:808:808::1",  // 6to4 of 8.8.8.8
+            "::ffff:0:808:808", // IPv4-translated 8.8.8.8
+        ] {
+            assert!(is_public(ip.parse().unwrap()), "{ip}");
         }
     }
 
