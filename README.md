@@ -312,7 +312,7 @@ Any other way to give the server those capabilities works too (file capabilities
 | `MAX_QUEUED_JOBS` | `100` | Beyond this, `POST` returns `503`. |
 | `MAX_ATTEMPTS` | `3` | Runs interrupted by restarts before giving up. |
 | `JOB_TIMEOUT_SECS` | `32400` (9h) | Covers fetching the inputs and running the command. |
-| `UPLOAD_TIMEOUT_SECS` | `JOB_TIMEOUT_SECS` | The upload phase's own deadline, from the command's end: results, declared outputs and the log. Past it the job fails, what it was uploading is aborted, and a log not yet up is left out (the job keeps none), so a job holds its slot at most `JOB_TIMEOUT_SECS` (and the 15 s a stopped job gets to exit) + `UPLOAD_TIMEOUT_SECS`. |
+| `UPLOAD_TIMEOUT_SECS` | `JOB_TIMEOUT_SECS` | The upload phase's own deadline, from the command's end: results, declared outputs and the log. Past it the job fails, what it was uploading is aborted, and a log not yet up is left out (the job keeps none), so a job holds its slot at most `JOB_TIMEOUT_SECS` (and the 15 s a stopped job gets to exit) + `UPLOAD_TIMEOUT_SECS`, besides two steps of the server's own: writing the job's running state to its bucket before, and removing the job's scratch dir after. The slot is free before the job is recorded as finished. |
 | `LOG_MAX_BYTES` | `67108864` (64 MiB) | A longer `job.log` is uploaded as its first and last halves of this, with a note between them of what was left out. At least 64 KiB. |
 | `RESULT_TTL_SECS` | `259200` (3d) | Counted from when the job finishes. |
 | `PRESIGN_TTL_SECS` | `3600` | Max 7 days (SigV4 limit). |
