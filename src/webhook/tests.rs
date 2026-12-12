@@ -319,6 +319,7 @@ fn callback(events: &[JobState]) -> Callback {
         events: events.to_vec(),
         deliveries: vec![],
         stopped: false,
+        key_id: None,
     }
 }
 
@@ -897,4 +898,36 @@ fn a_listed_name_reaches_private_networks_only() {
         assert!(by_net.addr_allowed(true, ip.parse().unwrap()), "{ip}");
         assert!(by_net.addr_allowed(false, ip.parse().unwrap()), "{ip}");
     }
+}
+
+/// Open question 2 and I3: key ids are stable, public and distinct, and
+/// during a rotation a delivery is signed with the job's own key first,
+/// then the other one. A job submitted before key ids counts as the current
+/// key's; one whose key is gone gets no secret.
+#[test]
+fn key_ids_and_rotation_signatures() {
+    let a = ServerKey::new(crate::testutil::SERVER_KEY);
+    let b = ServerKey::new(b"another-server-key-0123456789abcdef0123456789");
+    assert_eq!(a.id(), ServerKey::new(crate::testutil::SERVER_KEY).id());
+    assert_ne!(a.id(), b.id());
+    assert!(a.id().len() == 16 && a.id().bytes().all(|c| c.is_ascii_hexdigit()));
+    let mut wh = crate::testutil::webhooks("", false);
+    wh.key = b.clone();
+    wh.previous = Some(a.clone());
+    let own = wh.signing_secrets(Some(a.id()), JOB_A).unwrap();
+    let both: Vec<String> = own.iter().map(JobSecret::encoded).collect();
+    assert_eq!(
+        both,
+        [a.job_secret(JOB_A).encoded(), b.job_secret(JOB_A).encoded()]
+    );
+    let legacy = wh.signing_secrets(None, JOB_A).unwrap();
+    assert_eq!(legacy[0].encoded(), b.job_secret(JOB_A).encoded());
+    assert!(
+        wh.signing_secrets(Some("0000000000000000"), JOB_A)
+            .is_none()
+    );
+    assert!(wh.key_for(Some("0000000000000000")).is_none());
+    // Without a previous key, one signature.
+    wh.previous = None;
+    assert_eq!(wh.signing_secrets(Some(b.id()), JOB_A).unwrap().len(), 1);
 }

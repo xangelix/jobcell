@@ -114,6 +114,11 @@ pub struct Callback {
     /// The receiver answered `410 Gone`: nothing more is sent for this job.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stopped: bool,
+    /// The id of the server key the job's secret comes from (not a secret;
+    /// see `webhook::ServerKey::id`). Absent for jobs submitted before ids
+    /// were kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,6 +189,10 @@ pub struct JobView {
     /// With a `callback_url`: each delivery so far (no URL).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub deliveries: Vec<DeliveryView>,
+    /// The id of the key the job's secret comes from, for the submit
+    /// response's secret. Never sent.
+    #[serde(skip)]
+    pub callback_key_id: Option<String>,
 }
 
 #[derive(Serialize, Debug)]

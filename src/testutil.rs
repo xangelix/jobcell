@@ -403,6 +403,7 @@ impl Drop for TempDir {
 pub fn webhooks(allow: &str, allow_http: bool) -> Webhooks {
     Webhooks {
         key: ServerKey::new(SERVER_KEY),
+        previous: None,
         targets: Targets::parse(allow, allow_http).expect("allowlist"),
         max_attempts: 25,
         max_age: Duration::from_secs(24 * 3600),

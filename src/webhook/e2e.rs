@@ -1137,3 +1137,105 @@ async fn m1_one_tenant_s_slow_receiver_does_not_delay_another() {
     }
     assert_eq!(held, 4, "requests in flight for the slow tenant");
 }
+
+// ------------------------------------------------------- key rotation (I3)
+
+/// Open question 2 and I3: during a rotation (the old key moved to
+/// CALLBACK_KEY_FILE_PREVIOUS), a job submitted under the old key keeps its
+/// secret: its pending delivery is signed with both keys, its own first, and
+/// an idempotent replay returns the secret it was given. Once its key is
+/// gone, a replay carries no secret.
+#[test]
+fn a_rotation_keeps_each_job_s_secret() {
+    let (s3, rx, scratch) = (FakeS3::start(), Receiver::start(), TempDir::new());
+    fail_once(&rx, 204);
+    let t0 = now();
+    let url = rx.url("/rotate");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let cfg = testutil::config(&s3, &scratch.0, "true", loopback());
+    let first = rt.block_on(async {
+        let engine = Engine::start_with(cfg, Clock::manual(t0)).await.unwrap();
+        let sub = with_callback(&url, None);
+        let first = engine
+            .submit(TENANT, sub, Some("rot-1".into()))
+            .await
+            .unwrap();
+        until(&engine, &first.view.id, "the first attempt", |v| {
+            attempts(v) == 1
+        })
+        .await;
+        first.view
+    });
+    let key = format!("jobs/test/{TENANT}/{}/manifest.json", first.id);
+    wait("the attempt to be persisted", || {
+        s3.object(&key)
+            .is_some_and(|b| String::from_utf8_lossy(&b).contains("HTTP 500"))
+    });
+    rt.shutdown_background();
+    let secret = first.callback_secret.clone().unwrap();
+
+    let new_key = ServerKey::new(b"rotated-server-key-0123456789abcdef0123456789");
+    let mut rotated = testutil::webhooks(LOOPBACK, true);
+    rotated.previous = Some(rotated.key.clone());
+    rotated.key = new_key.clone();
+    let clock = Clock::manual(t0);
+    let (rt, engine) = restart(&s3, &scratch, Some(rotated), clock.clone());
+    rt.block_on(async {
+        let again = engine
+            .submit(TENANT, with_callback(&url, None), Some("rot-1".into()))
+            .await
+            .unwrap();
+        assert!(again.replayed);
+        assert_eq!(again.view.callback_secret.as_deref(), Some(secret.as_str()));
+        // A new job gets the new key's secret.
+        let fresh = engine
+            .submit(
+                TENANT,
+                with_callback(&url, Some(vec![JobState::Queued])),
+                None,
+            )
+            .await
+            .unwrap()
+            .view;
+        assert_eq!(
+            fresh.callback_secret,
+            Some(new_key.job_secret(&fresh.id).encoded())
+        );
+        clock.advance(3600);
+        let reqs = received(&rx, 3).await;
+        let retry = reqs
+            .iter()
+            .skip(1)
+            .find(|r| body(r)["data"]["id"] == first.id.as_str())
+            .expect("the retry");
+        let (id, ts, sigs) = (
+            retry.header("webhook-id").unwrap(),
+            retry.header("webhook-timestamp").unwrap(),
+            retry.header("webhook-signature").unwrap(),
+        );
+        let ts_n: u64 = ts.parse().unwrap();
+        assert_eq!(sigs.split(' ').count(), 2, "{sigs}");
+        assert!(sigs.starts_with(&sign(&secret_bytes(&secret), id, ts_n, &retry.body)));
+        assert!(verify(&secret, id, ts, sigs, &retry.body, ts_n));
+        let theirs = new_key.job_secret(&first.id).encoded();
+        assert!(verify(&theirs, id, ts, sigs, &retry.body, ts_n));
+    });
+    rt.shutdown_background();
+
+    // Rotated again: the job's key is gone.
+    let mut gone = testutil::webhooks(LOOPBACK, true);
+    gone.key = ServerKey::new(b"third-server-key-0123456789abcdef0123456789ab");
+    let (rt, engine) = restart(&s3, &scratch, Some(gone), Clock::manual(t0));
+    rt.block_on(async {
+        let again = engine
+            .submit(TENANT, with_callback(&url, None), Some("rot-1".into()))
+            .await
+            .unwrap();
+        assert!(again.replayed && again.view.callback_secret.is_none());
+    });
+    rt.shutdown_background();
+}

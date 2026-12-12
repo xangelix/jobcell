@@ -9,8 +9,10 @@
 //!   "jobcell webhook v1", info = job id)`. The caller gets it once, as
 //!   `whsec_<base64>`, in the submit response. It is never stored: every
 //!   delivery derives it again, so deliveries survive restarts with no secret
-//!   in the bucket. Rotating the server key therefore changes every job's
-//!   secret, including those with deliveries still pending.
+//!   in the bucket. The job's manifest names its key by a public id instead.
+//!   During a rotation (`CALLBACK_KEY_FILE_PREVIOUS`), every delivery is
+//!   signed with both keys' secrets, the job's own first, and an idempotent
+//!   replay returns the secret of the job's own key.
 //! - **Delivery** (driven by `engine.rs`): at least once, in state order per
 //!   job, by the instance that owns the job. Pending deliveries live in the
 //!   job's manifest and resume after a restart. The `webhook-id` is stable
@@ -59,15 +61,44 @@ const RETRY_CAP_SECS: u64 = 2 * 3600;
 
 // ------------------------------------------------------------------ secrets
 
-/// The server's webhook key. Only HKDF's extracted key is kept.
+/// HKDF `info` for a key's id. A job id (`{instance}.{uuid}`) never equals it.
+const KEY_ID_INFO: &[u8] = b"jobcell key id";
+
+/// The server's webhook key. Only HKDF's extracted key is kept, and a
+/// public id for it.
 #[derive(Clone)]
-pub struct ServerKey(Arc<hkdf::Prk>);
+pub struct ServerKey {
+    prk: Arc<hkdf::Prk>,
+    id: String,
+}
+
+/// An HKDF output length in bytes.
+struct Len(usize);
+
+impl hkdf::KeyType for Len {
+    fn len(&self) -> usize {
+        self.0
+    }
+}
 
 impl ServerKey {
     pub fn new(key: &[u8]) -> Self {
-        ServerKey(Arc::new(
-            hkdf::Salt::new(hkdf::HKDF_SHA256, SALT).extract(key),
-        ))
+        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, SALT).extract(key);
+        let mut id = [0u8; 8];
+        prk.expand(&[KEY_ID_INFO], Len(id.len()))
+            .and_then(|okm| okm.fill(&mut id))
+            .expect("8 bytes is a valid HKDF-SHA256 length");
+        ServerKey {
+            prk: Arc::new(prk),
+            id: hex::encode(id),
+        }
+    }
+
+    /// The key's id: 16 hex digits, from HKDF with its own `info`, so it
+    /// tells nothing about the key or any job's secret. Kept in each job's
+    /// manifest to name the key its secret came from.
+    pub fn id(&self) -> &str {
+        &self.id
     }
 
     /// The job's signing secret: HKDF-SHA256's expand step, with the job id
@@ -76,13 +107,44 @@ impl ServerKey {
         let info = [job_id.as_bytes()];
         // HKDF_SHA256 as the length: its output size, 32 bytes.
         let okm = self
-            .0
+            .prk
             .expand(&info, hkdf::HKDF_SHA256)
             .expect("32 bytes is a valid HKDF-SHA256 length");
         let mut secret = [0u8; SECRET_LEN];
         okm.fill(&mut secret)
             .expect("the buffer has the requested length");
         JobSecret(secret)
+    }
+}
+
+impl crate::config::Webhooks {
+    /// The key a job's secret came from: the one its manifest names, if it is
+    /// still configured (current or previous). A job submitted before key ids
+    /// were kept is taken to be the current key's.
+    pub fn key_for(&self, key_id: Option<&str>) -> Option<&ServerKey> {
+        let Some(id) = key_id else {
+            return Some(&self.key);
+        };
+        std::iter::once(&self.key)
+            .chain(&self.previous)
+            .find(|k| k.id() == id)
+    }
+
+    /// The secrets a job's deliveries are signed with: its own key's first,
+    /// then the other configured key's, so a receiver that holds either
+    /// verifies (Standard Webhooks lists several signatures for this).
+    /// `None` if the job's key is no longer configured.
+    pub fn signing_secrets(&self, key_id: Option<&str>, job_id: &str) -> Option<Vec<JobSecret>> {
+        let own = self.key_for(key_id)?;
+        let others = std::iter::once(&self.key)
+            .chain(&self.previous)
+            .filter(|k| k.id() != own.id());
+        Some(
+            std::iter::once(own)
+                .chain(others)
+                .map(|k| k.job_secret(job_id))
+                .collect(),
+        )
     }
 }
 
@@ -426,16 +488,22 @@ pub enum Answer {
     Refused(String),
 }
 
-/// POST one delivery. The response body is read up to a cap and discarded.
+/// POST one delivery, signed with each of `secrets` (space-separated, as
+/// Standard Webhooks lists them). The response body is read up to a cap and
+/// discarded.
 pub async fn post(
     client: &reqwest::Client,
     url: Url,
     msg_id: &str,
-    secret: &JobSecret,
+    secrets: &[JobSecret],
     body: Vec<u8>,
     timestamp: u64,
 ) -> Answer {
-    let signature = secret.sign(msg_id, timestamp, &body);
+    let signature = secrets
+        .iter()
+        .map(|s| s.sign(msg_id, timestamp, &body))
+        .collect::<Vec<_>>()
+        .join(" ");
     let sent = client
         .post(url)
         .header("content-type", "application/json")

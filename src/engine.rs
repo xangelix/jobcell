@@ -542,13 +542,18 @@ impl Engine {
             events,
             deliveries: vec![],
             stopped: false,
+            key_id: Some(wh.key.id().to_string()),
         }))
     }
 
-    /// A job with a webhook: add its signing secret, derived from the server key.
+    /// A job with a webhook: add its signing secret, derived from the key it
+    /// was submitted under (so a replay after a key rotation returns the same
+    /// secret, as long as that key is still CALLBACK_KEY_FILE_PREVIOUS).
     fn with_secret(&self, mut view: JobView) -> JobView {
         if let (Some(_), Some(wh)) = (&view.callback_events, &self.cfg.webhooks) {
-            view.callback_secret = Some(wh.key.job_secret(&view.id).encoded());
+            view.callback_secret = wh
+                .key_for(view.callback_key_id.as_deref())
+                .map(|k| k.job_secret(&view.id).encoded());
         }
         view
     }
@@ -827,6 +832,7 @@ impl Engine {
             urls_expire_at: None,
             callback_secret: None,
             callback_events: m.callback.as_ref().map(|cb| cb.events.clone()),
+            callback_key_id: m.callback.as_ref().and_then(|cb| cb.key_id.clone()),
             deliveries: m
                 .callback
                 .iter()
@@ -1582,13 +1588,20 @@ impl Engine {
             .expect("deliverers run with webhooks on");
         let m = cell.manifest.borrow().clone();
         let url = m.callback.as_ref().map(|cb| cb.url.as_str()).unwrap_or("");
+        let key_id = m.callback.as_ref().and_then(|cb| cb.key_id.as_deref());
         let answer = if self.clock.now() > d.at.saturating_add(wh.max_age.as_secs()) {
             Answer::Refused("gave up: older than CALLBACK_MAX_AGE_SECS".into())
         } else {
-            match wh.targets.check_url(url) {
+            match (wh.targets.check_url(url), wh.signing_secrets(key_id, &m.id)) {
                 // The allowlist may have changed since the submit.
-                Err(e) => Answer::Refused(format!("refused: {e}")),
-                Ok(url) => {
+                (Err(e), _) => Answer::Refused(format!("refused: {e}")),
+                // Rotated twice since the submit: the receiver's secret is gone.
+                (_, None) => Answer::Refused(
+                    "refused: the key this job's secret comes from is neither \
+                     CALLBACK_KEY_FILE nor CALLBACK_KEY_FILE_PREVIOUS any more"
+                        .into(),
+                ),
+                (Ok(url), Some(secrets)) => {
                     // The tenant's own share first, so the shared slots
                     // (handed out first come, first served) only ever have
                     // a few of one tenant's requests in line.
@@ -1596,9 +1609,8 @@ impl Engine {
                     let _share = share.acquire().await.expect("never closed");
                     let _slot = self.callback_slots.acquire().await.expect("never closed");
                     let msg_id = webhook::delivery_id(&m.id, d.event);
-                    let secret = wh.key.job_secret(&m.id);
                     let body = webhook::payload(&m, &d);
-                    webhook::post(client, url, &msg_id, &secret, body, self.clock.now()).await
+                    webhook::post(client, url, &msg_id, &secrets, body, self.clock.now()).await
                 }
             }
         };

@@ -65,6 +65,10 @@ pub struct Config {
 pub struct Webhooks {
     /// The server key every job's signing secret is derived from.
     pub key: crate::webhook::ServerKey,
+    /// During a rotation, the key before it (`CALLBACK_KEY_FILE_PREVIOUS`):
+    /// jobs submitted under it keep their secret, and every delivery is
+    /// signed with both.
+    pub previous: Option<crate::webhook::ServerKey>,
     /// Where callbacks may go besides public addresses.
     pub targets: crate::webhook::Targets,
     /// Attempts per delivery before it is given up.
@@ -246,11 +250,19 @@ fn webhooks(job_user: Option<crate::isolation::JobUser>) -> Result<Option<Webhoo
     let max_pending = opt_num::<usize>("CALLBACK_MAX_PENDING")?.map(|n| n.max(1));
     let max_pending_per_tenant =
         opt_num::<usize>("CALLBACK_MAX_PENDING_PER_TENANT")?.map(|n| n.max(1));
+    let previous = read_key("CALLBACK_KEY_FILE_PREVIOUS", job_user)?;
     let Some(key) = read_key("CALLBACK_KEY_FILE", job_user)? else {
+        if previous.is_some() {
+            return Err("CALLBACK_KEY_FILE_PREVIOUS needs CALLBACK_KEY_FILE".into());
+        }
         return Ok(None);
     };
+    if previous.as_ref().is_some_and(|p| p.id() == key.id()) {
+        return Err("CALLBACK_KEY_FILE_PREVIOUS holds the same key as CALLBACK_KEY_FILE".into());
+    }
     Ok(Some(Webhooks {
         key,
+        previous,
         targets,
         max_attempts,
         max_age,

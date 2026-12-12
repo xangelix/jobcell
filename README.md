@@ -51,7 +51,7 @@ Job ids are `{instance}.{uuid}`: any id says which instance owns it (see [Severa
 
 ### Idempotency
 
-Send `Idempotency-Key: <any string up to 255 chars>` with `POST /jobs` to make retries safe. If a job submitted with the same key is queued, running, or succeeded (and not expired), that job is returned with `200` and `Idempotent-Replayed: true` instead of starting another. If it failed or was cancelled, the key starts a new job. Reusing a key with different `params`, input or output *names*, or `callback_events` is a `409` (URLs may differ, since presigned links change on every request). Keys are per tenant and per instance. A replayed job with a webhook carries its `callback_secret` again: a replay is the same submit.
+Send `Idempotency-Key: <any string up to 255 chars>` with `POST /jobs` to make retries safe. If a job submitted with the same key is queued, running, or succeeded (and not expired), that job is returned with `200` and `Idempotent-Replayed: true` instead of starting another. If it failed or was cancelled, the key starts a new job. Reusing a key with different `params`, input or output *names*, or `callback_events` is a `409` (URLs may differ, since presigned links change on every request). Keys are per tenant and per instance. A replayed job with a webhook carries its `callback_secret` again, from the key it was submitted under: a replay is the same submit (see [rotating the key](#webhooks)).
 
 A typical client derives the key from what the job is for (`video:ABCD:asr:run-3`), so a client that crashes between submitting and recording the job id can simply submit again.
 
@@ -109,7 +109,7 @@ Each job has its own secret, so a receiver first picks the right one. The simple
 
 **Secrets.** A job's secret is derived, never stored: `HKDF-SHA256` with the server key as input, the fixed salt `jobcell webhook v1`, and the job id as `info`. Every delivery derives it again, so no secret is ever written to the bucket or logged, and deliveries survive restarts. Two consequences:
 
-- **Rotating `CALLBACK_KEY_FILE` changes every job's secret.** Deliveries still pending are then signed with the new secrets, so receivers that hold the old ones reject them until they give up. Rotate when nothing is pending (`deliveries` on recent jobs), or accept losing those deliveries.
+- **Rotating the key.** Each job's manifest names the key its secret came from, by a public id (16 hex digits from HKDF, which tell nothing about the key). To rotate, move the old key to `CALLBACK_KEY_FILE_PREVIOUS` and the new one to `CALLBACK_KEY_FILE`, and restart. New jobs get secrets from the new key. A job submitted under the old one keeps its secret: every delivery is signed with both keys (`webhook-signature: v1,<its own> v1,<the other>`, as Standard Webhooks lists several), so its receiver verifies, and an idempotent replay returns the secret it was first given. Remove `CALLBACK_KEY_FILE_PREVIOUS` once no job of the old key can still have a delivery pending or be replayed: `CALLBACK_MAX_AGE_SECS` after the last one reached its final state, and `RESULT_TTL_SECS` after it finished. After that, a job whose key is gone gets no secret on a replay, and its deliveries are refused rather than sent with a signature its receiver can't check.
 - A job's secret is as safe as the server key: anyone with the key can sign for any job. The key file is read once at startup, only HKDF's extracted key is kept in memory, and `CALLBACK_KEY_FILE` is removed from the job command's environment. That doesn't hide the file: its path is no secret (compose mounts it at `/run/secrets/callback.key`), and a job that runs as the server's own user can read it, then sign for any job. So with webhooks on, run jobs as another user (`JOB_USER`, see [Security](#security)) and make the key file the server's only (its owner, mode `0400`). The server refuses to start if the job's user could read the file, and warns at startup when webhooks are on without `JOB_USER`.
 
 #### Webhook targets
@@ -273,6 +273,7 @@ Any other way to give the server those capabilities works too (file capabilities
 | `MAX_INPUT_BYTES` | `68719476736` (64 GiB) | Total input bytes per job; `0` = no limit. Inputs live on the scratch volume while the job runs. |
 | `INPUT_ALLOW_PRIVATE` | `false` | Allow input URLs on loopback/private/link-local addresses. |
 | `CALLBACK_KEY_FILE` | unset | Path to the webhook signing key, at least 32 bytes of text (`openssl rand -hex 32 > key`; surrounding whitespace is ignored). Unset: webhooks are off and a `callback_url` is a `400`. See [Webhooks](#webhooks). |
+| `CALLBACK_KEY_FILE_PREVIOUS` | unset | During a key rotation, the key before `CALLBACK_KEY_FILE`: jobs submitted under it keep their secret, and every delivery is signed with both. See [Webhooks](#webhooks). |
 | `CALLBACK_ALLOW` | empty | Internal webhook receivers: CIDRs, addresses and host names. See [Webhook targets](#webhook-targets). |
 | `CALLBACK_ALLOW_HTTP` | `false` | Allow plain http to `CALLBACK_ALLOW` targets (never to anything else). |
 | `CALLBACK_MAX_ATTEMPTS` | `25` | Attempts per webhook delivery before it is given up. |
