@@ -192,11 +192,13 @@ impl Store {
         Ok(())
     }
 
-    /// Delete everything under a job's prefix except its manifest (a
-    /// cancelled job whose webhooks are still being delivered).
-    pub async fn delete_all_but_manifest(&self, prefix: &str) -> Result<()> {
-        for obj in self.list(prefix).await? {
-            if !obj.key.ends_with("/manifest.json") {
+    /// Delete everything of a job except its manifest (a cancelled job
+    /// whose webhooks are still being delivered). Only the manifest's own
+    /// key is kept: a result file named `manifest.json` goes too.
+    pub async fn delete_all_but_manifest(&self, tenant: &str, id: &str) -> Result<()> {
+        let manifest = self.manifest_key(tenant, id);
+        for obj in self.list(&self.job_prefix(tenant, id)).await? {
+            if obj.key != manifest {
                 self.s3.delete(&obj.key).await?;
             }
         }

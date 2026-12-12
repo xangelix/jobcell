@@ -177,10 +177,46 @@ fn parse_api_keys(raw: &str) -> Result<HashMap<[u8; 32], String>, String> {
     Ok(map)
 }
 
-/// The webhook settings, if `CALLBACK_KEY_FILE` names a key. The file holds
-/// the key as text (surrounding whitespace is ignored); its bytes are the
-/// HKDF input, and only HKDF's extracted key is kept in memory.
-fn webhooks() -> Result<Option<Webhooks>, String> {
+/// A webhook key from the file the variable `name` names, if it is set. The
+/// file holds the key as text (surrounding whitespace is ignored); its bytes
+/// are the HKDF input, and only HKDF's extracted key is kept in memory. With
+/// `JOB_USER`, the file must not be readable by the job's user.
+fn read_key(
+    name: &str,
+    job_user: Option<crate::isolation::JobUser>,
+) -> Result<Option<crate::webhook::ServerKey>, String> {
+    let Some(path) = var(name) else {
+        return Ok(None);
+    };
+    let file = std::fs::File::open(&path).map_err(|e| format!("{name} {path}: {e}"))?;
+    if let Some(user) = job_user {
+        let meta = file.metadata().map_err(|e| format!("{name} {path}: {e}"))?;
+        if crate::isolation::readable_by(&meta, user) {
+            return Err(format!(
+                "{name} {path}: JOB_USER {}:{} could read it; make it the server's only \
+                 (owned by the server's user, mode 0400)",
+                user.uid, user.gid
+            ));
+        }
+    }
+    let mut raw = Vec::new();
+    std::io::Read::read_to_end(&mut &file, &mut raw).map_err(|e| format!("{name} {path}: {e}"))?;
+    let key = raw.trim_ascii();
+    if key.len() < MIN_KEY_BYTES {
+        return Err(format!(
+            "{name} {path}: the key must be at least {MIN_KEY_BYTES} bytes \
+             (generate one with `openssl rand -hex 32`)"
+        ));
+    }
+    let key = crate::webhook::ServerKey::new(key);
+    // The raw bytes are not needed again.
+    crate::webhook::wipe(&mut raw);
+    Ok(Some(key))
+}
+
+/// The webhook settings, if `CALLBACK_KEY_FILE` names a key (see
+/// [`read_key`]).
+fn webhooks(job_user: Option<crate::isolation::JobUser>) -> Result<Option<Webhooks>, String> {
     // Parsed even without a key, so a typo fails at startup either way.
     let targets = crate::webhook::Targets::parse(
         var("CALLBACK_ALLOW").as_deref().unwrap_or(""),
@@ -190,21 +226,9 @@ fn webhooks() -> Result<Option<Webhooks>, String> {
     let max_attempts = num("CALLBACK_MAX_ATTEMPTS", 25u32)?.max(1);
     let max_age = Duration::from_secs(num("CALLBACK_MAX_AGE_SECS", 24 * 3600)?);
     let timeout = Duration::from_secs(num("CALLBACK_TIMEOUT_SECS", 15)?.clamp(1, 300));
-    let Some(path) = var("CALLBACK_KEY_FILE") else {
+    let Some(key) = read_key("CALLBACK_KEY_FILE", job_user)? else {
         return Ok(None);
     };
-    let raw = std::fs::read(&path).map_err(|e| format!("CALLBACK_KEY_FILE {path}: {e}"))?;
-    let key = raw.trim_ascii();
-    if key.len() < MIN_KEY_BYTES {
-        return Err(format!(
-            "CALLBACK_KEY_FILE {path}: the key must be at least {MIN_KEY_BYTES} bytes \
-             (generate one with `openssl rand -hex 32`)"
-        ));
-    }
-    let key = crate::webhook::ServerKey::new(key);
-    // The raw bytes are not needed again.
-    let mut raw = raw;
-    crate::webhook::wipe(&mut raw);
     Ok(Some(Webhooks {
         key,
         targets,
@@ -261,7 +285,7 @@ impl Config {
             janitor_interval: Duration::from_secs(num("JANITOR_INTERVAL_SECS", 900)?.max(10)),
             max_wait: Duration::from_secs(num("MAX_WAIT_SECS", 60)?),
 
-            webhooks: webhooks()?,
+            webhooks: webhooks(job_user)?,
         };
         if cfg.presign_ttl.as_secs() > 7 * 24 * 3600 {
             return Err("PRESIGN_TTL_SECS cannot exceed 7 days (SigV4 limit)".into());

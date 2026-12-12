@@ -21,7 +21,8 @@
 //!   changes the job's own outcome.
 //! - **Targets.** Stricter than input URLs: https only, no credentials in the
 //!   URL, no redirects, no proxies, and connections only to the public
-//!   addresses that were checked when the name was resolved. Internal
+//!   addresses (`fetch::is_public`, the check input fetching uses too) that
+//!   were checked when the name was resolved. Internal
 //!   receivers need `CALLBACK_ALLOW` (CIDRs and host names); plain http goes
 //!   only to those, and only with `CALLBACK_ALLOW_HTTP=true`. A URL is checked
 //!   at submit and again before every attempt, and never appears in errors or
@@ -185,31 +186,6 @@ fn canonical(ip: IpAddr) -> IpAddr {
     }
 }
 
-/// Public, for a callback: stricter than input fetching's check. IPv6 forms
-/// that carry an IPv4 address (IPv4-compatible `::a.b.c.d`, NAT64
-/// `64:ff9b::/96`, 6to4 `2002::/16`) are judged by that address, and
-/// Teredo, site-local, discard-only and local-use NAT64 are never public.
-fn public(ip: IpAddr) -> bool {
-    let IpAddr::V6(v6) = canonical(ip) else {
-        return fetch::is_public(ip);
-    };
-    let s = v6.segments();
-    let v4 = |hi: u16, lo: u16| {
-        IpAddr::V4(std::net::Ipv4Addr::from(
-            (u32::from(hi) << 16) | u32::from(lo),
-        ))
-    };
-    match s {
-        // IPv4-compatible (deprecated), but not `::` or `::1`.
-        [0, 0, 0, 0, 0, 0, hi, lo] if (hi, lo) > (0, 1) => fetch::is_public(v4(hi, lo)),
-        [0x64, 0xff9b, 0, 0, 0, 0, hi, lo] => fetch::is_public(v4(hi, lo)),
-        [0x2002, hi, lo, ..] => fetch::is_public(v4(hi, lo)),
-        [0x2001, 0, ..] | [0x64, 0xff9b, 1, ..] | [0x100, 0, 0, 0, ..] => false,
-        [first, ..] if first & 0xffc0 == 0xfec0 => false,
-        _ => fetch::is_public(ip),
-    }
-}
-
 impl Targets {
     /// `CALLBACK_ALLOW`: CIDRs (`10.0.0.0/8`, `fd00::/8`), single addresses
     /// and host names (`hooks.internal`, matched exactly), separated by
@@ -282,7 +258,7 @@ impl Targets {
             IpAddr::V4(v4) => v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast(),
             IpAddr::V6(v6) => v6.is_unspecified() || v6.is_multicast(),
         };
-        !never && (host_listed || self.net_listed(ip) || public(ip))
+        !never && (host_listed || self.net_listed(ip) || fetch::is_public(ip))
     }
 
     /// Check a callback URL, at submit and before every attempt. Host names

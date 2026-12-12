@@ -109,7 +109,7 @@ Each job has its own secret, so a receiver first picks the right one. The simple
 **Secrets.** A job's secret is derived, never stored: `HKDF-SHA256` with the server key as input, the fixed salt `jobcell webhook v1`, and the job id as `info`. Every delivery derives it again, so no secret is ever written to the bucket or logged, and deliveries survive restarts. Two consequences:
 
 - **Rotating `CALLBACK_KEY_FILE` changes every job's secret.** Deliveries still pending are then signed with the new secrets, so receivers that hold the old ones reject them until they give up. Rotate when nothing is pending (`deliveries` on recent jobs), or accept losing those deliveries.
-- A job's secret is as safe as the server key: anyone with the key can sign for any job. The key file is read once at startup, only HKDF's extracted key is kept in memory, and `CALLBACK_KEY_FILE` is removed from the job command's environment. The job command still runs as the same user, though, so it could read the file if it knew the path.
+- A job's secret is as safe as the server key: anyone with the key can sign for any job. The key file is read once at startup, only HKDF's extracted key is kept in memory, and `CALLBACK_KEY_FILE` is removed from the job command's environment. That doesn't hide the file: its path is no secret (compose mounts it at `/run/secrets/callback.key`), and a job that runs as the server's own user can read it, then sign for any job. So with webhooks on, run jobs as another user (`JOB_USER`, see [Security](#security)) and make the key file the server's only (its owner, mode `0400`). The server refuses to start if the job's user could read the file, and warns at startup when webhooks are on without `JOB_USER`.
 
 #### Webhook targets
 
@@ -118,7 +118,7 @@ Callback URLs come from tenants, so the server guards them more strictly than in
 - **https only**, with the system's CA certificates, and no `user:password@` in the URL.
 - **No redirects:** a `3xx` is a failed attempt (update the URL instead).
 - **No proxies:** `HTTPS_PROXY` and friends are ignored.
-- **Public addresses only:** a URL whose host is, or resolves to, a loopback, private, link-local, shared (CGNAT), metadata or other non-public address is refused. The check runs on the resolved addresses, and the connection is made to exactly those, so a DNS answer can't change between the check and the connection. Connections aren't reused.
+- **Public addresses only:** a URL whose host is, or resolves to, a loopback, private, link-local, shared (CGNAT), metadata or other non-public address is refused. "Public" is the same check input URLs get (see [Inputs](#api)). The check runs on the resolved addresses, and the connection is made to exactly those, so a DNS answer can't change between the check and the connection. Connections aren't reused.
 - **Checked twice:** at submit, and again before every attempt (so a changed allowlist applies to pending deliveries after a restart; a refused one fails without being sent).
 - **Never echoed:** the URL is never returned by the API, and no error or log line carries it (its path or query may hold a token).
 

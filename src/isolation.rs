@@ -258,6 +258,15 @@ const CAP_KILL: u32 = 5;
 const CAP_SETGID: u32 = 6;
 const CAP_SETUID: u32 = 7;
 
+/// Whether `user` could read a file with this owner, group and mode (it has
+/// no supplementary groups). Its owner could, whatever the mode: an owner can
+/// change it.
+pub fn readable_by(meta: &std::fs::Metadata, user: JobUser) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let mode = meta.mode();
+    meta.uid() == user.uid || (meta.gid() == user.gid && mode & 0o040 != 0) || mode & 0o004 != 0
+}
+
 /// This process's effective capabilities (`CapEff` in `/proc/self/status`).
 pub fn effective_caps() -> Result<u64, String> {
     let status = std::fs::read_to_string("/proc/self/status")
@@ -405,6 +414,38 @@ mod tests {
             }))
         );
         assert!(job_user_setting(Some("Server")).is_err());
+    }
+
+    #[test]
+    fn a_file_is_readable_by_its_owner_its_group_or_anyone() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = crate::testutil::TempDir::new();
+        let path = dir.0.join("key");
+        std::fs::write(&path, "k").unwrap();
+        let meta = |mode: u32| {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            std::fs::metadata(&path).unwrap()
+        };
+        let m = meta(0o400);
+        let (me, my_group) = (m.uid(), m.gid());
+        let other = JobUser {
+            uid: me + 1,
+            gid: my_group + 1,
+        };
+        let in_my_group = JobUser {
+            uid: me + 1,
+            gid: my_group,
+        };
+        let owner = JobUser {
+            uid: me,
+            gid: my_group + 1,
+        };
+        assert!(!readable_by(&meta(0o400), other));
+        assert!(!readable_by(&meta(0o400), in_my_group));
+        assert!(readable_by(&meta(0o440), in_my_group));
+        assert!(!readable_by(&meta(0o440), other));
+        assert!(readable_by(&meta(0o404), other));
+        assert!(readable_by(&meta(0o000), owner));
     }
 
     #[test]

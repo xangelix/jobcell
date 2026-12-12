@@ -263,6 +263,11 @@ impl Engine {
         isolation::protect_server()?;
         if let Some(user) = cfg.job_user {
             user.check()?;
+        } else if cfg.webhooks.is_some() {
+            tracing::warn!(
+                "webhooks are on, but jobs run as the server's own user (JOB_USER is unset), so \
+                 a job could read CALLBACK_KEY_FILE and sign for any job; see README, Security"
+            );
         }
         let store = Store::new(&cfg)?;
 
@@ -1332,10 +1337,9 @@ impl Engine {
         let delivering =
             self.deliverers.lock().unwrap().contains_key(id) && webhook::next_pending(&m).is_some();
         if delivering {
-            let prefix = self.store.job_prefix(&m.tenant, &m.id);
             let kept = async {
                 self.store.put_manifest(&m).await?;
-                self.store.delete_all_but_manifest(&prefix).await?;
+                self.store.delete_all_but_manifest(&m.tenant, &m.id).await?;
                 if let Some(key) = &m.idempotency_key {
                     self.store.drop_key_record(&m.tenant, key, &m.id).await?;
                 }

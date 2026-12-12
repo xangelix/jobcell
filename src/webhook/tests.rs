@@ -835,3 +835,23 @@ fn the_job_id_can_be_read_back_from_the_delivery_id() {
         }
     }
 }
+
+/// M2 and I2 (review tests R6 and R8), for callbacks: the one address check
+/// input fetching uses refuses the IETF protocol block (192.0.0.192 is a
+/// cloud metadata address) and SIIT's IPv4-translated loopback.
+#[test]
+fn callbacks_share_the_strict_address_check() {
+    let t = Targets::default();
+    for ip in [
+        "192.0.0.192",
+        "192.88.99.1",
+        "::ffff:0:7f00:1",
+        "3fff::1",
+        "100:0:0:1::1",
+    ] {
+        let ip: IpAddr = ip.parse().unwrap();
+        assert!(!t.addr_allowed(false, ip), "{ip}");
+        assert!(!fetch::is_public(ip), "{ip}");
+    }
+    assert!(t.addr_allowed(false, "::ffff:0:808:808".parse().unwrap()));
+}
