@@ -1575,8 +1575,9 @@ impl Engine {
     }
 
     /// Upload the log from the server's handle on it, cut to its head and
-    /// tail past `LOG_MAX_BYTES` (a copy at the scratch dir's top, which
-    /// only the server can write, removed after).
+    /// tail past `LOG_MAX_BYTES` (a copy made at the scratch dir's top, which
+    /// only the server can write, and unlinked there at once: only its handle
+    /// holds it, so it is gone once the upload ends or is given up).
     async fn upload_log(&self, id: &str, log: &std::fs::File) -> Result<(), S3Error> {
         let key = self.store.log_key(&self.cell(id).tenant, id);
         let (len, max) = (log.metadata()?.len(), self.cfg.log_max_bytes);
@@ -1589,11 +1590,8 @@ impl Engine {
         }
         let (log, root) = (log.try_clone()?, self.cfg.scratch_dir.clone());
         let rel = PathBuf::from(format!("{id}.log"));
-        let (r, n) = (root.clone(), rel.clone());
-        let cut = safefs::blocking(move || cut_log(&log, len, max, &r, &n)).await?;
-        let uploaded = self.store.upload_file(cut, &key).await.map(drop);
-        let _ = tokio::fs::remove_file(root.join(rel)).await;
-        uploaded
+        let cut = safefs::blocking(move || cut_log(&log, len, max, &root, &rel)).await?;
+        self.store.upload_file(cut, &key).await.map(drop)
     }
 
     async fn finish(&self, id: &str, outcome: Outcome) {
@@ -2050,8 +2048,11 @@ impl Engine {
     }
 }
 
-/// A copy of `log` (`len` bytes, more than `max`) at `root/rel`: its first
-/// and last `max / 2` bytes, and a note between them of what was left out.
+/// A copy of `log` (`len` bytes, more than `max`): its first and last
+/// `max / 2` bytes, and a note between them of what was left out. Created
+/// at `root/rel` and unlinked at once, before anything is written to it, so
+/// nothing is left behind however its upload ends (a cancel, the deadline)
+/// or this copy does; the handle returned is all that holds it.
 fn cut_log(
     log: &std::fs::File,
     len: u64,
@@ -2063,6 +2064,7 @@ fn cut_log(
     use std::os::unix::fs::FileExt as _;
     let half = max / 2;
     let mut out = safefs::create_file(root, rel, safefs::Perms::exact(0o600))?;
+    std::fs::remove_file(root.join(rel))?;
     let copy = |from: u64, n: u64, out: &mut std::fs::File| -> std::io::Result<()> {
         let mut buf = vec![0; 1 << 20];
         let mut done = 0;

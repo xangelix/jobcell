@@ -2108,6 +2108,44 @@ async fn n2_the_log_upload_keeps_to_the_upload_deadline() {
     assert_eq!(vb.state, JobState::Succeeded, "{:?}", vb.error);
 }
 
+/// Re-review of f4b7233: the cut log's copy at the scratch dir's top was removed
+/// only once its upload returned, so a cancel or the upload deadline that
+/// won meanwhile left it there (the size of LOG_MAX_BYTES) until a restart.
+/// It is unlinked as soon as it is made: none is left, however the upload
+/// ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cut_log_s_copy_is_never_left_behind() {
+    for ends_by in ["a cancel", "the upload deadline"] {
+        let (s3, bin, scratch) = (FakeS3::start(), TempDir::new(), TempDir::new());
+        let hold = Hold::on_every(&s3, |r| r.method == "PUT" && r.path.ends_with("/job.log"));
+        let mut cfg = testutil::config(&s3, &scratch.0, &huge_log(&bin, "64M"), None);
+        (cfg.log_max_bytes, cfg.upload_timeout) = (4 * MIB as u64, Duration::from_secs(2));
+        let engine = Engine::start(cfg).await.unwrap();
+        let job = submit(&engine, TENANT, json!({})).await;
+        hold.wait_held().await;
+        if ends_by == "a cancel" {
+            engine.cancel(TENANT, &job.id).await.unwrap();
+            let manifest_key = format!("jobs/test/{TENANT}/{}/manifest.json", job.id);
+            eventually("the job to be gone", || s3.object(&manifest_key).is_none()).await;
+        } else {
+            let v = finished(&engine, &job.id).await;
+            assert!(v.log_url.is_none(), "the job kept a log it never uploaded");
+        }
+        hold.release();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let left: Vec<_> = std::fs::read_dir(&scratch.0)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".log"))
+            .collect();
+        eprintln!(
+            "log copy: a cut log's upload ended by {ends_by}: copies left at the scratch top: {left:?}"
+        );
+        assert!(left.is_empty(), "{ends_by}: {left:?}");
+    }
+}
+
 /// Review N2: a cancel just as the job is recorded as finished is never
 /// lost: it either cancels the job (202) or, if the job is already being
 /// recorded, waits for that and deletes it as a finished job (204).
