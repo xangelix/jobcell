@@ -18,7 +18,8 @@
 //!   alone can (a key file of mode 0400), can't get back to the server's
 //!   user, and can't signal or trace the server. Without it, a job runs as
 //!   the server's own user, so it can read any file the server can read and
-//!   signal the server (README, "Security").
+//!   signal the server (README, "Security"); `JOB_USER=server` says so
+//!   explicitly.
 //!
 //! Jobs share one user (the server's, or `JOB_USER`), so a job can reach
 //! the scratch dirs of other jobs running at the same time.
@@ -55,6 +56,17 @@ use std::path::Path;
 pub struct JobUser {
     pub uid: u32,
     pub gid: u32,
+}
+
+/// `JOB_USER`: unset, `server` (jobs run as the server's own user, which is
+/// also what unset means, but chosen explicitly), or `<uid>:<gid>`. Returns
+/// the user, if any, and whether `server` was chosen.
+pub fn job_user_setting(raw: Option<&str>) -> Result<(Option<JobUser>, bool), String> {
+    match raw.map(str::trim) {
+        None => Ok((None, false)),
+        Some("server") => Ok((None, true)),
+        Some(user) => JobUser::parse(user).map(|u| (Some(u), false)),
+    }
 }
 
 impl JobUser {
@@ -380,6 +392,20 @@ pub fn protect_server() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn job_user_is_numbers_or_server() {
+        assert_eq!(job_user_setting(None), Ok((None, false)));
+        assert_eq!(job_user_setting(Some(" server ")), Ok((None, true)));
+        assert_eq!(
+            job_user_setting(Some("65533:65532")).map(|(u, _)| u),
+            Ok(Some(JobUser {
+                uid: 65533,
+                gid: 65532
+            }))
+        );
+        assert!(job_user_setting(Some("Server")).is_err());
+    }
 
     #[test]
     fn job_user_parses_numbers_only() {

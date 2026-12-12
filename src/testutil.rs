@@ -302,6 +302,7 @@ pub fn config(s3: &FakeS3, scratch: &Path, command: &str) -> Config {
         job_mode: JobMode::Oneshot,
         worker_ready_timeout: Duration::from_secs(10),
         job_user: None,
+        jobs_as_server: false,
         max_concurrent_jobs: 4,
         max_queued_jobs: 16,
         max_attempts: 3,

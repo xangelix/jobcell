@@ -197,6 +197,8 @@ impl Engine {
         if let Some(user) = cfg.job_user {
             isolation::prepare_scratch(&cfg.scratch_dir, user)?;
             tracing::info!("jobs run as uid {}, gid {}", user.uid, user.gid);
+        } else if cfg.jobs_as_server {
+            tracing::info!("jobs run as the server's own user (JOB_USER=server)");
         }
         // Anything left in scratch belongs to a previous process; it is unrecoverable.
         if let Err(e) = clear_dir(&cfg.scratch_dir, cfg.job_user).await {

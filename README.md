@@ -148,7 +148,7 @@ Tenants are API-key holders who may be hostile to each other. The job command is
 - **Make the server read or write a file for it.** The work dir is the job's to change, so the server walks every path below the scratch dir one component at a time with `O_NOFOLLOW` (the effect of `openat2`'s `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`) and reads only regular files, without blocking. A link, a FIFO or a device in place of `$JOB_PROGRESS`, `$JOB_ERROR_FILE` or a result is ignored. The log is uploaded from the server's own handle on it, never by path. What the server writes there (params, inputs, progress) it creates new, never through a link.
 - **Pass a result off as the server's state.** Result files are never taken for manifests (see [What counts as a manifest](#how-the-state-works-without-a-database)).
 
-**Jobs as another user (`JOB_USER`).** By default a job runs as the server's own user, so it can still read every file the server can read and send the server signals (`kill $PPID`). Set `JOB_USER=<uid>:<gid>` to run jobs, and workers, as another user instead; then a job can read no file only the server can (mode `0400`), can't get back to the server's user, and can't signal or trace the server. The server then needs:
+**Jobs as another user (`JOB_USER`).** By default a job runs as the server's own user, so it can still read every file the server can read and send the server signals (`kill $PPID`). `JOB_USER=server` says so explicitly: jobs run as the server's own user, as when it is unset, by the operator's choice. Set `JOB_USER=<uid>:<gid>` to run jobs, and workers, as another user instead; then a job can read no file only the server can (mode `0400`), can't get back to the server's user, and can't signal or trace the server. The server then needs:
 
 - `CAP_SETUID` and `CAP_SETGID`, to start jobs as that user;
 - `CAP_KILL`, to stop them: a cancel, a timeout and a shutdown signal another user's processes;
@@ -189,7 +189,7 @@ Any other way to give the server those capabilities works too (file capabilities
 | `JOB_MODE` | `oneshot` | `oneshot`: one process per job. `worker`: persistent workers (see above). |
 | `WORKER_READY_TIMEOUT_SECS` | `1800` | Worker mode: how long a worker may take to report ready. |
 | `SCRATCH_DIR` | `/scratch` | Wiped at startup. |
-| `JOB_USER` | unset | `<uid>:<gid>`: run jobs (and workers) as this user and group instead of the server's own. See [Security](#security). |
+| `JOB_USER` | unset | `<uid>:<gid>`: run jobs (and workers) as this user and group instead of the server's own. `server`: run them as the server's own user, explicitly. See [Security](#security). |
 | `MAX_CONCURRENT_JOBS` | `2` | Also bounds scratch usage: a slot is held through the upload. In worker mode, the number of workers. |
 | `MAX_QUEUED_JOBS` | `100` | Beyond this, `POST` returns `503`. |
 | `MAX_ATTEMPTS` | `3` | Runs interrupted by restarts before giving up. |

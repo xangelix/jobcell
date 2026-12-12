@@ -32,6 +32,9 @@ pub struct Config {
     /// `JOB_USER`: run jobs as this user and group instead of the server's
     /// own (see `isolation.rs`).
     pub job_user: Option<crate::isolation::JobUser>,
+    /// `JOB_USER=server`: jobs run as the server's own user, as without
+    /// `JOB_USER`, but by the operator's explicit choice.
+    pub jobs_as_server: bool,
     pub max_concurrent_jobs: usize,
     pub max_queued_jobs: usize,
     pub max_attempts: u32,
@@ -156,6 +159,8 @@ impl Config {
     pub fn from_env() -> Result<Self, String> {
         let s3_endpoint = req("S3_ENDPOINT")?;
         let result_ttl = Duration::from_secs(num("RESULT_TTL_SECS", 3 * 24 * 3600)?);
+        let (job_user, jobs_as_server) =
+            crate::isolation::job_user_setting(var("JOB_USER").as_deref())?;
         let cfg = Config {
             instance: instance_name(var("INSTANCE_ID").as_deref().unwrap_or("default"))?,
             listen: var("LISTEN_ADDR").unwrap_or_else(|| "0.0.0.0:8080".into()),
@@ -180,9 +185,8 @@ impl Config {
                 }
             },
             worker_ready_timeout: Duration::from_secs(num("WORKER_READY_TIMEOUT_SECS", 1800)?),
-            job_user: var("JOB_USER")
-                .map(|v| crate::isolation::JobUser::parse(&v))
-                .transpose()?,
+            job_user,
+            jobs_as_server,
             max_concurrent_jobs: num("MAX_CONCURRENT_JOBS", 2)?.max(1),
             max_queued_jobs: num("MAX_QUEUED_JOBS", 100)?,
             max_attempts: num("MAX_ATTEMPTS", 3)?.max(1),
