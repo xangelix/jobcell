@@ -1865,4 +1865,6 @@ impl Engine {
 #[cfg(test)]
 mod multipart_tests;
 #[cfg(test)]
+mod real_s3_tests;
+#[cfg(test)]
 mod tests;

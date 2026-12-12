@@ -1143,6 +1143,115 @@ mod tests {
         assert!(got.ends_with(PRESIGNED_UPLOAD_PART_SIGNATURE), "{got}");
     }
 
+    /// What a real store does with the requests a multipart upload makes:
+    /// a part whose signed SHA-256 doesn't match its bytes, the ETags, a
+    /// completion naming a wrong ETag, an upload of one empty part, the
+    /// paging of ListMultipartUploads and the sweep. Ignored by default; run
+    /// like the tests in `engine/real_s3_tests.rs`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs a real S3 store: see engine/real_s3_tests.rs"]
+    async fn real_s3_multipart_requests() {
+        use crate::testutil::{RealStore, TempDir};
+        let store = RealStore::from_env();
+        let bucket = format!("jc-{}", &uuid::Uuid::now_v7().simple().to_string()[20..]);
+        let parts = Parts {
+            size: multipart::MIN_PART,
+            concurrency: 2,
+        };
+        let keys = (store.access_key.as_str(), store.secret_key.as_str());
+        let endpoint = store.endpoint.as_str();
+        let client =
+            Arc::new(Client::new(endpoint, endpoint, &bucket, "us-east-1", keys, parts).unwrap());
+        client.create_bucket().await.unwrap();
+        let dir = TempDir::new();
+        let file = |name: &str, len: usize| {
+            let path = dir.0.join(name);
+            std::fs::write(&path, vec![7u8; len]).unwrap();
+            Arc::new(std::fs::File::open(path).unwrap())
+        };
+        let octet = "application/octet-stream";
+        let part_query = |id: &str| {
+            [
+                ("partNumber", "1".to_string()),
+                ("uploadId", id.to_string()),
+            ]
+        };
+
+        // A part whose bytes aren't what its signed hash says.
+        let up = client.create_upload("k/hash", octet).await.unwrap();
+        let wrong = hex(digest::digest(&digest::SHA256, b"other bytes").as_ref());
+        let body = reqwest::Body::from(vec![7u8; 1024]);
+        let got = client
+            .send(
+                Method::PUT,
+                "k/hash",
+                &part_query(&up.id),
+                &wrong,
+                &[],
+                Some((body, 1024)),
+            )
+            .await;
+        eprintln!("real S3: a part with a wrong signed hash: {got:?}");
+        assert!(matches!(&got, Err(Error::Status(s, _)) if *s == StatusCode::BAD_REQUEST));
+        up.abort().await;
+
+        // The ETag form, and a completion that names a wrong one.
+        let up = client.create_upload("k/etag", octet).await.unwrap();
+        let f = file("five", multipart::MIN_PART as usize);
+        let etag = client
+            .upload_part("k/etag", &up.id, 1, &f, (0, multipart::MIN_PART))
+            .await
+            .unwrap();
+        eprintln!("real S3: a part's ETag: {etag}");
+        let got = client
+            .complete_upload("k/etag", &up.id, &["\"0123\"".into()])
+            .await;
+        eprintln!("real S3: a completion naming a wrong ETag: {got:?}");
+        assert!(got.is_err());
+        up.abort().await;
+
+        // One empty part (an empty output in a caller's multipart upload).
+        let up = client.create_upload("k/empty", octet).await.unwrap();
+        let f = file("empty", 0);
+        let got = async {
+            let etag = client.upload_part("k/empty", &up.id, 1, &f, (0, 0)).await?;
+            client.complete_upload("k/empty", &up.id, &[etag]).await
+        }
+        .await;
+        let object = client.get("k/empty").await.unwrap().map(|b| b.len());
+        eprintln!("real S3: one empty part: {got:?}; the object: {object:?} bytes");
+        if got.is_ok() {
+            up.close();
+        } else {
+            up.abort().await;
+        }
+
+        // Paging, and a sweep that leaves an open upload alone.
+        let live = client.create_upload("p/0", octet).await.unwrap();
+        let mut stale = Vec::new();
+        for n in 1..5 {
+            let key = format!("p/{}", n % 3);
+            let up = client.create_upload(&key, octet).await.unwrap();
+            stale.push((key, up.id.clone()));
+            // Not aborted when dropped: closed, as if its process had died.
+            up.close();
+        }
+        let listed = client.list_uploads("p/", 2).await.unwrap();
+        eprintln!("real S3: 5 uploads listed 2 a page: {} found", listed.len());
+        assert_eq!(listed.len(), 5, "{listed:?}");
+        assert_eq!(client.abort_stale_uploads("p/", |_| true).await.unwrap(), 4);
+        let left = client.list_uploads("p/", 1000).await.unwrap();
+        assert_eq!(
+            left,
+            [Upload {
+                key: "p/0".into(),
+                id: live.id.clone()
+            }]
+        );
+        live.abort().await;
+        assert!(client.list_uploads("", 1000).await.unwrap().is_empty());
+    }
+
     /// Computed outside this crate; see `presigns_an_upload_part`.
     const PRESIGNED_UPLOAD_PART_SIGNATURE: &str =
         "bda084ef47a1ac9edcbb2454f63d387ebbc5f39506add1b9a583d059e63c3ccc";

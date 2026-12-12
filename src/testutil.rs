@@ -725,6 +725,54 @@ pub fn webhooks(allow: &str, allow_http: bool) -> Webhooks {
 
 /// An instance `test` on `s3`, running `command` (looked up in `PATH`) per job.
 pub fn config(s3: &FakeS3, scratch: &Path, command: &str, webhooks: Option<Webhooks>) -> Config {
+    config_for(&s3.endpoint(), scratch, command, webhooks)
+}
+
+/// A real S3 store, for the ignored end-to-end tests: `JOBCELL_TEST_S3` is
+/// its endpoint (`http://127.0.0.1:9000`), `JOBCELL_TEST_S3_KEYS` its
+/// `access:secret`.
+pub struct RealStore {
+    pub endpoint: String,
+    pub access_key: String,
+    pub secret_key: String,
+}
+
+impl RealStore {
+    pub fn from_env() -> RealStore {
+        let need = |name: &str| {
+            std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set: see the test's doc"))
+        };
+        let keys = need("JOBCELL_TEST_S3_KEYS");
+        let (access, secret) = keys
+            .split_once(':')
+            .expect("JOBCELL_TEST_S3_KEYS is access:secret");
+        RealStore {
+            endpoint: need("JOBCELL_TEST_S3"),
+            access_key: access.into(),
+            secret_key: secret.into(),
+        }
+    }
+
+    /// An instance `test` on this store, in a bucket of its own (created at
+    /// startup).
+    pub fn config(&self, scratch: &Path, command: &str) -> Config {
+        let mut cfg = config_for(&self.endpoint, scratch, command, None);
+        cfg.s3_bucket = format!("jc-{}", &uuid::Uuid::now_v7().simple().to_string()[20..]);
+        cfg.s3_access_key = self.access_key.clone();
+        cfg.s3_secret_key = self.secret_key.clone();
+        // The store is on loopback, as a caller's would be here.
+        cfg.input_allow_private = true;
+        cfg
+    }
+}
+
+/// An instance `test` on the S3 at `endpoint`, running `command` per job.
+pub fn config_for(
+    endpoint: &str,
+    scratch: &Path,
+    command: &str,
+    webhooks: Option<Webhooks>,
+) -> Config {
     Config {
         instance: "test".into(),
         listen: "127.0.0.1:0".into(),
@@ -732,8 +780,8 @@ pub fn config(s3: &FakeS3, scratch: &Path, command: &str, webhooks: Option<Webho
         api_keys: [(hash_key(API_KEY), TENANT.to_string())]
             .into_iter()
             .collect(),
-        s3_endpoint: s3.endpoint(),
-        s3_public_endpoint: s3.endpoint(),
+        s3_endpoint: endpoint.into(),
+        s3_public_endpoint: endpoint.into(),
         s3_region: "us-east-1".into(),
         s3_bucket: "jobcell".into(),
         s3_access_key: "test-access".into(),

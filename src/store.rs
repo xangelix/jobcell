@@ -231,3 +231,16 @@ impl Store {
             .await
     }
 }
+
+#[cfg(test)]
+impl Store {
+    /// The incomplete multipart uploads under `prefix`.
+    pub async fn uploads(&self, prefix: &str) -> Result<Vec<crate::s3::Upload>> {
+        self.s3.list_uploads(prefix, 1000).await
+    }
+
+    /// The object's bytes, if there is one.
+    pub async fn object(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        self.s3.get(key).await
+    }
+}
