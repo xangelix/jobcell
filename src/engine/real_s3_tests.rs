@@ -401,11 +401,17 @@ async fn real_s3_a_cancel_mid_upload_aborts_the_caller_s_upload() {
     let engine = start(cfg).await;
     let (_, output) = presigned(&caller, "big.bin", "out/big.bin", (PART, 40), None).await;
     let job = submit_outputs(&engine, vec![output]).await;
-    until(&engine, TENANT, &job.id, 60, |v| {
-        v.state == JobState::Uploading
+    // Once its delivery has begun: an upload the job never began
+    // delivering is left as the caller made it.
+    eventually("the output's delivery to begin", || async {
+        engine
+            .active
+            .lock()
+            .unwrap()
+            .get(&job.id)
+            .is_some_and(|a| a.cell.began.lock().unwrap().iter().any(|n| n == "big.bin"))
     })
-    .await
-    .unwrap();
+    .await;
     engine.cancel(TENANT, &job.id).await.unwrap();
     eventually("the caller's upload to be aborted", || async {
         caller.list_uploads("out/", 1000).await.unwrap().is_empty()

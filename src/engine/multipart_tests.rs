@@ -685,12 +685,13 @@ async fn a_huge_answer_from_the_caller_s_store_is_not_read_whole() {
     eventually("the abort", || caller.aborted().len() == 1).await;
 }
 
-/// A job that ends without succeeding aborts the multipart outputs it didn't
-/// complete, whenever it ends: failed before uploading, cancelled, or failed
-/// on another output after completing one (which stays). Without an
-/// `abort_url`, the upload is the caller's to clean up.
+/// A job that ends without succeeding aborts the uploads its delivery
+/// began and didn't complete, and no others: one that fails before its
+/// upload phase, or is cancelled while it runs, leaves its uploads as the
+/// caller made them; one whose output is refused aborts that upload, and
+/// not one it completed or never reached.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_job_that_ends_without_succeeding_aborts_what_it_did_not_complete() {
+async fn a_job_aborts_only_the_uploads_its_delivery_began() {
     let (s3, caller, bin, scratch) = (
         FakeS3::start(),
         FakeS3::start(),
@@ -720,8 +721,7 @@ async fn a_job_that_ends_without_succeeding_aborts_what_it_did_not_complete() {
         keys
     };
 
-    // The command fails: nothing was uploaded, both are aborted, but the
-    // one without an abort URL is left alone.
+    // The command fails: no delivery began, nothing is aborted.
     let outputs = vec![
         multipart_output("a.bin", caller_upload(&caller, "fail/a", PART, 2, true)),
         multipart_output("b.bin", caller_upload(&caller, "fail/b", PART, 2, false)),
@@ -732,9 +732,8 @@ async fn a_job_that_ends_without_succeeding_aborts_what_it_did_not_complete() {
     })
     .await
     .unwrap();
-    eventually("the abort", || aborted() == ["fail/a"]).await;
 
-    // Cancelled while running.
+    // Cancelled while running, before its upload phase.
     let outputs = vec![multipart_output(
         "a.bin",
         caller_upload(&caller, "cancel/a", PART, 2, true),
@@ -746,7 +745,8 @@ async fn a_job_that_ends_without_succeeding_aborts_what_it_did_not_complete() {
     .await
     .unwrap();
     engine.cancel(TENANT, &job.id).await.unwrap();
-    eventually("the abort", || aborted() == ["cancel/a", "fail/a"]).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(aborted().is_empty(), "{:?}", aborted());
 
     // One output completes, the other is refused: only that one is aborted.
     fail(
@@ -764,17 +764,13 @@ async fn a_job_that_ends_without_succeeding_aborts_what_it_did_not_complete() {
         .await
         .unwrap();
     assert_eq!(v.state, JobState::Failed);
+    // Whichever went first: a.bin was completed or never reached; b.bin
+    // began and was refused.
+    eventually("the abort", || aborted() == ["mixed/b"]).await;
     let completed: Vec<String> = caller.completed().into_iter().map(|(k, _)| k).collect();
-    let expected: Vec<String> = ["cancel/a", "fail/a", "mixed/a", "mixed/b"]
-        .into_iter()
-        .filter(|k| !completed.iter().any(|c| c == k))
-        .map(str::to_string)
-        .collect();
-    eventually("the aborts", || aborted() == expected).await;
     assert!(completed.iter().all(|k| k == "mixed/a"), "{completed:?}");
-    // Nothing is left but the upload without an abort URL.
-    let left: Vec<String> = caller.uploads().into_iter().map(|(_, u)| u.key).collect();
-    assert_eq!(left, ["fail/b"]);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(aborted(), ["mixed/b"]);
 }
 
 /// An empty output is one empty part.
@@ -955,7 +951,7 @@ async fn start_impatient(
 }
 
 /// A job that writes, by its params, `big.bin` (12 MiB), `huge.bin`
-/// (64 MiB), `stuck.txt` or `fine.txt`.
+/// (64 MiB), `stuck.txt` or `fine.txt`; or sleeps 30 s, or fails.
 fn by_params(bin: &TempDir) -> String {
     script(
         bin,
@@ -967,6 +963,7 @@ case \"$(cat \"$JOB_PARAMS\")\" in
          '\"big\"') head -c 12582912 /dev/urandom > \"$JOB_OUTPUT_DIR/big.bin\" ;;\n\
          '\"huge\"') head -c 67108864 /dev/urandom > \"$JOB_OUTPUT_DIR/huge.bin\" ;;\n\
          '\"stuck\"') echo stuck > \"$JOB_OUTPUT_DIR/stuck.txt\" ;;\n\
+         '\"sleep\"') exec sleep 30 ;;\n'\"fail\"') exit 3 ;;\n\
          *) echo fine > \"$JOB_OUTPUT_DIR/fine.txt\" ;;\nesac\n",
     )
 }
@@ -1207,7 +1204,8 @@ async fn a_finished_job_s_manifest_keeps_only_its_outputs_names() {
 }
 
 /// A job given up after interrupted runs (recovery) is finished too: its
-/// manifest drops its outputs' URLs, and its multipart outputs are aborted.
+/// manifest drops its outputs' URLs. No delivery began in this process, so
+/// nothing is aborted.
 #[test]
 fn a_job_given_up_at_recovery_drops_its_output_urls() {
     let (s3, caller, scratch) = (FakeS3::start(), FakeS3::start(), TempDir::new());
@@ -1238,7 +1236,8 @@ fn a_job_given_up_at_recovery_drops_its_output_urls() {
             "{m}"
         );
         assert!(!m.to_string().contains(SIG));
-        eventually("the abort", || caller.aborted().len() == 1).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(count(&caller, is_abort), 0);
     });
     rt.shutdown_background();
 }
@@ -1366,4 +1365,164 @@ async fn r8_a_huge_etag_fails_the_part() {
         1,
         "a refused ETag was retried"
     );
+}
+
+/// Review finding 1: a job that never ran (submitted and cancelled at
+/// once), or that failed before its upload phase, still DELETEd every
+/// output's `abort_url` (four each here: the tests' MAX_INPUTS): tenant-
+/// chosen requests from the server for nothing. Now only an upload whose
+/// delivery began is aborted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r1_a_job_that_never_ran_sends_no_aborts() {
+    let (s3, caller, bin, scratch) = (
+        FakeS3::start(),
+        FakeS3::start(),
+        TempDir::new(),
+        TempDir::new(),
+    );
+    let engine = start_impatient(&s3, &scratch, &by_params(&bin), 1).await;
+    let outputs = |tag: &str| -> Vec<Output> {
+        (0..4)
+            .map(|i| {
+                multipart_output(
+                    &format!("o{i}.bin"),
+                    caller_upload(&caller, &format!("{tag}/{i}"), PART, 1, true),
+                )
+            })
+            .collect()
+    };
+    let hold = submit(&engine, TENANT, json!("sleep")).await;
+    let sub = |params: &str, outputs| Submission {
+        params: json!(params),
+        outputs,
+        ..Submission::default()
+    };
+    for _ in 0..5 {
+        let v = engine
+            .submit(TENANT, sub("fine", outputs("never-ran")), None)
+            .await
+            .unwrap()
+            .view;
+        engine.cancel(TENANT, &v.id).await.unwrap();
+    }
+    engine.cancel(TENANT, &hold.id).await.unwrap();
+    // A job that runs and fails before its upload phase (it writes none of
+    // its outputs: they are left as the caller made them).
+    let failed = engine
+        .submit(TENANT, sub("fail", outputs("failed")), None)
+        .await
+        .unwrap()
+        .view;
+    let v = until(&engine, TENANT, &failed.id, 30, |v| v.state.is_terminal())
+        .await
+        .unwrap();
+    assert_eq!(v.state, JobState::Failed);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    eprintln!(
+        "r1: aborts sent for jobs that never began a delivery: {}",
+        count(&caller, is_abort)
+    );
+    assert_eq!(count(&caller, is_abort), 0);
+}
+
+/// Review finding 1: every abort ran as a task of its own, unbounded, and
+/// read the error body (64 KiB, the idle timer reset per chunk), so a store
+/// that answers with a trickling body kept a socket open per abort. Now a
+/// tenant's aborts go one at a time, and only the status is read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r1_aborts_go_one_at_a_time_and_read_no_body() {
+    let (s3, caller, bin, scratch) = (
+        FakeS3::start(),
+        FakeS3::start(),
+        TempDir::new(),
+        TempDir::new(),
+    );
+    let (trickler, counts) = testutil::trickler(403, Duration::from_millis(500));
+    fail(
+        &caller,
+        usize::MAX,
+        |r| r.method == "PUT",
+        || s3_error(403, "AccessDenied"),
+    );
+    let engine = start_impatient(&s3, &scratch, &by_params(&bin), 4).await;
+    let mut jobs = Vec::new();
+    for i in 0..4 {
+        let mut mp = caller_upload(&caller, &format!("r1/{i}"), PART, 3, true);
+        mp.abort_url = Some(format!("http://{trickler}/abort/{i}?X-Amz-Signature={SIG}"));
+        let sub = Submission {
+            params: json!("big"),
+            outputs: vec![multipart_output("big.bin", mp)],
+            ..Submission::default()
+        };
+        jobs.push(engine.submit(TENANT, sub, None).await.unwrap().view);
+    }
+    for job in &jobs {
+        let v = finished(&engine, &job.id).await;
+        assert_eq!(v.state, JobState::Failed);
+    }
+    eventually("the four aborts", || {
+        counts.accepted.load(Ordering::SeqCst) == 4
+    })
+    .await;
+    eventually("their connections to close", || {
+        counts.open.load(Ordering::SeqCst) == 0
+    })
+    .await;
+    let most = counts.max_waiting.load(Ordering::SeqCst);
+    eprintln!("r1: the most aborts in flight at once: {most}");
+    assert_eq!(most, 1, "a tenant's aborts ran side by side");
+}
+
+/// Review finding 1: the queue of a tenant's aborts is bounded (64 waiting,
+/// one in flight); past it an abort is dropped, and logged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r1_a_tenant_s_abort_queue_is_bounded() {
+    let logs_before = testutil::logs().len();
+    let (s3, caller, bin, scratch) = (
+        FakeS3::start(),
+        FakeS3::start(),
+        TempDir::new(),
+        TempDir::new(),
+    );
+    let (silent, _) = testutil::stand_in(testutil::StandIn::Silent);
+    fail(
+        &caller,
+        usize::MAX,
+        |r| r.method == "PUT",
+        || s3_error(403, "AccessDenied"),
+    );
+    // The abort in flight goes to a store that never answers, and waits out
+    // its 30 s deadline: none finishes while the 70 are queued.
+    let mut cfg = testutil::config(&s3, &scratch.0, &by_params(&bin), None);
+    (
+        cfg.upload_idle_timeout,
+        cfg.max_concurrent_jobs,
+        cfg.input_allow_private,
+    ) = (Duration::from_secs(30), 4, true);
+    let engine = Engine::start(cfg).await.unwrap();
+    let mut left = 70;
+    while left > 0 {
+        let mut wave = Vec::new();
+        for _ in 0..left.min(16) {
+            let mut mp = caller_upload(&caller, "r1c/x", PART, 3, true);
+            mp.abort_url = Some(format!("http://{silent}/abort"));
+            let sub = Submission {
+                params: json!("big"),
+                outputs: vec![multipart_output("big.bin", mp)],
+                ..Submission::default()
+            };
+            wave.push(engine.submit(TENANT, sub, None).await.unwrap().view);
+        }
+        for job in &wave {
+            finished(&engine, &job.id).await;
+        }
+        left -= wave.len();
+    }
+    let logs = testutil::logs();
+    let dropped = logs[logs_before.min(logs.len())..]
+        .matches("not aborting output big.bin")
+        .count();
+    eprintln!("r1: of 70 aborts, {dropped} dropped");
+    // One in flight and 64 waiting.
+    assert_eq!(dropped, 5);
 }

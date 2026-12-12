@@ -42,6 +42,16 @@ const WEBHOOKS_NEED_A_JOB_USER: &str = "CALLBACK_KEY_FILE is set, but JOB_USER i
      any tenant's jobs. Set JOB_USER=<uid>:<gid> to run jobs as another user (see README, \
      Security), or JOB_USER=server to run them as the server's user anyway";
 
+/// A tenant's aborts of callers' uploads that may wait for its worker.
+const ABORT_QUEUE: usize = 64;
+
+/// An abort waiting to go out: the output's name, for the log, and its
+/// `abort_url`. Nothing else of the output.
+struct PendingAbort {
+    name: String,
+    url: String,
+}
+
 /// Webhook requests in flight at once on the shared slots, across all jobs.
 /// Each tenant may hold at most its share of them (this divided by the
 /// tenants in API_KEYS), and has one slot of its own besides, so however
@@ -86,8 +96,10 @@ struct JobCell {
     /// Set (under `persist`) once the job's objects are being deleted:
     /// nothing may write its manifest again.
     deleted: AtomicBool,
-    /// The outputs delivered so far in this run: a job that ends without
-    /// succeeding aborts the multipart ones it didn't complete.
+    /// The outputs whose delivery began in this run, and those delivered: a
+    /// job that ends without succeeding aborts the multipart uploads it
+    /// began and didn't complete, and no others.
+    began: Mutex<Vec<String>>,
     delivered: Mutex<Vec<String>>,
 }
 
@@ -99,6 +111,7 @@ impl JobCell {
             persist: tokio::sync::Mutex::new(()),
             wake: Notify::new(),
             deleted: AtomicBool::new(false),
+            began: Mutex::default(),
             delivered: Mutex::default(),
         })
     }
@@ -140,6 +153,8 @@ pub struct Engine {
     /// Jobs with a webhook deliverer running: in flight, or finished with
     /// deliveries pending. Locked after `active` when both are held.
     deliverers: Mutex<HashMap<String, Arc<JobCell>>>,
+    /// Each tenant's aborts of callers' uploads, waiting for its one worker.
+    aborts: Mutex<HashMap<String, mpsc::Sender<PendingAbort>>>,
     /// At most this many jobs only wait for their webhooks (finished or
     /// cancelled, deliveries pending): in all, and per tenant.
     pending_cap: (usize, usize),
@@ -396,6 +411,7 @@ impl Engine {
             seq: AtomicU64::new(0),
             shutting_down: AtomicBool::new(false),
             deliverers: Mutex::new(HashMap::new()),
+            aborts: Mutex::new(HashMap::new()),
             pending_cap,
             callbacks,
             callback_slots: Semaphore::new(CALLBACK_CONCURRENCY),
@@ -1111,6 +1127,7 @@ impl Engine {
                     .await
                     .map_err(|e| format!("reading result {name}: {e}"))?;
                 if let Some(output) = m.outputs.iter().find(|o| o.name == name) {
+                    self.cell(id).began.lock().unwrap().push(name.clone());
                     let done =
                         fetch::deliver(&self.outputs_http, file, output, self.pace()).await?;
                     self.cell(id).delivered.lock().unwrap().push(name.clone());
@@ -1372,22 +1389,57 @@ impl Engine {
         Some(String::from_utf8_lossy(&bytes).into_owned())
     }
 
-    /// The job ended without succeeding: abort its multipart outputs that it
-    /// didn't complete (`delivered`), through their `abort_url`s, in the
-    /// background. Not for a job interrupted by a shutdown: its re-run sends
-    /// the parts again, to the same uploads.
-    fn abort_outputs(&self, m: &Manifest, delivered: &[String]) {
+    /// The job ended without succeeding: abort the callers' uploads its
+    /// delivery began (`began`) and didn't complete (`delivered`), through
+    /// their `abort_url`s. An upload it never began delivering is left as the
+    /// caller made it: a job that never ran, or failed or was cancelled before
+    /// its upload phase, sends nothing to the URLs it was given. Not for a job
+    /// interrupted by a shutdown: its re-run sends the parts again.
+    fn abort_outputs(&self, cell: &JobCell) {
+        let (began, delivered) = (
+            cell.began.lock().unwrap().clone(),
+            cell.delivered.lock().unwrap().clone(),
+        );
+        let m = cell.manifest.borrow();
         for output in &m.outputs {
-            let abortable = output
+            let url = output
                 .multipart
                 .as_ref()
-                .is_some_and(|mp| mp.abort_url.is_some());
-            if abortable && !delivered.contains(&output.name) {
-                let (client, output) = (self.outputs_http.clone(), output.clone());
-                let idle = self.cfg.upload_idle_timeout;
-                let task = async move { fetch::abort(&client, &output, idle).await };
-                tokio::spawn(task.instrument(tracing::Span::current()));
+                .and_then(|mp| mp.abort_url.as_deref());
+            if let Some(url) = url
+                && began.contains(&output.name)
+                && !delivered.contains(&output.name)
+            {
+                self.queue_abort(&cell.tenant, &output.name, url);
             }
+        }
+    }
+
+    /// Queue an abort on the tenant's queue (at most `ABORT_QUEUE` waiting,
+    /// one going out at a time): a copy of its URL only. Past the bound it is
+    /// dropped, and logged: the upload is the caller's to abort.
+    fn queue_abort(&self, tenant: &str, name: &str, url: &str) {
+        let mut queues = self.aborts.lock().unwrap();
+        let queue = queues.entry(tenant.to_string()).or_insert_with(|| {
+            let (tx, mut rx) = mpsc::channel::<PendingAbort>(ABORT_QUEUE);
+            let (client, deadline) = (self.outputs_http.clone(), self.cfg.upload_idle_timeout);
+            let worker = async move {
+                while let Some(abort) = rx.recv().await {
+                    fetch::abort(&client, &abort.name, &abort.url, deadline).await;
+                }
+            };
+            tokio::spawn(worker.instrument(tracing::info_span!("aborts", tenant = %tenant)));
+            tx
+        });
+        let pending = PendingAbort {
+            name: name.to_string(),
+            url: url.to_string(),
+        };
+        if queue.try_send(pending).is_err() {
+            tracing::warn!(
+                "{ABORT_QUEUE} aborts are waiting for this tenant already: not aborting output \
+                 {name}; its upload is the caller's to abort"
+            );
         }
     }
 
@@ -1428,8 +1480,7 @@ impl Engine {
         }
 
         if let Outcome::Failed(_) = outcome {
-            let delivered = cell.delivered.lock().unwrap().clone();
-            self.abort_outputs(&cell.manifest.borrow(), &delivered);
+            self.abort_outputs(&cell);
         }
         let finished = now();
         let expires = finished + self.cfg.result_ttl.as_secs();
@@ -1490,7 +1541,7 @@ impl Engine {
             m.finished_at = Some(t);
             m.expires_at = Some(t);
         });
-        self.abort_outputs(&cell.manifest.borrow(), &cell.delivered.lock().unwrap());
+        self.abort_outputs(cell);
         cell.manifest.send_modify(Manifest::forget_output_urls);
         let m = cell.manifest.borrow().clone();
         let delivering =
@@ -1556,7 +1607,8 @@ impl Engine {
                 m.finished_at = Some(t);
                 m.expires_at = Some(t + self.cfg.result_ttl.as_secs());
                 set_state(&mut m, JobState::Failed, t);
-                self.abort_outputs(&m, &[]);
+                // No delivery began in this process: its uploads are left as
+                // they are (see `abort_outputs`).
                 m.forget_output_urls();
                 self.store.put_manifest(&m).await?;
                 if webhook::next_pending(&m).is_some() {

@@ -383,32 +383,32 @@ async fn deliver_parts(
     })
 }
 
-/// Abort a multipart output through its `abort_url`, if it has one (the job
-/// ended without completing it): best effort, retried (a stall included),
-/// and logged. An upload that is already gone is fine.
-pub async fn abort(client: &reqwest::Client, output: &Output, idle: Duration) {
-    let Some(url) = output
-        .multipart
-        .as_ref()
-        .and_then(|mp| mp.abort_url.as_deref())
-    else {
-        return;
-    };
-    let what = format!("aborting output {} ({})", output.name, redact(url));
+/// Abort a caller's multipart upload through `url`, output `name`'s
+/// `abort_url`: retried (network errors, `5xx`, `429`, a timeout), and
+/// logged. Each attempt has `deadline` in all, to its answer's head, and
+/// only the answer's status counts: its body is never read. An upload that
+/// is already gone (`404`) is fine.
+pub async fn abort(client: &reqwest::Client, name: &str, url: &str, deadline: Duration) {
+    let what = format!("aborting output {name} ({})", redact(url));
     let aborted = multipart::retry(&what, Attempt::transient, || async {
-        let request = client.delete(url).send();
-        let resp = multipart::unless_idle(&multipart::Progress::new(), idle, request)
+        let resp = client
+            .delete(url)
+            .timeout(deadline)
+            .send()
             .await
-            .ok_or_else(|| Attempt::stalled(&what, idle))?
             .map_err(|e| Attempt::network(&what, e))?;
-        if resp.status() == StatusCode::NOT_FOUND {
+        // Dropped unread: the connection goes with it.
+        let status = resp.status();
+        drop(resp);
+        if status.is_success() || status == StatusCode::NOT_FOUND {
             return Ok(());
         }
-        Attempt::check(&what, resp, idle).await.map(drop)
+        let transient = status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS;
+        Err(Attempt(format!("{what}: HTTP {status}"), transient))
     })
     .await;
     match aborted {
-        Ok(()) => tracing::info!("aborted output {}", output.name),
+        Ok(()) => tracing::info!("aborted output {name}"),
         Err(a) => tracing::warn!("{}", a.0),
     }
 }

@@ -719,6 +719,78 @@ fn misbehave(
     Ok(())
 }
 
+/// What a [`trickler`] has seen: connections open now and all accepted, and
+/// requests read and waiting for their answer's head, now and at most at
+/// once (the requests in flight; a connection may stay open a little after
+/// its client went, until a write tells).
+#[derive(Default)]
+pub struct Trickling {
+    pub open: AtomicUsize,
+    pub accepted: AtomicUsize,
+    pub waiting: AtomicUsize,
+    pub max_waiting: AtomicUsize,
+}
+
+/// A store that reads a request, waits `head_after`, answers `status` with
+/// a chunked body, and trickles that body, a byte every 200 ms, for as long
+/// as the connection stays open.
+pub fn trickler(status: u16, head_after: Duration) -> (SocketAddr, Arc<Trickling>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let counts: Arc<Trickling> = Arc::default();
+    let c = counts.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let c = c.clone();
+            c.accepted.fetch_add(1, Ordering::SeqCst);
+            c.open.fetch_add(1, Ordering::SeqCst);
+            std::thread::spawn(move || {
+                let _ = trickle(stream, status, head_after, &c);
+                c.open.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+    (addr, counts)
+}
+
+fn trickle(
+    stream: TcpStream,
+    status: u16,
+    head_after: Duration,
+    counts: &Trickling,
+) -> std::io::Result<()> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let (mut line, mut len) = (String::new(), 0usize);
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            return Ok(());
+        }
+        if line.trim_end().is_empty() {
+            break;
+        }
+        if let Some((n, v)) = line.split_once(':')
+            && n.trim().eq_ignore_ascii_case("content-length")
+        {
+            len = v.trim().parse().unwrap_or(0);
+        }
+    }
+    std::io::copy(&mut reader.by_ref().take(len as u64), &mut std::io::sink())?;
+    let now = counts.waiting.fetch_add(1, Ordering::SeqCst) + 1;
+    counts.max_waiting.fetch_max(now, Ordering::SeqCst);
+    std::thread::sleep(head_after);
+    counts.waiting.fetch_sub(1, Ordering::SeqCst);
+    let mut stream = stream;
+    stream.write_all(
+        format!("HTTP/1.1 {status} Trickle\r\ntransfer-encoding: chunked\r\n\r\n").as_bytes(),
+    )?;
+    loop {
+        stream.write_all(b"1\r\n \r\n")?;
+        stream.flush()?;
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
 // ----------------------------------------------------------------- receiver
 
 type Script = Box<dyn FnMut(&Request) -> Response + Send>;
