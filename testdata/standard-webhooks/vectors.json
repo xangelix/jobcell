@@ -1,0 +1,69 @@
+{
+  "source": {
+    "repository": "https://github.com/standard-webhooks/standard-webhooks",
+    "commit": "d897a9ffdcbb694d8b7fcfbbe18aba43fe0dbddf",
+    "license": "MIT (libraries/LICENSE)",
+    "files": [
+      "libraries/go/webhook_test.go",
+      "libraries/python/tests/test_webhooks.py",
+      "libraries/rust/src/lib.rs"
+    ],
+    "how": "Extracted by script from the official libraries' tests at that commit; the Go and Python libraries share the first vector."
+  },
+  "sign": [
+    {
+      "name": "go TestWebhookSign, python test_sign_function",
+      "secret": "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw",
+      "msg_id": "msg_p5jXN8AQM9LWM0D4loKWxJek",
+      "timestamp": 1614265330,
+      "payload": "{\"test\": 2432232314}",
+      "signature": "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="
+    },
+    {
+      "name": "rust test_sign",
+      "secret": "whsec_C2FVsBQIhrscChlQIMV+b5sSYspob7oD",
+      "msg_id": "msg_27UH4WbU6Z5A5EzD8u03UvzRbpk",
+      "timestamp": 1649367553,
+      "payload": "{\"email\":\"test@example.com\",\"username\":\"test_user\"}",
+      "signature": "v1,tZ1I4/hDygAJgO5TYxiSd6Sd0kDW6hPenDe+bTa3Kkw="
+    },
+    {
+      "name": "python test_sign_function_binary_payload",
+      "secret": "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw",
+      "msg_id": "msg_p5jXN8AQM9LWM0D4loKWxJek",
+      "timestamp": 1614265330,
+      "payload_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+      "signature": "v1,sEcZ042G8Crqgxbybb3y0eDxQR3TcfYsk11I1XULhSI="
+    }
+  ],
+  "reject": [
+    {
+      "name": "python test_invalid_signature_raises_error",
+      "secret": "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw",
+      "msg_id": "msg_p5jXN8AQM9LWM0D4loKWxJek",
+      "payload": "{\"test\": 2432232314}",
+      "signature": "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OA="
+    },
+    {
+      "name": "go: invalid signature is invalid",
+      "secret": "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw",
+      "msg_id": "msg_p5jXN8AQM9LWM0D4loKWxJek",
+      "payload": "{\"test\": 2432232314}",
+      "signature": "v1,Ceo5qEr07ixe2NLpvHk3FH9bwy/WavXrAFQ/9tdO6mc="
+    },
+    {
+      "name": "rust test_no_verify",
+      "secret": "whsec_C2FVsBQIhrscChlQIMV+b5sSYspob7oD",
+      "msg_id": "msg_27UH4WbU6Z5A5EzD8u03UvzRbpk",
+      "payload": "{\"email\":\"test@example.com\",\"username\":\"test_user\"}",
+      "signature": "v1,R3PTzyfHASBKHH98a7yexTwaJ4yNIcGhFQc1yuN+BPU="
+    }
+  ],
+  "decoy_signatures": [
+    "v1,tFtCZ5RDCPxzWQRWXWPgrCgE2frDBe9gjpbWQxnVfsQ=",
+    "v1,Mm7xgUVICxZfQ3bgf0h0Dof65L/IFx+PnZvnDWPCX6Q=",
+    "v1,9DfC1c3eeOrXB6w/5dIDydLNQaEyww5KalE5jLBZucE=",
+    "v1,not-base64!",
+    "v1,a,b"
+  ]
+}

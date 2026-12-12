@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+/// In the order a job moves through them (which is also the order webhook
+/// deliveries are made in).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum JobState {
     Queued,
@@ -17,6 +19,18 @@ impl JobState {
             self,
             JobState::Succeeded | JobState::Failed | JobState::Cancelled
         )
+    }
+
+    /// The state's name, as the API spells it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            JobState::Queued => "queued",
+            JobState::Running => "running",
+            JobState::Uploading => "uploading",
+            JobState::Succeeded => "succeeded",
+            JobState::Failed => "failed",
+            JobState::Cancelled => "cancelled",
+        }
     }
 }
 
@@ -79,6 +93,53 @@ pub struct Manifest {
     pub files: Vec<FileEntry>,
     #[serde(default)]
     pub has_log: bool,
+    /// The job's webhook (`callback_url` on submit) and its deliveries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callback: Option<Callback>,
+}
+
+/// A job's webhook: where to POST, on which states, and how each delivery is
+/// going. It holds no secret: every delivery derives the job's signing secret
+/// from the server key again (see `webhook.rs`).
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Callback {
+    /// Kept so deliveries survive a restart, but never returned by the API
+    /// and never logged (its path or query may hold a token).
+    pub url: String,
+    /// The states to notify on, in state order.
+    pub events: Vec<JobState>,
+    /// One per listed state the job has reached, in the order reached.
+    #[serde(default)]
+    pub deliveries: Vec<Delivery>,
+    /// The receiver answered `410 Gone`: nothing more is sent for this job.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryStatus {
+    Pending,
+    Delivered,
+    /// Given up: out of attempts or time, refused, or `410 Gone`.
+    Failed,
+}
+
+/// One webhook delivery: the notification that the job reached `event`.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Delivery {
+    pub event: JobState,
+    pub status: DeliveryStatus,
+    /// When the job reached the state (unix seconds). The payload is built
+    /// from it, so every attempt sends the same body.
+    pub at: u64,
+    pub attempts: u32,
+    /// While pending: when the next attempt is due (unix seconds).
+    #[serde(default)]
+    pub next_attempt_at: Option<u64>,
+    /// Why the last attempt failed. Never contains the URL.
+    #[serde(default)]
+    pub last_error: Option<String>,
 }
 
 impl Manifest {
@@ -113,6 +174,29 @@ pub struct JobView {
     /// When the presigned URLs above stop working. Poll again for fresh ones.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub urls_expire_at: Option<u64>,
+    /// The job's webhook signing secret (`whsec_…`). Only in the response to
+    /// the submit that created the job (and its idempotent replays).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub callback_secret: Option<String>,
+    /// With a `callback_url`: the states it is notified of.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub callback_events: Option<Vec<JobState>>,
+    /// With a `callback_url`: each delivery so far (no URL).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub deliveries: Vec<DeliveryView>,
+}
+
+#[derive(Serialize, Debug)]
+pub struct DeliveryView {
+    /// The `webhook-id` header: stable across retries, for receivers to dedupe.
+    pub id: String,
+    pub event: JobState,
+    pub status: DeliveryStatus,
+    pub attempts: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_attempt_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 #[derive(Serialize, Debug)]

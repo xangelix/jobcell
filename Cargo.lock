@@ -958,6 +958,7 @@ name = "jobcell"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "base64",
  "futures-util",
  "hex",
  "libc",

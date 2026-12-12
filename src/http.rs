@@ -4,7 +4,8 @@
 //! ```text
 //! GET    /healthz                     no auth
 //! GET    /status                       -> capacity (slots, running, queued)
-//! POST   /jobs   {"params": <any json>, "inputs": [{"name", "url"}], "outputs": [{"name", "url"}]}
+//! POST   /jobs   {"params": <any json>, "inputs": [{"name", "url"}], "outputs": [{"name", "url"}],
+//!                 "callback_url": "https://…", "callback_events": ["succeeded", …]}
 //!                [Idempotency-Key: <key>]  -> 202 job (200 if the key replayed a job)
 //! GET    /jobs                         -> [job]   (no download URLs)
 //! GET    /jobs/{id}?wait=<secs>        -> job     (long-poll; presigned URLs when done)
@@ -21,7 +22,7 @@ use ntex::web::{self, HttpRequest, HttpResponse};
 use serde::Deserialize;
 
 use crate::config::hash_key;
-use crate::engine::{CancelResult, Engine, EngineError};
+use crate::engine::{CancelResult, Engine, EngineError, Submission};
 
 pub static ENGINE: OnceLock<Arc<Engine>> = OnceLock::new();
 pub static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -116,6 +117,25 @@ struct SubmitBody {
     /// Results to upload to these URLs instead of the server's bucket.
     #[serde(default)]
     outputs: Vec<crate::job::Output>,
+    /// Where to POST webhooks (see `webhook.rs`).
+    #[serde(default)]
+    callback_url: Option<String>,
+    /// The states to notify on (default: the terminal ones). An unknown state
+    /// fails parsing, so it is a 400.
+    #[serde(default)]
+    callback_events: Option<Vec<crate::job::JobState>>,
+}
+
+impl From<SubmitBody> for Submission {
+    fn from(b: SubmitBody) -> Self {
+        Submission {
+            params: b.params,
+            inputs: b.inputs,
+            outputs: b.outputs,
+            callback_url: b.callback_url,
+            callback_events: b.callback_events,
+        }
+    }
 }
 
 macro_rules! tri {
@@ -143,13 +163,8 @@ async fn submit(req: HttpRequest, body: Bytes) -> HttpResponse {
         Some(Err(_)) => return err(StatusCode::BAD_REQUEST, "Idempotency-Key must be ASCII"),
     };
     let eng = engine().clone();
-    let submitted = tri!(
-        on_engine(async move {
-            eng.submit(&tenant, parsed.params, parsed.inputs, parsed.outputs, key)
-                .await
-        })
-        .await
-    );
+    let submitted =
+        tri!(on_engine(async move { eng.submit(&tenant, parsed.into(), key).await }).await);
     if submitted.replayed {
         let mut r = HttpResponse::Ok().json(&submitted.view);
         r.headers_mut().insert(
@@ -195,10 +210,14 @@ async fn delete_job(req: HttpRequest) -> HttpResponse {
 }
 
 pub async fn serve(listen: &str) -> std::io::Result<()> {
-    // Params plus headroom for the envelope and the input URLs (presigned
-    // URLs run to a couple of KB).
+    // Params plus headroom for the envelope, the input and output URLs
+    // (presigned URLs run to a couple of KB) and the webhook fields.
     let cfg = &engine().cfg;
-    let body_limit = cfg.max_params_bytes + 4096 + cfg.max_inputs * 2 * 8192;
+    let body_limit = cfg.max_params_bytes
+        + 4096
+        + cfg.max_inputs * 2 * 8192
+        + crate::webhook::MAX_URL_BYTES
+        + 512;
     web::HttpServer::new(async move |_| {
         web::App::new()
             .with_config(
@@ -221,4 +240,43 @@ pub async fn serve(listen: &str) -> std::io::Result<()> {
     .workers(cfg.http_workers)
     .run()
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(body: &str) -> Result<SubmitBody, serde_json::Error> {
+        serde_json::from_str(body)
+    }
+
+    #[test]
+    fn submit_body_takes_callback_fields() {
+        let b = parse(r#"{"callback_url": "https://hooks.example.com/x", "callback_events": ["queued", "failed"]}"#)
+            .unwrap();
+        assert_eq!(
+            b.callback_url.as_deref(),
+            Some("https://hooks.example.com/x")
+        );
+        assert_eq!(
+            b.callback_events,
+            Some(vec![
+                crate::job::JobState::Queued,
+                crate::job::JobState::Failed
+            ])
+        );
+        let b = parse("{}").unwrap();
+        assert!(b.callback_url.is_none() && b.callback_events.is_none());
+    }
+
+    #[test]
+    fn an_unknown_callback_state_is_a_parse_error() {
+        // `submit` turns any parse error into a 400 with the message.
+        let e = parse(r#"{"callback_url": "https://h.example.com", "callback_events": ["done"]}"#)
+            .err()
+            .expect("unknown state");
+        assert!(e.to_string().contains("unknown variant `done`"), "{e}");
+        assert!(parse(r#"{"callback_events": "succeeded"}"#).is_err());
+        assert!(parse(r#"{"callback": "https://h.example.com"}"#).is_err());
+    }
 }

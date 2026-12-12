@@ -1,8 +1,14 @@
-//! Job queue + runner + janitor.
+//! Job queue + runner + janitor, and webhook delivery.
 //!
 //! The "queue" is just a fair (FIFO) semaphore: every accepted job gets a task
 //! that waits for a slot. In-memory state only exists for queued/running jobs on
-//! this process; everything else lives in the bucket (see `store.rs`).
+//! this process (and for finished jobs whose webhooks are still being
+//! delivered); everything else lives in the bucket (see `store.rs`).
+//!
+//! A job with a `callback_url` also gets a deliverer task (see `webhook.rs`).
+//! It shares the job's live manifest with the runner, and every write of that
+//! manifest goes through one lock, so the runner's and the deliverer's
+//! snapshots reach the bucket in the order they were taken.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -12,22 +18,26 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::process::Command;
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::sync::{Notify, Semaphore, mpsc, watch};
 use tracing::Instrument as _;
 
 use crate::config::{Config, JobMode};
 use crate::fetch;
 use crate::isolation::{self, JobUser};
 use crate::job::{
-    FileEntry, FileView, Input, JobState, JobView, Manifest, Output, StatusView, now,
+    Callback, DeliveryStatus, DeliveryView, FileEntry, FileView, Input, JobState, JobView,
+    Manifest, Output, StatusView, now,
 };
 use crate::safefs;
 use crate::store::{KeyRecord, S3Error, Store};
+use crate::webhook::{self, Answer, Clock};
 use crate::worker::{self, Worker};
 
 const KILL_GRACE: Duration = Duration::from_secs(15);
 /// The most of `$JOB_PROGRESS` / `$JOB_ERROR_FILE` the server reads.
 const SIDE_FILE_MAX: u64 = 16 * 1024;
+/// Webhook requests in flight at once, across all jobs.
+const CALLBACK_CONCURRENCY: usize = 16;
 
 #[derive(Debug)]
 pub enum EngineError {
@@ -48,10 +58,53 @@ impl From<S3Error> for EngineError {
 struct Active {
     tenant: String,
     seq: u64,
-    manifest: watch::Sender<Manifest>,
+    cell: Arc<JobCell>,
     cancel: watch::Sender<bool>,
     /// Process-group id of the running command (0 = not running).
     pgid: Arc<AtomicU32>,
+}
+
+/// A job's live manifest, shared by its runner and its webhook deliverer.
+struct JobCell {
+    tenant: String,
+    manifest: watch::Sender<Manifest>,
+    /// Held while a snapshot of `manifest` is taken and written to the store,
+    /// so writes land in the order they were taken.
+    persist: tokio::sync::Mutex<()>,
+    /// Wakes the deliverer: the manifest changed, or the job was deleted.
+    wake: Notify,
+    /// Set (under `persist`) once the job's objects are being deleted:
+    /// nothing may write its manifest again.
+    deleted: AtomicBool,
+}
+
+impl JobCell {
+    fn new(m: Manifest) -> Arc<Self> {
+        Arc::new(JobCell {
+            tenant: m.tenant.clone(),
+            manifest: watch::channel(m).0,
+            persist: tokio::sync::Mutex::new(()),
+            wake: Notify::new(),
+            deleted: AtomicBool::new(false),
+        })
+    }
+
+    fn id(&self) -> String {
+        self.manifest.borrow().id.clone()
+    }
+
+    /// Mutate the manifest (waking long-pollers and the deliverer) and
+    /// persist it. `Ok(false)`: the job is being deleted; nothing was changed.
+    async fn modify(&self, store: &Store, f: impl FnOnce(&mut Manifest)) -> Result<bool, S3Error> {
+        let _write = self.persist.lock().await;
+        if self.deleted.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        self.manifest.send_modify(f);
+        let m = self.manifest.borrow().clone();
+        self.wake.notify_one();
+        store.put_manifest(&m).await.map(|()| true)
+    }
 }
 
 pub struct Engine {
@@ -68,6 +121,31 @@ pub struct Engine {
     keyed_submits: tokio::sync::Mutex<()>,
     /// `JOB_MODE=worker` only.
     workers: Option<WorkerPool>,
+    /// Jobs with a webhook deliverer running: in flight, or finished with
+    /// deliveries pending.
+    deliverers: Mutex<HashMap<String, Arc<JobCell>>>,
+    /// Sends webhooks (when `CALLBACK_KEY_FILE` is set).
+    callbacks: Option<reqwest::Client>,
+    callback_slots: Semaphore,
+    /// Schedules webhook retries.
+    clock: Clock,
+}
+
+/// A `POST /jobs` body.
+#[derive(Default)]
+pub struct Submission {
+    pub params: serde_json::Value,
+    pub inputs: Vec<Input>,
+    pub outputs: Vec<Output>,
+    pub callback_url: Option<String>,
+    pub callback_events: Option<Vec<JobState>>,
+}
+
+/// What the deliverer does next.
+enum Step {
+    Attempt(usize, crate::job::Delivery),
+    Wait,
+    Done,
 }
 
 /// Where a job's files live on the scratch volume (as the job is told).
@@ -175,6 +253,11 @@ pub enum CancelResult {
 
 impl Engine {
     pub async fn start(cfg: Config) -> Result<Arc<Self>, String> {
+        Self::start_with(cfg, Clock::System).await
+    }
+
+    /// [`Engine::start`] with the clock webhook retries are scheduled by.
+    pub async fn start_with(cfg: Config, clock: Clock) -> Result<Arc<Self>, String> {
         // Before any job runs: jobs must not read this process's memory
         // or environment.
         isolation::protect_server()?;
@@ -226,6 +309,10 @@ impl Engine {
                 pool.spawn(slot, Duration::ZERO);
             }
         }
+        let callbacks = cfg
+            .webhooks
+            .as_ref()
+            .map(|w| webhook::client(&w.targets, w.timeout));
         let engine = Arc::new(Engine {
             workers,
             http: fetch::client(cfg.input_allow_private),
@@ -236,6 +323,10 @@ impl Engine {
             active: Mutex::new(HashMap::new()),
             seq: AtomicU64::new(0),
             shutting_down: AtomicBool::new(false),
+            deliverers: Mutex::new(HashMap::new()),
+            callbacks,
+            callback_slots: Semaphore::new(CALLBACK_CONCURRENCY),
+            clock,
         });
         engine
             .recover()
@@ -250,15 +341,24 @@ impl Engine {
     /// Accept a job. With an `Idempotency-Key`, a job already submitted under
     /// the same key is returned instead, unless it failed, was cancelled or
     /// expired (then the key starts a new job). Reusing a key for different
-    /// params or input names is a conflict.
+    /// params, input names or webhook states is a conflict.
+    ///
+    /// With a `callback_url`, the response carries the job's webhook secret
+    /// (also on an idempotent replay: it is the same submit).
     pub async fn submit(
         self: &Arc<Self>,
         tenant: &str,
-        params: serde_json::Value,
-        inputs: Vec<Input>,
-        outputs: Vec<Output>,
+        sub: Submission,
         idempotency_key: Option<String>,
     ) -> Result<Submitted, EngineError> {
+        let Submission {
+            params,
+            inputs,
+            outputs,
+            callback_url,
+            callback_events,
+        } = sub;
+        let callback = self.callback(callback_url, callback_events)?;
         let size = serde_json::to_vec(&params)
             .map(|v| v.len())
             .unwrap_or(usize::MAX);
@@ -306,9 +406,11 @@ impl Engine {
         }
 
         let Some(key) = idempotency_key else {
-            let view = self.create(tenant, params, inputs, outputs, None).await?;
+            let view = self
+                .create(tenant, params, inputs, outputs, callback, None)
+                .await?;
             return Ok(Submitted {
-                view,
+                view: self.with_secret(view),
                 replayed: false,
             });
         };
@@ -318,15 +420,17 @@ impl Engine {
             ));
         }
         let key_hash = sha256_hex(key.as_bytes());
-        // Presigned URLs change on every resubmit, so only the names count.
+        // Presigned URLs change on every resubmit, so only the names count
+        // (and, for a webhook, the states it asked for).
         let fingerprint = {
             let ins: Vec<&str> = inputs.iter().map(|i| i.name.as_str()).collect();
             let outs: Vec<&str> = outputs.iter().map(|o| o.name.as_str()).collect();
-            let canonical = serde_json::to_vec(
-                &serde_json::json!({ "params": params, "inputs": ins, "outputs": outs }),
-            )
-            .expect("json serializes");
-            sha256_hex(&canonical)
+            let mut canonical =
+                serde_json::json!({ "params": params, "inputs": ins, "outputs": outs });
+            if let Some(cb) = &callback {
+                canonical["callback_events"] = serde_json::json!(cb.events);
+            }
+            sha256_hex(&serde_json::to_vec(&canonical).expect("json serializes"))
         };
 
         let _guard = self.keyed_submits.lock().await;
@@ -344,7 +448,7 @@ impl Engine {
                         ));
                     }
                     return Ok(Submitted {
-                        view,
+                        view: self.with_secret(view),
                         replayed: true,
                     });
                 }
@@ -353,7 +457,14 @@ impl Engine {
             }
         }
         let view = self
-            .create(tenant, params, inputs, outputs, Some(key_hash.clone()))
+            .create(
+                tenant,
+                params,
+                inputs,
+                outputs,
+                callback,
+                Some(key_hash.clone()),
+            )
             .await?;
         let record = KeyRecord {
             job_id: view.id.clone(),
@@ -363,9 +474,55 @@ impl Engine {
             .put_key_record(tenant, &key_hash, &record)
             .await?;
         Ok(Submitted {
-            view,
+            view: self.with_secret(view),
             replayed: false,
         })
+    }
+
+    /// Check a submit's webhook fields. Webhooks need a signing key
+    /// (`CALLBACK_KEY_FILE`); the states default to the terminal ones.
+    fn callback(
+        &self,
+        url: Option<String>,
+        events: Option<Vec<JobState>>,
+    ) -> Result<Option<Callback>, EngineError> {
+        let bad = |msg: &str| EngineError::BadRequest(msg.to_string());
+        let Some(url) = url else {
+            return match events {
+                None => Ok(None),
+                Some(_) => Err(bad("callback_events needs a callback_url")),
+            };
+        };
+        let Some(wh) = &self.cfg.webhooks else {
+            return Err(bad(
+                "webhooks are disabled on this server: callback_url needs a signing key \
+                 (CALLBACK_KEY_FILE)",
+            ));
+        };
+        wh.targets
+            .check_url(&url)
+            .map_err(EngineError::BadRequest)?;
+        let mut events = events
+            .unwrap_or_else(|| vec![JobState::Succeeded, JobState::Failed, JobState::Cancelled]);
+        if events.is_empty() {
+            return Err(bad("callback_events must name at least one state"));
+        }
+        events.sort();
+        events.dedup();
+        Ok(Some(Callback {
+            url,
+            events,
+            deliveries: vec![],
+            stopped: false,
+        }))
+    }
+
+    /// A job with a webhook: add its signing secret, derived from the server key.
+    fn with_secret(&self, mut view: JobView) -> JobView {
+        if let (Some(_), Some(wh)) = (&view.callback_events, &self.cfg.webhooks) {
+            view.callback_secret = Some(wh.key.job_secret(&view.id).encoded());
+        }
+        view
     }
 
     async fn create(
@@ -374,13 +531,14 @@ impl Engine {
         params: serde_json::Value,
         inputs: Vec<Input>,
         outputs: Vec<Output>,
+        callback: Option<Callback>,
         idempotency_key: Option<String>,
     ) -> Result<JobView, EngineError> {
         let limit = self.cfg.max_queued_jobs + self.cfg.max_concurrent_jobs;
         if self.active.lock().unwrap().len() >= limit {
             return Err(EngineError::QueueFull);
         }
-        let m = Manifest {
+        let mut m = Manifest {
             // `{instance}.{uuid}`: any job id says which instance owns it.
             id: format!("{}.{}", self.cfg.instance, uuid::Uuid::now_v7()),
             tenant: tenant.to_string(),
@@ -398,7 +556,10 @@ impl Engine {
             error: None,
             files: vec![],
             has_log: false,
+            callback,
         };
+        let created_at = m.created_at;
+        webhook::note(&mut m, JobState::Queued, created_at);
         // Persist before acknowledging, so an accepted job survives a restart.
         self.store.put_manifest(&m).await?;
         let id = m.id.clone();
@@ -411,7 +572,7 @@ impl Engine {
         let active = self.active.lock().unwrap();
         let running = active
             .values()
-            .filter(|a| a.manifest.borrow().state != JobState::Queued)
+            .filter(|a| a.cell.manifest.borrow().state != JobState::Queued)
             .count();
         StatusView {
             instance: self.cfg.instance.clone(),
@@ -446,10 +607,17 @@ impl Engine {
         wait: Duration,
     ) -> Result<JobView, EngineError> {
         if let Some(mut rx) = self.subscribe(tenant, id) {
-            if !wait.is_zero() && !rx.borrow().state.is_terminal() {
-                let _ = tokio::time::timeout(wait, rx.changed()).await;
+            let state = rx.borrow().state;
+            if !wait.is_zero() && !state.is_terminal() {
+                // The state, not just the manifest: webhook deliveries rewrite it too.
+                let _ = tokio::time::timeout(wait, rx.wait_for(|m| m.state != state)).await;
             }
             let m = rx.borrow().clone();
+            // A cancelled job is gone, even while its webhooks are still
+            // being delivered.
+            if m.state == JobState::Cancelled || m.is_expired(now()) {
+                return Err(EngineError::NotFound);
+            }
             return self.view(&m, true).await;
         }
         let m = self
@@ -457,8 +625,11 @@ impl Engine {
             .get_manifest(tenant, id)
             .await?
             .ok_or(EngineError::NotFound)?;
-        if m.is_expired(now()) {
+        if m.is_expired(now()) || m.state == JobState::Cancelled {
             // Lazy expiry: never serve expired results even if the janitor hasn't run.
+            if self.deliverers.lock().unwrap().contains_key(id) {
+                return Err(EngineError::NotFound);
+            }
             let (store, prefix) = (self.store.clone(), self.store.job_prefix(tenant, id));
             let key = m
                 .idempotency_key
@@ -497,7 +668,7 @@ impl Engine {
                 Some(rx) => rx.borrow().clone(),
                 None => m,
             };
-            if !m.is_expired(now) {
+            if !m.is_expired(now) && m.state != JobState::Cancelled {
                 out.push(self.view(&m, false).await?);
             }
         }
@@ -516,7 +687,21 @@ impl Engine {
         let Some(m) = self.store.get_manifest(tenant, id).await? else {
             return Err(EngineError::NotFound);
         };
-        self.delete_job(&m).await?;
+        if m.state == JobState::Cancelled {
+            // Already cancelled; only its webhooks are left.
+            return Err(EngineError::NotFound);
+        }
+        // Stop the job's deliverer first, so nothing writes the manifest
+        // again once it is deleted.
+        let cell = self.deliverers.lock().unwrap().get(id).cloned();
+        if let Some(cell) = cell.filter(|c| c.tenant == tenant) {
+            let _write = cell.persist.lock().await;
+            cell.deleted.store(true, Ordering::SeqCst);
+            cell.wake.notify_one();
+            self.delete_job(&m).await?;
+        } else {
+            self.delete_job(&m).await?;
+        }
         Ok(CancelResult::Deleted)
     }
 
@@ -553,12 +738,12 @@ impl Engine {
 
     // ---------------------------------------------------------- internals
 
+    /// The job's live manifest: running here, or delivering webhooks.
     fn subscribe(&self, tenant: &str, id: &str) -> Option<watch::Receiver<Manifest>> {
-        let active = self.active.lock().unwrap();
-        active
-            .get(id)
-            .filter(|a| a.tenant == tenant)
-            .map(|a| a.manifest.subscribe())
+        let running = self.active.lock().unwrap().get(id).map(|a| a.cell.clone());
+        let cell = running.or_else(|| self.deliverers.lock().unwrap().get(id).cloned());
+        cell.filter(|c| c.tenant == tenant)
+            .map(|c| c.manifest.subscribe())
     }
 
     fn queue_position(&self, id: &str) -> Option<usize> {
@@ -566,7 +751,7 @@ impl Engine {
         let me = active.get(id)?;
         let ahead = active
             .values()
-            .filter(|a| a.seq < me.seq && a.manifest.borrow().state == JobState::Queued)
+            .filter(|a| a.seq < me.seq && a.cell.manifest.borrow().state == JobState::Queued)
             .count();
         Some(ahead + 1)
     }
@@ -590,6 +775,23 @@ impl Engine {
             },
             log_url: None,
             urls_expire_at: None,
+            callback_secret: None,
+            callback_events: m.callback.as_ref().map(|cb| cb.events.clone()),
+            deliveries: m
+                .callback
+                .iter()
+                .flat_map(|cb| &cb.deliveries)
+                .map(|d| DeliveryView {
+                    id: webhook::delivery_id(&m.id, d.event),
+                    event: d.event,
+                    status: d.status,
+                    attempts: d.attempts,
+                    next_attempt_at: d
+                        .next_attempt_at
+                        .filter(|_| d.status == DeliveryStatus::Pending),
+                    last_error: d.last_error.clone(),
+                })
+                .collect(),
         };
         if m.state == JobState::Queued {
             v.queue_position = self.queue_position(&m.id);
@@ -637,33 +839,36 @@ impl Engine {
     fn enqueue(self: &Arc<Self>, m: Manifest) {
         let id = m.id.clone();
         let m_tenant = m.tenant.clone();
+        let with_callback = m.callback.is_some();
+        let cell = JobCell::new(m);
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let active = Active {
-            tenant: m.tenant.clone(),
+            tenant: m_tenant.clone(),
             seq: self.seq.fetch_add(1, Ordering::Relaxed),
-            manifest: watch::channel(m).0,
+            cell: cell.clone(),
             cancel: cancel_tx,
             pgid: Arc::new(AtomicU32::new(0)),
         };
         self.active.lock().unwrap().insert(id.clone(), active);
+        if with_callback {
+            self.spawn_deliverer(cell);
+        }
         // Everything a job logs carries its id and tenant.
         let span = tracing::info_span!("job", id = %id, tenant = %m_tenant);
         tokio::spawn(self.clone().run(id, cancel_rx).instrument(span));
     }
 
+    fn cell(&self, id: &str) -> Arc<JobCell> {
+        self.active.lock().unwrap()[id].cell.clone()
+    }
+
     fn snapshot(&self, id: &str) -> Manifest {
-        self.active.lock().unwrap()[id].manifest.borrow().clone()
+        self.cell(id).manifest.borrow().clone()
     }
 
     /// Mutate the in-memory manifest (waking long-pollers) and persist it.
     async fn update(&self, id: &str, f: impl FnOnce(&mut Manifest)) -> Result<(), S3Error> {
-        let m = {
-            let active = self.active.lock().unwrap();
-            let tx = &active[id].manifest;
-            tx.send_modify(f);
-            tx.borrow().clone()
-        };
-        self.store.put_manifest(&m).await
+        self.cell(id).modify(&self.store, f).await.map(drop)
     }
 
     async fn run(self: Arc<Self>, id: String, mut cancel: watch::Receiver<bool>) {
@@ -672,8 +877,9 @@ impl Engine {
             _ = cancelled(&mut cancel) => return self.finish(&id, Outcome::Cancelled).await,
         };
         let started = self.update(&id, |m| {
-            m.state = JobState::Running;
-            m.started_at = Some(now());
+            let t = now();
+            set_state(m, JobState::Running, t);
+            m.started_at = Some(t);
             m.attempts += 1;
         });
         if let Err(e) = started.await {
@@ -777,7 +983,10 @@ impl Engine {
         }
 
         tracing::info!("command finished, uploading results");
-        if let Err(e) = self.update(id, |m| m.state = JobState::Uploading).await {
+        if let Err(e) = self
+            .update(id, |m| set_state(m, JobState::Uploading, now()))
+            .await
+        {
             tracing::warn!("persisting uploading state failed: {e}");
         }
         let upload = async {
@@ -825,7 +1034,7 @@ impl Engine {
             r = upload => match r {
                 Ok((files, delivered)) => {
                     let set = move |m: &mut Manifest| m.delivered = delivered;
-                    self.active.lock().unwrap()[id].manifest.send_modify(set);
+                    self.cell(id).manifest.send_modify(set);
                     Outcome::Succeeded(files)
                 }
                 Err(e) => Outcome::Failed(e),
@@ -1053,7 +1262,7 @@ impl Engine {
         match uploaded {
             Ok(_) => {
                 let set = |m: &mut Manifest| m.has_log = true;
-                self.active.lock().unwrap()[id].manifest.send_modify(set);
+                self.cell(id).manifest.send_modify(set);
             }
             Err(e) => tracing::warn!("uploading log: {e}"),
         }
@@ -1061,21 +1270,9 @@ impl Engine {
     }
 
     async fn finish(&self, id: &str, outcome: Outcome) {
-        let m = self.snapshot(id);
+        let cell = self.cell(id);
         if let Outcome::Cancelled = outcome {
-            tracing::info!("cancelled, deleting");
-            if let Err(e) = self.delete_job(&m).await {
-                tracing::warn!("deleting cancelled job: {e} (janitor will retry)");
-                // Leave a terminal, already-expired manifest so the janitor cleans up.
-                let _ = self
-                    .update(id, |m| {
-                        m.state = JobState::Cancelled;
-                        m.expires_at = Some(now());
-                    })
-                    .await;
-            }
-            self.active.lock().unwrap().remove(id);
-            return;
+            return self.finish_cancelled(id, &cell).await;
         }
 
         let finished = now();
@@ -1093,15 +1290,16 @@ impl Engine {
                 .unwrap_or_default()
         );
         let apply = move |m: &mut Manifest| {
-            m.state = state;
             m.error = error;
             m.files = files;
             m.finished_at = Some(finished);
             m.expires_at = Some(expires);
+            set_state(m, state, finished);
         };
         // Persist BEFORE waking long-pollers, so anyone told "succeeded" can
         // immediately fetch it from the store.
-        let mut final_m = m;
+        let write = cell.persist.lock().await;
+        let mut final_m = cell.manifest.borrow().clone();
         apply(&mut final_m);
         for attempt in 1..=5u32 {
             match self.store.put_manifest(&final_m).await {
@@ -1112,25 +1310,70 @@ impl Engine {
                 }
             }
         }
-        if let Some(a) = self.active.lock().unwrap().remove(id) {
-            a.manifest.send_replace(final_m);
+        self.active.lock().unwrap().remove(id);
+        cell.manifest.send_replace(final_m);
+        drop(write);
+        cell.wake.notify_one();
+    }
+
+    /// A cancelled job is deleted. If its webhook still has deliveries to
+    /// make (`job.cancelled` among them, by default), its manifest stays,
+    /// already expired, until the deliverer is done; everything else goes now.
+    async fn finish_cancelled(&self, id: &str, cell: &Arc<JobCell>) {
+        tracing::info!("cancelled, deleting");
+        let write = cell.persist.lock().await;
+        cell.manifest.send_modify(|m| {
+            let t = now();
+            set_state(m, JobState::Cancelled, t);
+            m.finished_at = Some(t);
+            m.expires_at = Some(t);
+        });
+        let m = cell.manifest.borrow().clone();
+        let delivering =
+            self.deliverers.lock().unwrap().contains_key(id) && webhook::next_pending(&m).is_some();
+        if delivering {
+            let prefix = self.store.job_prefix(&m.tenant, &m.id);
+            let kept = async {
+                self.store.put_manifest(&m).await?;
+                self.store.delete_all_but_manifest(&prefix).await?;
+                if let Some(key) = &m.idempotency_key {
+                    self.store.drop_key_record(&m.tenant, key, &m.id).await?;
+                }
+                Ok::<_, S3Error>(())
+            };
+            if let Err(e) = kept.await {
+                tracing::warn!(
+                    "deleting cancelled job: {e} (its deliverer or the janitor will retry)"
+                );
+            }
+        } else {
+            cell.deleted.store(true, Ordering::SeqCst);
+            if let Err(e) = self.delete_job(&m).await {
+                tracing::warn!("deleting cancelled job: {e} (janitor will retry)");
+                // Leave a terminal, already-expired manifest so the janitor cleans up.
+                let _ = self.store.put_manifest(&m).await;
+            }
         }
+        self.active.lock().unwrap().remove(id);
+        drop(write);
+        cell.wake.notify_one();
     }
 
     /// Re-queue anything that was queued/running when the previous process
-    /// died. Only manifests at their exact key count (a job's result file
-    /// named `manifest.json` is not one), and only if they name the tenant
-    /// and job their key does.
+    /// died, and resume the webhook deliveries finished jobs still owe. Only
+    /// manifests at their exact key count (a job's result file named
+    /// `manifest.json` is not one), and only if they name the tenant and job
+    /// their key does.
     async fn recover(self: &Arc<Self>) -> Result<(), S3Error> {
-        let mut pending = Vec::new();
+        let (mut pending, mut owed) = (Vec::new(), Vec::new());
         for obj in self.store.list(&self.store.jobs_root()).await? {
             let Some((tenant, id)) = self.store.manifest_key_parts(&obj.key) else {
                 continue;
             };
-            if let Some(m) = self.store.get_manifest(tenant, id).await?
-                && !m.state.is_terminal()
-            {
-                pending.push(m);
+            match self.store.get_manifest(tenant, id).await? {
+                Some(m) if !m.state.is_terminal() => pending.push(m),
+                Some(m) if webhook::next_pending(&m).is_some() => owed.push(m),
+                _ => {}
             }
         }
         pending.sort_by_key(|m| m.created_at);
@@ -1138,23 +1381,171 @@ impl Engine {
             if m.attempts >= self.cfg.max_attempts {
                 tracing::warn!(job = %m.id, "giving up after {} interrupted attempts", m.attempts);
                 let t = now();
-                m.state = JobState::Failed;
                 m.error = Some(format!(
                     "interrupted {} times by server restarts",
                     m.attempts
                 ));
                 m.finished_at = Some(t);
                 m.expires_at = Some(t + self.cfg.result_ttl.as_secs());
+                set_state(&mut m, JobState::Failed, t);
                 self.store.put_manifest(&m).await?;
+                if webhook::next_pending(&m).is_some() {
+                    owed.push(m);
+                }
                 continue;
             }
             tracing::info!(job = %m.id, "re-queueing after restart (attempt {})", m.attempts + 1);
-            m.state = JobState::Queued;
+            set_state(&mut m, JobState::Queued, now());
             m.started_at = None;
             self.store.put_manifest(&m).await?;
             self.enqueue(m);
         }
+        if owed.is_empty() {
+            return Ok(());
+        }
+        if self.callbacks.is_none() {
+            tracing::warn!(
+                "{} finished job(s) have webhook deliveries pending, but webhooks are off \
+                 (no CALLBACK_KEY_FILE); they stay pending",
+                owed.len()
+            );
+            return Ok(());
+        }
+        tracing::info!(
+            "resuming webhook deliveries for {} finished job(s)",
+            owed.len()
+        );
+        for m in owed {
+            self.spawn_deliverer(JobCell::new(m));
+        }
         Ok(())
+    }
+
+    // ----------------------------------------------------------- webhooks
+
+    /// Start delivering a job's webhooks (webhooks on, and the job has a callback).
+    fn spawn_deliverer(self: &Arc<Self>, cell: Arc<JobCell>) {
+        if self.callbacks.is_none() {
+            return;
+        }
+        let id = cell.id();
+        self.deliverers
+            .lock()
+            .unwrap()
+            .insert(id.clone(), cell.clone());
+        let span = tracing::info_span!("webhook", job = %id, tenant = %cell.tenant);
+        tokio::spawn(self.clone().deliver(id, cell).instrument(span));
+    }
+
+    /// Deliver a job's webhooks one at a time, in the order its states were
+    /// reached, until the job is finished and nothing is pending (or it is
+    /// deleted). A cancelled job's manifest is deleted once this ends.
+    async fn deliver(self: Arc<Self>, id: String, cell: Arc<JobCell>) {
+        loop {
+            if cell.deleted.load(Ordering::SeqCst) {
+                break;
+            }
+            let step = {
+                let m = cell.manifest.borrow();
+                match webhook::next_pending(&m) {
+                    Some((index, d)) => Step::Attempt(index, d),
+                    // The runner leaves `active` before it sets a final state.
+                    None if m.state.is_terminal() => Step::Done,
+                    None => Step::Wait,
+                }
+            };
+            match step {
+                Step::Done => break,
+                Step::Wait => cell.wake.notified().await,
+                Step::Attempt(index, d) => {
+                    // The first attempt goes at once; retries wait their turn.
+                    let due = d.next_attempt_at.unwrap_or(d.at);
+                    if d.attempts > 0 && self.clock.now() < due {
+                        // Woken early (the manifest changed): look again.
+                        tokio::select! {
+                            () = self.clock.sleep_until(due) => {}
+                            () = cell.wake.notified() => continue,
+                        }
+                    }
+                    self.attempt(&cell, index, d).await;
+                }
+            }
+        }
+        self.deliverers.lock().unwrap().remove(&id);
+        let m = cell.manifest.borrow().clone();
+        if m.state == JobState::Cancelled {
+            let _write = cell.persist.lock().await;
+            if !cell.deleted.swap(true, Ordering::SeqCst)
+                && let Err(e) = self.delete_job(&m).await
+            {
+                tracing::warn!("deleting cancelled job: {e} (janitor will retry)");
+            }
+        }
+    }
+
+    /// One attempt at the job's delivery `index`, recorded in its manifest.
+    async fn attempt(&self, cell: &JobCell, index: usize, d: crate::job::Delivery) {
+        let wh = self
+            .cfg
+            .webhooks
+            .as_ref()
+            .expect("deliverers run with webhooks on");
+        let client = self
+            .callbacks
+            .as_ref()
+            .expect("deliverers run with webhooks on");
+        let m = cell.manifest.borrow().clone();
+        let url = m.callback.as_ref().map(|cb| cb.url.as_str()).unwrap_or("");
+        let answer = if self.clock.now() > d.at.saturating_add(wh.max_age.as_secs()) {
+            Answer::Refused("gave up: older than CALLBACK_MAX_AGE_SECS".into())
+        } else {
+            match wh.targets.check_url(url) {
+                // The allowlist may have changed since the submit.
+                Err(e) => Answer::Refused(format!("refused: {e}")),
+                Ok(url) => {
+                    let _slot = self.callback_slots.acquire().await.expect("never closed");
+                    let msg_id = webhook::delivery_id(&m.id, d.event);
+                    let secret = wh.key.job_secret(&m.id);
+                    let body = webhook::payload(&m, &d);
+                    webhook::post(client, url, &msg_id, &secret, body, self.clock.now()).await
+                }
+            }
+        };
+        let attempt = d.attempts + u32::from(!matches!(answer, Answer::Refused(_)));
+        match &answer {
+            Answer::Delivered => {
+                tracing::info!(event = d.event.as_str(), attempt, "webhook delivered");
+            }
+            Answer::Gone => tracing::warn!(
+                event = d.event.as_str(),
+                attempt,
+                "webhook receiver answered 410 Gone: no more deliveries for this job"
+            ),
+            Answer::Failed { error, .. } | Answer::Refused(error) => {
+                tracing::warn!(
+                    event = d.event.as_str(),
+                    attempt,
+                    "webhook not delivered: {error}"
+                );
+            }
+        }
+        let limits = webhook::Limits {
+            max_attempts: wh.max_attempts,
+            max_age: wh.max_age.as_secs(),
+        };
+        let (now, jitter) = (self.clock.now(), webhook::jitter());
+        let recorded = cell
+            .modify(&self.store, |m| {
+                if let Some(cb) = m.callback.as_mut() {
+                    webhook::record(cb, index, &answer, now, limits, jitter);
+                }
+            })
+            .await;
+        if let Err(e) = recorded {
+            // The in-memory state has it; the next write persists it. If the
+            // process dies first, the delivery is simply made again.
+            tracing::warn!("persisting webhook delivery state: {e}");
+        }
     }
 
     async fn janitor(self: Arc<Self>) {
@@ -1185,7 +1576,8 @@ impl Engine {
         let mut deleted = 0;
         for (job, has_manifest) in jobs {
             let (tenant, id) = job.split_once('/').expect("tenant/id");
-            if self.active.lock().unwrap().contains_key(id) {
+            let running = self.active.lock().unwrap().contains_key(id);
+            if running || self.deliverers.lock().unwrap().contains_key(id) {
                 continue;
             }
             let manifest = if has_manifest {
@@ -1208,6 +1600,13 @@ impl Engine {
         }
         Ok(deleted)
     }
+}
+
+/// Move a job to `state` at `at`, queueing a webhook delivery if its
+/// callback asked for that state.
+fn set_state(m: &mut Manifest, state: JobState, at: u64) {
+    m.state = state;
+    webhook::note(m, state, at);
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {

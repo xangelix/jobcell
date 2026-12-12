@@ -9,6 +9,7 @@ mod safefs;
 mod store;
 #[cfg(test)]
 mod testutil;
+mod webhook;
 mod worker;
 
 use std::sync::Arc;

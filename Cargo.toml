@@ -7,8 +7,11 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/xangelix/jobcell"
 
 [dependencies]
-# SHA-256 and HMAC (SigV4 signing, key hashing), and rustls' crypto provider.
+# SHA-256, HMAC and HKDF (SigV4 signing, key hashing, webhook signing), and
+# rustls' crypto provider.
 aws-lc-rs = "1"
+# Webhook secrets and signatures (Standard Webhooks spells them in base64).
+base64 = "0.23.1"
 futures-util = "0.3.34"
 hex = "0.4.3"
 libc = "0.2.191"

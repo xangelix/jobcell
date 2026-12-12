@@ -38,7 +38,9 @@ pub fn client(allow_private: bool) -> reqwest::Client {
         }
     });
     reqwest::Client::builder()
-        .dns_resolver(Arc::new(GuardedResolver { allow_private }))
+        .dns_resolver(Arc::new(GuardedResolver::new(AddrPolicy::Inputs {
+            allow_private,
+        })))
         .redirect(redirects)
         // A proxy would resolve and connect for us, past the guard above,
         // so `HTTP(S)_PROXY` and `ALL_PROXY` are ignored.
@@ -303,7 +305,7 @@ async fn write_progress(
 }
 
 /// reqwest's top-level errors hide the cause ("error sending request").
-fn error_chain(e: &dyn std::error::Error) -> String {
+pub(crate) fn error_chain(e: &dyn std::error::Error) -> String {
     let mut out = e.to_string();
     let mut source = e.source();
     while let Some(s) = source {
@@ -314,24 +316,55 @@ fn error_chain(e: &dyn std::error::Error) -> String {
     out
 }
 
-/// Resolves names like the system resolver, minus non-public addresses.
-struct GuardedResolver {
-    allow_private: bool,
+/// Which resolved addresses a [`GuardedResolver`] hands to the connector.
+#[derive(Clone)]
+pub(crate) enum AddrPolicy {
+    /// Inputs and outputs: public addresses only, unless `INPUT_ALLOW_PRIVATE`.
+    Inputs { allow_private: bool },
+    /// Webhooks: public addresses, plus what `CALLBACK_ALLOW` lists.
+    Callbacks(crate::webhook::Targets),
+}
+
+/// Resolves names like the system resolver, minus the addresses its policy
+/// refuses. The connection is made to the addresses it returns, so what was
+/// checked is what is connected to (a DNS answer can't change in between).
+pub(crate) struct GuardedResolver {
+    policy: AddrPolicy,
+}
+
+impl GuardedResolver {
+    pub(crate) fn new(policy: AddrPolicy) -> Self {
+        GuardedResolver { policy }
+    }
 }
 
 impl Resolve for GuardedResolver {
     fn resolve(&self, name: Name) -> Resolving {
-        let allow_private = self.allow_private;
+        let policy = self.policy.clone();
         Box::pin(async move {
             let host = name.as_str().to_owned();
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
-                .await?
-                .filter(|a| allow_private || is_public(a.ip()))
-                .collect();
+            let found = tokio::net::lookup_host((host.as_str(), 0)).await?;
+            let addrs: Vec<SocketAddr> = match &policy {
+                AddrPolicy::Inputs { allow_private } => found
+                    .filter(|a| *allow_private || is_public(a.ip()))
+                    .collect(),
+                AddrPolicy::Callbacks(targets) => {
+                    let listed = targets.host_listed(&host);
+                    found
+                        .filter(|a| targets.addr_allowed(listed, a.ip()))
+                        .collect()
+                }
+            };
             if addrs.is_empty() {
-                return Err(format!(
-                    "{host} resolves only to non-public addresses (INPUT_ALLOW_PRIVATE is off)"
-                )
+                return Err(match policy {
+                    AddrPolicy::Inputs { .. } => format!(
+                        "{host} resolves only to non-public addresses (INPUT_ALLOW_PRIVATE is off)"
+                    ),
+                    // No host name: errors about callbacks never carry any part of the URL.
+                    AddrPolicy::Callbacks(_) => "the callback host resolves only to refused \
+                                                 addresses (non-public and not in CALLBACK_ALLOW)"
+                        .to_string(),
+                }
                 .into());
             }
             Ok(Box::new(addrs.into_iter()) as Addrs)

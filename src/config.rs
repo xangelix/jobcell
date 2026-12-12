@@ -54,7 +54,29 @@ pub struct Config {
     pub presign_ttl: Duration,
     pub janitor_interval: Duration,
     pub max_wait: Duration,
+
+    /// Webhooks (`callback_url` on submit). `None` unless `CALLBACK_KEY_FILE`
+    /// is set: without a signing key, a `callback_url` is refused.
+    pub webhooks: Option<Webhooks>,
 }
+
+/// Webhook settings (see `webhook.rs`).
+#[derive(Clone)]
+pub struct Webhooks {
+    /// The server key every job's signing secret is derived from.
+    pub key: crate::webhook::ServerKey,
+    /// Where callbacks may go besides public addresses.
+    pub targets: crate::webhook::Targets,
+    /// Attempts per delivery before it is given up.
+    pub max_attempts: u32,
+    /// How long after the job reached the state a delivery is still tried.
+    pub max_age: Duration,
+    /// Bound on one delivery request, connect to last response byte.
+    pub timeout: Duration,
+}
+
+/// The shortest webhook key accepted, in bytes (`openssl rand -hex 32` gives 64).
+const MIN_KEY_BYTES: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JobMode {
@@ -155,6 +177,43 @@ fn parse_api_keys(raw: &str) -> Result<HashMap<[u8; 32], String>, String> {
     Ok(map)
 }
 
+/// The webhook settings, if `CALLBACK_KEY_FILE` names a key. The file holds
+/// the key as text (surrounding whitespace is ignored); its bytes are the
+/// HKDF input, and only HKDF's extracted key is kept in memory.
+fn webhooks() -> Result<Option<Webhooks>, String> {
+    // Parsed even without a key, so a typo fails at startup either way.
+    let targets = crate::webhook::Targets::parse(
+        var("CALLBACK_ALLOW").as_deref().unwrap_or(""),
+        flag("CALLBACK_ALLOW_HTTP", false)?,
+    )
+    .map_err(|e| format!("CALLBACK_ALLOW: {e}"))?;
+    let max_attempts = num("CALLBACK_MAX_ATTEMPTS", 25u32)?.max(1);
+    let max_age = Duration::from_secs(num("CALLBACK_MAX_AGE_SECS", 24 * 3600)?);
+    let timeout = Duration::from_secs(num("CALLBACK_TIMEOUT_SECS", 15)?.clamp(1, 300));
+    let Some(path) = var("CALLBACK_KEY_FILE") else {
+        return Ok(None);
+    };
+    let raw = std::fs::read(&path).map_err(|e| format!("CALLBACK_KEY_FILE {path}: {e}"))?;
+    let key = raw.trim_ascii();
+    if key.len() < MIN_KEY_BYTES {
+        return Err(format!(
+            "CALLBACK_KEY_FILE {path}: the key must be at least {MIN_KEY_BYTES} bytes \
+             (generate one with `openssl rand -hex 32`)"
+        ));
+    }
+    let key = crate::webhook::ServerKey::new(key);
+    // The raw bytes are not needed again.
+    let mut raw = raw;
+    crate::webhook::wipe(&mut raw);
+    Ok(Some(Webhooks {
+        key,
+        targets,
+        max_attempts,
+        max_age,
+        timeout,
+    }))
+}
+
 impl Config {
     pub fn from_env() -> Result<Self, String> {
         let s3_endpoint = req("S3_ENDPOINT")?;
@@ -201,6 +260,8 @@ impl Config {
             presign_ttl: Duration::from_secs(num("PRESIGN_TTL_SECS", 3600)?),
             janitor_interval: Duration::from_secs(num("JANITOR_INTERVAL_SECS", 900)?.max(10)),
             max_wait: Duration::from_secs(num("MAX_WAIT_SECS", 60)?),
+
+            webhooks: webhooks()?,
         };
         if cfg.presign_ttl.as_secs() > 7 * 24 * 3600 {
             return Err("PRESIGN_TTL_SECS cannot exceed 7 days (SigV4 limit)".into());

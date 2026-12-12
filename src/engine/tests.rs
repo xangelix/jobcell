@@ -34,13 +34,17 @@ fn runtime() -> tokio::runtime::Runtime {
 }
 
 async fn start(s3: &FakeS3, scratch: &TempDir, command: &str) -> Arc<Engine> {
-    Engine::start(testutil::config(s3, &scratch.0, command))
+    Engine::start(testutil::config(s3, &scratch.0, command, None))
         .await
         .expect("engine starts")
 }
 
 async fn submit(engine: &Arc<Engine>, tenant: &str, params: serde_json::Value) -> JobView {
-    match engine.submit(tenant, params, vec![], vec![], None).await {
+    let sub = Submission {
+        params,
+        ..Submission::default()
+    };
+    match engine.submit(tenant, sub, None).await {
         Ok(s) => s.view,
         Err(e) => panic!("submit refused: {e:?}"),
     }
@@ -209,7 +213,7 @@ fn h1_a_planted_manifest_cannot_point_the_runner_outside_scratch() {
 #[test]
 fn h1_only_the_exact_key_is_a_manifest() {
     let (s3, scratch) = (FakeS3::start(), TempDir::new());
-    let store = Store::new(&testutil::config(&s3, &scratch.0, "true")).unwrap();
+    let store = Store::new(&testutil::config(&s3, &scratch.0, "true", None)).unwrap();
     let id = "test.01936f6e-0000-7000-8000-000000000000";
     let key = format!("jobs/test/{TENANT}/{id}/manifest.json");
     assert_eq!(store.manifest_key_parts(&key), Some((TENANT, id)));
@@ -478,7 +482,7 @@ async fn h3_worker_mode_keeps_the_log_and_results() {
          out=$(echo \"$line\" | sed -n 's/.*\"output_dir\":\"\\([^\"]*\\)\".*/\\1/p')\n\
          echo \"working on it\"\necho hi > \"$out/result.txt\"\necho '{\"ok\": true}'\ndone\n",
     );
-    let mut cfg = testutil::config(&s3, &scratch.0, &cmd);
+    let mut cfg = testutil::config(&s3, &scratch.0, &cmd, None);
     cfg.job_mode = JobMode::Worker;
     cfg.max_concurrent_jobs = 1;
     let engine = Engine::start(cfg).await.expect("engine starts");
@@ -550,7 +554,7 @@ async fn h2_job_user_needs_setuid_setgid_and_kill() {
         return;
     }
     let (s3, scratch) = (FakeS3::start(), TempDir::new());
-    let mut cfg = testutil::config(&s3, &scratch.0, "true");
+    let mut cfg = testutil::config(&s3, &scratch.0, "true", None);
     cfg.job_user = Some(JobUser {
         uid: 65533,
         gid: 65533,
@@ -618,7 +622,7 @@ async fn h2_jobs_run_as_job_user() {
             secret = secret.display()
         ),
     );
-    let mut cfg = testutil::config(&s3, &scratch.0, &cmd);
+    let mut cfg = testutil::config(&s3, &scratch.0, &cmd, None);
     cfg.job_user = Some(user);
     let engine = Engine::start(cfg).await.expect("engine starts");
     let a = submit(&engine, TENANT, json!({})).await;
@@ -721,7 +725,7 @@ async fn h2_job_user_jobs_can_be_stopped() {
         }
         true
     };
-    let mut cfg = testutil::config(&s3, &scratch.0, &cmd);
+    let mut cfg = testutil::config(&s3, &scratch.0, &cmd, None);
     cfg.job_user = Some(user);
     cfg.job_timeout = Duration::from_secs(3);
     let engine = Engine::start(cfg).await.expect("engine starts");
