@@ -179,17 +179,34 @@ pub(crate) fn body_limit(cfg: &crate::config::Config) -> usize {
 const BODY_DEADLINE: Duration = Duration::from_secs(60);
 /// Submit bodies at the limit that may be read and handled at once, all
 /// tenants together; a tenant may have one.
-const BODIES_IN_FLIGHT: usize = 4;
+const SHARED_BODIES: usize = 4;
 
-/// The bytes of submit bodies being read or handled (in KiB), bounded in
-/// all and per tenant: a tenant that opens many connections and sends most
-/// of a body on each holds at most one limit's worth, and all of them
-/// together `BODIES_IN_FLIGHT` limits' worth. A body that doesn't fit now is
-/// refused (`503`), not queued, so no one waits behind a slow body.
+/// The bytes of submit bodies being read or handled (in KiB), bounded as
+/// webhook requests share their slots: each tenant has a room of its own,
+/// for one body at the limit, and a share of a shared room (`SHARED_BODIES`
+/// bodies at the limit, divided by the tenants in `API_KEYS`) that it uses
+/// once its own is taken. However many bodies some tenants hold, then, any
+/// other tenant can still submit; and all bodies together are at most
+/// (tenants + `SHARED_BODIES`) bodies at the limit. A body that fits in
+/// neither is refused (`503`), not queued, so no one waits behind a slow
+/// body.
 struct BodyBudget {
-    all: Arc<Semaphore>,
-    tenants: Mutex<HashMap<String, Arc<Semaphore>>>,
-    per_tenant: usize,
+    shared: Arc<Semaphore>,
+    tenants: Mutex<HashMap<String, Arc<TenantRoom>>>,
+    own: usize,
+    share: usize,
+}
+
+/// A tenant's room of its own, and its share of the shared room.
+struct TenantRoom {
+    own: Arc<Semaphore>,
+    share: Arc<Semaphore>,
+}
+
+/// Where a body is held: its tenant's own room (one permit), or the
+/// tenant's share and the shared room (two). Released when dropped.
+struct Room {
+    _held: Vec<OwnedSemaphorePermit>,
 }
 
 static BODIES: OnceLock<BodyBudget> = OnceLock::new();
@@ -199,31 +216,41 @@ fn kib(bytes: usize) -> usize {
 }
 
 impl BodyBudget {
-    fn new(limit: usize) -> Self {
+    /// For bodies of at most `limit` bytes, among `tenants` tenants.
+    fn new(limit: usize, tenants: usize) -> Self {
+        let shared = kib(limit) * SHARED_BODIES;
         BodyBudget {
-            all: Arc::new(Semaphore::new(kib(limit) * BODIES_IN_FLIGHT)),
+            shared: Arc::new(Semaphore::new(shared)),
             tenants: Mutex::default(),
-            per_tenant: kib(limit),
+            own: kib(limit),
+            share: (shared / tenants.max(1)).max(1),
         }
     }
 
-    /// Room for a body of `bytes` (at most the limit), if there is some now.
-    fn take(
-        &self,
-        tenant: &str,
-        bytes: usize,
-    ) -> Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)> {
+    /// Room for a body of `bytes` (at most the limit), if there is some now:
+    /// the tenant's own first, else its share of the shared room.
+    fn take(&self, tenant: &str, bytes: usize) -> Option<Room> {
         let n = u32::try_from(kib(bytes)).unwrap_or(u32::MAX);
-        let mine = self
+        let room = self
             .tenants
             .lock()
             .unwrap()
             .entry(tenant.to_string())
-            .or_insert_with(|| Arc::new(Semaphore::new(self.per_tenant)))
+            .or_insert_with(|| {
+                Arc::new(TenantRoom {
+                    own: Arc::new(Semaphore::new(self.own)),
+                    share: Arc::new(Semaphore::new(self.share)),
+                })
+            })
             .clone();
-        let own = mine.try_acquire_many_owned(n).ok()?;
-        let all = self.all.clone().try_acquire_many_owned(n).ok()?;
-        Some((own, all))
+        if let Ok(own) = room.own.clone().try_acquire_many_owned(n) {
+            return Some(Room { _held: vec![own] });
+        }
+        let share = room.share.clone().try_acquire_many_owned(n).ok()?;
+        let shared = self.shared.clone().try_acquire_many_owned(n).ok()?;
+        Some(Room {
+            _held: vec![share, shared],
+        })
     }
 }
 
@@ -277,7 +304,13 @@ async fn read_body(
 async fn submit(req: HttpRequest, payload: web::types::Payload) -> HttpResponse {
     let tenant = tri!(authenticate(&req));
     let limit = body_limit(&engine().cfg);
-    let bodies = BODIES.get_or_init(|| BodyBudget::new(limit));
+    let bodies = BODIES.get_or_init(|| {
+        let tenants = engine().cfg.api_keys.values();
+        BodyBudget::new(
+            limit,
+            tenants.collect::<std::collections::HashSet<_>>().len(),
+        )
+    });
     // Held until the submit is answered: the body, and what is parsed of it.
     let bytes = declared_length(&req).unwrap_or(limit).min(limit);
     let Some(_room) = bodies.take(&tenant, bytes) else {
@@ -456,35 +489,61 @@ mod tests {
         );
     }
 
-    /// Review finding 4: bodies in flight are bounded, per tenant (one at
-    /// the limit) and in all (`BODIES_IN_FLIGHT` at the limit); room comes
-    /// back when a submit is answered.
+    /// Review finding 4: bodies in flight are bounded: a tenant has its own
+    /// room for one body at the limit, then its share of the shared room
+    /// (here 4 limits among 2 tenants: 2 each); room comes back when a submit
+    /// is answered.
     #[test]
     fn r4_body_bytes_in_flight_are_bounded() {
-        let budget = BodyBudget::new(8 * 1024 * 1024);
         let full = 8 * 1024 * 1024;
-        let a = budget.take("a", full).expect("a's first body");
-        assert!(
-            budget.take("a", full).is_none(),
-            "a second full body of one tenant"
-        );
-        assert!(budget.take("a", 1).is_none());
-        let held: Vec<_> = ["b", "c", "d"]
-            .iter()
-            .map(|t| budget.take(t, full).expect("another tenant's body"))
+        let budget = BodyBudget::new(full, 2);
+        let held: Vec<_> = (0..3)
+            .map(|_| {
+                budget
+                    .take("a", full)
+                    .expect("a's own room, then its share")
+            })
             .collect();
         assert!(
-            budget.take("e", full).is_none(),
-            "past BODIES_IN_FLIGHT in all"
+            held[0]._held.len() == 1 && held[2]._held.len() == 2,
+            "own, then shared"
         );
-        assert!(budget.take("e", 1).is_none());
-        drop(a);
-        assert!(budget.take("e", full).is_some(), "room came back");
-        // Small bodies of one tenant share its room: sixteen of 1/16 each.
-        let small: Vec<_> = (0..16).map(|_| budget.take("f", full / 16)).collect();
-        assert!(small.iter().all(Option::is_some));
-        assert!(budget.take("f", full / 16).is_none());
+        assert!(
+            budget.take("a", full).is_none(),
+            "past a's own room and its share"
+        );
+        assert!(budget.take("a", 1).is_none());
         drop(held);
+        // Small bodies share the room: sixteen of 1/16 each in its own.
+        let small: Vec<_> = (0..48).map(|_| budget.take("a", full / 16)).collect();
+        assert!(small.iter().all(Option::is_some));
+        assert!(budget.take("a", full / 16).is_none());
+    }
+
+    /// Review N3: four tenants each holding one body at the limit took all
+    /// of the room in flight, and every other tenant's submit was a 503
+    /// until their bodies' deadline. Each tenant has a room of its own, and
+    /// the shared room stays bounded.
+    #[test]
+    fn n3_no_group_of_tenants_can_deny_another_s_submit() {
+        let full = 8 * 1024 * 1024;
+        let budget = BodyBudget::new(full, 5);
+        // Four tenants take all they can: their own rooms, then their
+        // shares (4 limits / 5: six bodies of an eighth of the limit each).
+        let mut held = Vec::new();
+        for t in ["a", "b", "c", "d"] {
+            held.push(budget.take(t, full).expect("its own room"));
+            while let Some(r) = budget.take(t, full / 8) {
+                held.push(r);
+            }
+        }
+        let shared_held = held.iter().filter(|r| r._held.len() == 2).count();
+        assert_eq!(shared_held, 4 * 6);
+        // The fifth tenant still submits, a body at the limit.
+        assert!(
+            budget.take("e", full).is_some(),
+            "a fifth tenant was denied"
+        );
     }
 
     /// The largest body the defaults allow fits the body limit: the most
