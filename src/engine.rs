@@ -36,6 +36,12 @@ use crate::worker::{self, Worker};
 const KILL_GRACE: Duration = Duration::from_secs(15);
 /// The most of `$JOB_PROGRESS` / `$JOB_ERROR_FILE` the server reads.
 const SIDE_FILE_MAX: u64 = 16 * 1024;
+/// Why a server with a webhook key and no `JOB_USER` doesn't start.
+const WEBHOOKS_NEED_A_JOB_USER: &str = "CALLBACK_KEY_FILE is set, but JOB_USER isn't: jobs \
+     would run as the server's own user, so a job could read the key file and sign webhooks for \
+     any tenant's jobs. Set JOB_USER=<uid>:<gid> to run jobs as another user (see README, \
+     Security), or JOB_USER=server to run them as the server's user anyway";
+
 /// Webhook requests in flight at once, across all jobs.
 const CALLBACK_CONCURRENCY: usize = 16;
 /// Webhook requests in flight at once for one tenant's jobs: a tenant whose
@@ -273,9 +279,15 @@ impl Engine {
         if let Some(user) = cfg.job_user {
             user.check()?;
         } else if cfg.webhooks.is_some() {
+            // A job of the server's own user can read the key file (its path
+            // is no secret) and then sign webhooks for any tenant's jobs: that
+            // takes the operator's explicit choice.
+            if !cfg.jobs_as_server {
+                return Err(WEBHOOKS_NEED_A_JOB_USER.into());
+            }
             tracing::warn!(
-                "webhooks are on, but jobs run as the server's own user (JOB_USER is unset), so \
-                 a job could read CALLBACK_KEY_FILE and sign for any job; see README, Security"
+                "webhooks are on and jobs run as the server's own user (JOB_USER=server): a job \
+                 can read CALLBACK_KEY_FILE and sign for any job; see README, Security"
             );
         }
         let store = Store::new(&cfg)?;

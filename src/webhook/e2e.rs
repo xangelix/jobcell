@@ -1310,3 +1310,27 @@ async fn i1_a_tls_failure_is_a_fixed_message() {
     assert!(!error.contains("jcfix-secret"), "{error}");
     assert!(!testutil::logs().contains("jcfix-secret"));
 }
+
+// ------------------------------------------------------------- policy
+
+/// The review's recommendation (R5c shows why): with a webhook key, jobs that
+/// run as the server's own user could read the key and sign for any job, so
+/// the server refuses to start unless JOB_USER names another user or, as
+/// `server`, makes that the operator's explicit choice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn webhooks_need_a_job_user_or_an_explicit_choice() {
+    let (s3, scratch) = (FakeS3::start(), TempDir::new());
+    let mut cfg = testutil::config(&s3, &scratch.0, "true", loopback());
+    cfg.jobs_as_server = false;
+    let err = match Engine::start_with(cfg.clone(), Clock::System).await {
+        Ok(_) => panic!("started with a webhook key and no JOB_USER"),
+        Err(e) => e,
+    };
+    assert!(err.contains("JOB_USER=server"), "{err}");
+    // Without webhooks, nothing changes.
+    let mut plain = testutil::config(&s3, &scratch.0, "true", None);
+    plain.jobs_as_server = false;
+    assert!(Engine::start_with(plain, Clock::System).await.is_ok());
+    cfg.jobs_as_server = true;
+    assert!(Engine::start_with(cfg, Clock::System).await.is_ok());
+}

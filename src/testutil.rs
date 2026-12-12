@@ -433,7 +433,9 @@ pub fn config(s3: &FakeS3, scratch: &Path, command: &str, webhooks: Option<Webho
         job_mode: JobMode::Oneshot,
         worker_ready_timeout: Duration::from_secs(10),
         job_user: None,
-        jobs_as_server: false,
+        // The tests' jobs run as the tests' own user (which webhooks require
+        // to be explicit, as JOB_USER=server).
+        jobs_as_server: true,
         max_concurrent_jobs: 4,
         max_queued_jobs: 16,
         max_attempts: 3,
