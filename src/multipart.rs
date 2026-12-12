@@ -39,6 +39,24 @@ pub const MAX_OBJECT: u64 = 5 * 1024 * 1024 * MIB;
 const CHUNK: u64 = 256 * 1024;
 /// Attempts per request, as for inputs and single-PUT outputs.
 pub const ATTEMPTS: u32 = 3;
+/// The longest ETag kept (S3's are 34 bytes, quotes included): a store's
+/// ETag is held until the completion and goes into it, for every part.
+pub const MAX_ETAG: usize = 256;
+
+/// A part's ETag from its answer's header: present, and at most
+/// [`MAX_ETAG`] bytes.
+pub fn etag(resp: &reqwest::Response) -> Result<String, String> {
+    let etag = resp
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| !v.is_empty())
+        .ok_or("no ETag in the answer")?;
+    if etag.len() > MAX_ETAG {
+        return Err(format!("an ETag longer than {MAX_ETAG} bytes"));
+    }
+    Ok(etag.to_string())
+}
 
 /// The part size for a `len`-byte upload into the server's bucket: the
 /// larger of `min` (`S3_PART_SIZE_MIB`, from 5 MiB to 5 GiB) and what keeps

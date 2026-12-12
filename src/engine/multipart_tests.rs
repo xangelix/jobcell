@@ -1330,3 +1330,40 @@ async fn r5_a_caller_store_s_redirects_are_not_followed() {
         "a redirect was followed"
     );
 }
+
+/// Review finding 8: an ETag from the caller's store was kept whole (hyper
+/// takes headers near 400 KB), in memory and in the completion's XML, for
+/// each of up to 1000 parts. An ETag past 256 bytes fails the part.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r8_a_huge_etag_fails_the_part() {
+    let (s3, caller, bin, scratch) = (
+        FakeS3::start(),
+        FakeS3::start(),
+        TempDir::new(),
+        TempDir::new(),
+    );
+    let engine = start_for_outputs(&s3, &scratch, &writer(&bin, &[("out.bin", 1024)])).await;
+    let huge = format!("\"{}\"", "e".repeat(10_000));
+    caller.inject(move |r| is_part(r, 1).then(|| Response::status(200).header("ETag", &huge)));
+    let mp = caller_upload(&caller, "out/out.bin", PART, 1, true);
+    let job = submit_outputs(&engine, vec![multipart_output("out.bin", mp)])
+        .await
+        .unwrap();
+    let v = until(&engine, TENANT, &job.id, 30, |v| v.state.is_terminal())
+        .await
+        .unwrap();
+    let error = v.error.unwrap_or_default();
+    eprintln!("r8: {error}");
+    assert_eq!(v.state, JobState::Failed);
+    assert!(error.contains("ETag longer than 256 bytes"), "{error}");
+    assert_eq!(
+        count(&caller, is_complete),
+        0,
+        "a completion carried the huge ETag"
+    );
+    assert_eq!(
+        count(&caller, |r| is_part(r, 1)),
+        1,
+        "a refused ETag was retried"
+    );
+}

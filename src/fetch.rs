@@ -345,12 +345,7 @@ async fn deliver_parts(
                     .ok_or_else(|| Attempt::stalled(&part, idle))?
                     .map_err(|e| Attempt::network(&part, e))?;
                 let resp = Attempt::check(&part, resp, idle).await?;
-                resp.headers()
-                    .get(reqwest::header::ETAG)
-                    .and_then(|v| v.to_str().ok())
-                    .filter(|v| !v.is_empty())
-                    .map(str::to_string)
-                    .ok_or_else(|| Attempt::permanent(format!("{part}: no ETag in the answer")))
+                multipart::etag(&resp).map_err(|e| Attempt::permanent(format!("{part}: {e}")))
             })
             .await
             .map_err(|a| a.0)

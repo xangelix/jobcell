@@ -746,12 +746,7 @@ enum Payload<'a> {
 
 /// The `ETag` an `UploadPart` answered with.
 fn etag(resp: &reqwest::Response) -> Result<String> {
-    resp.headers()
-        .get(reqwest::header::ETAG)
-        .and_then(|v| v.to_str().ok())
-        .filter(|v| !v.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| Error::Protocol("UploadPart answered without an ETag".into()))
+    multipart::etag(resp).map_err(|e| Error::Protocol(format!("UploadPart answered {e}")))
 }
 
 struct Credentials<'a> {
