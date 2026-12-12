@@ -530,6 +530,39 @@ pub fn note(m: &mut Manifest, state: JobState, at: u64) {
     });
 }
 
+/// Drop what a finished job never uses again while its webhooks are being
+/// delivered: params, inputs and outputs, with their presigned URLs. A
+/// cancelled job is gone for the API, so it also drops its error, results,
+/// log and idempotency key: only what [`payload`] uses is left.
+pub fn keep_for_delivery(m: &mut Manifest) {
+    m.params = serde_json::Value::Null;
+    m.inputs.clear();
+    m.outputs.clear();
+    if m.state == JobState::Cancelled {
+        m.error = None;
+        m.files.clear();
+        m.delivered.clear();
+        m.has_log = false;
+        m.idempotency_key = None;
+    }
+}
+
+/// Give up the job's pending deliveries, recording `why`.
+pub fn give_up(m: &mut Manifest, why: &str) {
+    let Some(cb) = m.callback.as_mut() else {
+        return;
+    };
+    for d in cb
+        .deliveries
+        .iter_mut()
+        .filter(|d| d.status == DeliveryStatus::Pending)
+    {
+        d.status = DeliveryStatus::Failed;
+        d.next_attempt_at = None;
+        d.last_error = Some(why.to_string());
+    }
+}
+
 /// The first pending delivery (deliveries go out in the order states were reached).
 pub fn next_pending(m: &Manifest) -> Option<(usize, Delivery)> {
     let cb = m.callback.as_ref()?;

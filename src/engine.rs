@@ -122,8 +122,11 @@ pub struct Engine {
     /// `JOB_MODE=worker` only.
     workers: Option<WorkerPool>,
     /// Jobs with a webhook deliverer running: in flight, or finished with
-    /// deliveries pending.
+    /// deliveries pending. Locked after `active` when both are held.
     deliverers: Mutex<HashMap<String, Arc<JobCell>>>,
+    /// At most this many jobs only wait for their webhooks (finished or
+    /// cancelled, deliveries pending): in all, and per tenant.
+    pending_cap: (usize, usize),
     /// Sends webhooks (when `CALLBACK_KEY_FILE` is set).
     callbacks: Option<reqwest::Client>,
     callback_slots: Semaphore,
@@ -318,6 +321,18 @@ impl Engine {
             .webhooks
             .as_ref()
             .map(|w| webhook::client(&w.targets, w.timeout));
+        let pending_cap = {
+            let wh = cfg.webhooks.as_ref();
+            let all = wh
+                .and_then(|w| w.max_pending)
+                .unwrap_or(cfg.max_queued_jobs + cfg.max_concurrent_jobs)
+                .max(1);
+            let per_tenant = wh
+                .and_then(|w| w.max_pending_per_tenant)
+                .unwrap_or(all / 2)
+                .clamp(1, all);
+            (all, per_tenant)
+        };
         let engine = Arc::new(Engine {
             workers,
             http: fetch::client(cfg.input_allow_private),
@@ -329,6 +344,7 @@ impl Engine {
             seq: AtomicU64::new(0),
             shutting_down: AtomicBool::new(false),
             deliverers: Mutex::new(HashMap::new()),
+            pending_cap,
             callbacks,
             callback_slots: Semaphore::new(CALLBACK_CONCURRENCY),
             clock,
@@ -543,6 +559,9 @@ impl Engine {
         if self.active.lock().unwrap().len() >= limit {
             return Err(EngineError::QueueFull);
         }
+        if callback.is_some() && !self.room_for_a_webhook(tenant) {
+            return Err(EngineError::QueueFull);
+        }
         let mut m = Manifest {
             // `{instance}.{uuid}`: any job id says which instance owns it.
             id: format!("{}.{}", self.cfg.instance, uuid::Uuid::now_v7()),
@@ -570,6 +589,25 @@ impl Engine {
         let id = m.id.clone();
         self.enqueue(m);
         self.get(tenant, &id, Duration::ZERO).await
+    }
+
+    /// Whether a new job with a webhook may be accepted. Jobs that only wait
+    /// for their webhooks (finished or cancelled, deliveries pending) count
+    /// against `pending_cap`, in all and per tenant, so a receiver that never
+    /// answers can't make them pile up in memory and in the bucket: past it,
+    /// at most the jobs already queued or running can still join them. Jobs
+    /// without a webhook are never refused for this.
+    fn room_for_a_webhook(&self, tenant: &str) -> bool {
+        let active = self.active.lock().unwrap();
+        let deliverers = self.deliverers.lock().unwrap();
+        let (mut all, mut mine) = (0, 0);
+        for (id, cell) in deliverers.iter() {
+            if !active.contains_key(id) {
+                all += 1;
+                mine += usize::from(cell.tenant == tenant);
+            }
+        }
+        all < self.pending_cap.0 && mine < self.pending_cap.1
     }
 
     /// Capacity, for clients choosing between instances.
@@ -1306,6 +1344,10 @@ impl Engine {
         let write = cell.persist.lock().await;
         let mut final_m = cell.manifest.borrow().clone();
         apply(&mut final_m);
+        // Its deliverer keeps the manifest until the webhooks are delivered.
+        if self.deliverers.lock().unwrap().contains_key(id) {
+            webhook::keep_for_delivery(&mut final_m);
+        }
         for attempt in 1..=5u32 {
             match self.store.put_manifest(&final_m).await {
                 Ok(()) => break,
@@ -1337,8 +1379,12 @@ impl Engine {
         let delivering =
             self.deliverers.lock().unwrap().contains_key(id) && webhook::next_pending(&m).is_some();
         if delivering {
+            // Only what the webhooks need stays, in memory and in the bucket:
+            // no params, no presigned URLs.
+            let mut kept_m = m.clone();
+            webhook::keep_for_delivery(&mut kept_m);
             let kept = async {
-                self.store.put_manifest(&m).await?;
+                self.store.put_manifest(&kept_m).await?;
                 self.store.delete_all_but_manifest(&m.tenant, &m.id).await?;
                 if let Some(key) = &m.idempotency_key {
                     self.store.drop_key_record(&m.tenant, key, &m.id).await?;
@@ -1350,6 +1396,7 @@ impl Engine {
                     "deleting cancelled job: {e} (its deliverer or the janitor will retry)"
                 );
             }
+            cell.manifest.send_replace(kept_m);
         } else {
             cell.deleted.store(true, Ordering::SeqCst);
             if let Err(e) = self.delete_job(&m).await {
@@ -1415,12 +1462,40 @@ impl Engine {
             );
             return Ok(());
         }
-        tracing::info!(
-            "resuming webhook deliveries for {} finished job(s)",
-            owed.len()
-        );
-        for m in owed {
-            self.spawn_deliverer(JobCell::new(m));
+        // Oldest first, within the same bounds as at runtime (a lowered
+        // CALLBACK_MAX_PENDING, or a bucket from before the bounds): the rest
+        // are given up, so a restart never holds more than the bounds allow.
+        owed.sort_by_key(|m| webhook::next_pending(m).map_or(0, |(_, d)| d.at));
+        let (cap, per_tenant) = self.pending_cap;
+        let (mut resumed, mut given_up) = (0, 0);
+        let mut per: HashMap<String, usize> = HashMap::new();
+        for mut m in owed {
+            webhook::keep_for_delivery(&mut m);
+            let mine = per.entry(m.tenant.clone()).or_default();
+            if resumed < cap && *mine < per_tenant {
+                resumed += 1;
+                *mine += 1;
+                self.spawn_deliverer(JobCell::new(m));
+                continue;
+            }
+            given_up += 1;
+            if m.state == JobState::Cancelled {
+                // Kept only for its webhooks.
+                self.delete_job(&m).await?;
+            } else {
+                webhook::give_up(
+                    &mut m,
+                    "not resumed: CALLBACK_MAX_PENDING was reached when the server started",
+                );
+                self.store.put_manifest(&m).await?;
+            }
+        }
+        tracing::info!("resuming webhook deliveries for {resumed} finished job(s)");
+        if given_up > 0 {
+            tracing::warn!(
+                "gave up the webhook deliveries of {given_up} finished job(s): more than \
+                 CALLBACK_MAX_PENDING (or its per-tenant share) were pending"
+            );
         }
         Ok(())
     }
@@ -1681,6 +1756,14 @@ async fn remove_work_dir(dir: &Path, user: Option<JobUser>) -> std::io::Result<(
     let path = dir.to_path_buf();
     safefs::blocking(move || isolation::remove_as(&path, user)).await?;
     tokio::fs::remove_dir(dir).await
+}
+
+#[cfg(test)]
+impl Engine {
+    /// Jobs with a webhook deliverer (running ones included).
+    pub fn deliverer_count(&self) -> usize {
+        self.deliverers.lock().unwrap().len()
+    }
 }
 
 #[cfg(test)]

@@ -102,7 +102,8 @@ Each job has its own secret, so a receiver first picks the right one. The simple
 - Each request is bounded by `CALLBACK_TIMEOUT_SECS` (15 s), connect to last byte; the response body is read up to 64 KiB and thrown away.
 - Pending deliveries live in the job's manifest (the state, attempts, next attempt time and last error, never the URL in the error), so they resume after a restart. At most 16 requests are in flight at once per instance.
 - Delivery never changes the job's own outcome: a job succeeds or fails on its own, and a failing receiver only shows up under `deliveries`.
-- A cancelled job is gone at once (`404`), but its `job.cancelled` webhook, if listed (it is by default), is still delivered; its manifest is deleted when delivery ends. A job deleted after it finished stops its pending deliveries.
+- A cancelled job is gone at once (`404`), but its `job.cancelled` webhook, if listed (it is by default), is still delivered. Until then only what the webhook needs is kept, in memory and in the bucket: its params, inputs and outputs (with their presigned URLs), its error, results and log go at once, and the rest when delivery ends. A finished job whose webhooks are still pending likewise drops its params, inputs and outputs, which nothing reads again. A job deleted after it finished stops its pending deliveries.
+- **Bounded.** A receiver that never answers keeps its jobs' deliveries pending for up to `CALLBACK_MAX_AGE_SECS`. Jobs that only wait for their webhooks are therefore bounded: while `CALLBACK_MAX_PENDING` of them wait (or `CALLBACK_MAX_PENDING_PER_TENANT` of one tenant's), a submit with a `callback_url` is a `503` (with `Retry-After`), like a full queue; a submit without one is never refused for this. Jobs already accepted still finish and deliver, so the number can pass the bound by at most the jobs that were queued or running. A restart resumes at most as many, oldest first, and gives the rest up (recorded under `deliveries`).
 
 `GET /jobs/{id}` shows each delivery: `{"id": "msg_…", "event": "succeeded", "status": "pending" | "delivered" | "failed", "attempts": 2, "next_attempt_at": 1765510930, "last_error": "HTTP 503 Service Unavailable"}`. `id` is the `webhook-id`. Errors never contain the URL.
 
@@ -277,6 +278,8 @@ Any other way to give the server those capabilities works too (file capabilities
 | `CALLBACK_MAX_ATTEMPTS` | `25` | Attempts per webhook delivery before it is given up. |
 | `CALLBACK_MAX_AGE_SECS` | `86400` (24h) | How long after the state was reached a delivery is still tried. |
 | `CALLBACK_TIMEOUT_SECS` | `15` | Bound on one webhook request, connect to last byte (1 to 300). |
+| `CALLBACK_MAX_PENDING` | `MAX_QUEUED_JOBS` + `MAX_CONCURRENT_JOBS` | Finished or cancelled jobs whose webhooks are still being delivered, at most; past it, a submit with a `callback_url` is a `503`. |
+| `CALLBACK_MAX_PENDING_PER_TENANT` | half of `CALLBACK_MAX_PENDING` | The same, per tenant. |
 | `HTTP_WORKERS` | `2` | ntex worker threads. Request handling is light; all I/O runs on a separate runtime. |
 | `LISTEN_ADDR` | `0.0.0.0:8080` | |
 | `RUST_LOG` | `info` | |

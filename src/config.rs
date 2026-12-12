@@ -73,6 +73,12 @@ pub struct Webhooks {
     pub max_age: Duration,
     /// Bound on one delivery request, connect to last response byte.
     pub timeout: Duration,
+    /// Finished or cancelled jobs whose webhooks are still being delivered,
+    /// at most: `CALLBACK_MAX_PENDING` (`None`: `MAX_QUEUED_JOBS` +
+    /// `MAX_CONCURRENT_JOBS`) in all, and `CALLBACK_MAX_PENDING_PER_TENANT`
+    /// (`None`: half of that) per tenant.
+    pub max_pending: Option<usize>,
+    pub max_pending_per_tenant: Option<usize>,
 }
 
 /// The shortest webhook key accepted, in bytes (`openssl rand -hex 32` gives 64).
@@ -136,6 +142,17 @@ pub fn valid_tenant(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// A number, if the variable is set.
+fn opt_num<T: std::str::FromStr>(name: &str) -> Result<Option<T>, String> {
+    var(name)
+        .map(|v| {
+            v.trim()
+                .parse()
+                .map_err(|_| format!("invalid number in {name}: {v:?}"))
+        })
+        .transpose()
 }
 
 pub fn hash_key(key: &str) -> [u8; 32] {
@@ -226,6 +243,9 @@ fn webhooks(job_user: Option<crate::isolation::JobUser>) -> Result<Option<Webhoo
     let max_attempts = num("CALLBACK_MAX_ATTEMPTS", 25u32)?.max(1);
     let max_age = Duration::from_secs(num("CALLBACK_MAX_AGE_SECS", 24 * 3600)?);
     let timeout = Duration::from_secs(num("CALLBACK_TIMEOUT_SECS", 15)?.clamp(1, 300));
+    let max_pending = opt_num::<usize>("CALLBACK_MAX_PENDING")?.map(|n| n.max(1));
+    let max_pending_per_tenant =
+        opt_num::<usize>("CALLBACK_MAX_PENDING_PER_TENANT")?.map(|n| n.max(1));
     let Some(key) = read_key("CALLBACK_KEY_FILE", job_user)? else {
         return Ok(None);
     };
@@ -235,6 +255,8 @@ fn webhooks(job_user: Option<crate::isolation::JobUser>) -> Result<Option<Webhoo
         max_attempts,
         max_age,
         timeout,
+        max_pending,
+        max_pending_per_tenant,
     }))
 }
 

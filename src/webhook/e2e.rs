@@ -908,3 +908,182 @@ fn a_delivery_older_than_max_age_is_given_up_after_a_restart() {
     assert_eq!(rx.requests().len(), 1);
     rt.shutdown_background();
 }
+
+// ------------------------------------------- bounds (H4) and scrubbing (L1)
+
+/// A second tenant on the same instance.
+const OTHER: &str = "tenant-b";
+
+/// An executable `sleep 30` job, in a dir the caller keeps.
+fn slow_job(bin: &TempDir) -> String {
+    let script = bin.0.join("slow-job");
+    std::fs::write(&script, "#!/bin/sh\nexec sleep 30\n").unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+    script.to_str().unwrap().to_string()
+}
+
+/// Submit with a webhook and cancel at once; `None` if the submit was
+/// refused as full. Returns once the job only waits for its webhook.
+async fn submit_and_cancel(engine: &Arc<Engine>, tenant: &str, sub: Submission) -> Option<JobView> {
+    let view = match engine.submit(tenant, sub, None).await {
+        Ok(s) => s.view,
+        Err(EngineError::QueueFull) => return None,
+        Err(e) => panic!("{e:?}"),
+    };
+    engine.cancel(tenant, &view.id).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while engine.get(tenant, &view.id, Duration::ZERO).await.is_ok() {
+        assert!(Instant::now() < deadline, "the cancel never took");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    Some(view)
+}
+
+/// H4 (review test R2): jobs that only wait for their webhooks (cancelled,
+/// or finished, with a receiver that never says yes) are bounded, per
+/// tenant and in all. Past the bound a submit with a callback is a 503; one
+/// without a callback is not, and another tenant still has room.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h4_jobs_waiting_for_webhooks_are_bounded() {
+    let (s3, rx, bin) = (FakeS3::start(), Receiver::start(), TempDir::new());
+    rx.answer(|_| Response::status(503));
+    let mut wh = testutil::webhooks(LOOPBACK, true);
+    wh.max_pending = Some(6); // 3 per tenant
+    let h = start(&s3, &slow_job(&bin), Some(wh), Clock::manual(now())).await;
+    let mut accepted = 0;
+    for _ in 0..10 {
+        accepted += usize::from(
+            submit_and_cancel(&h.engine, TENANT, with_callback(&rx.url("/x"), None))
+                .await
+                .is_some(),
+        );
+    }
+    assert_eq!(accepted, 3, "the tenant's share of CALLBACK_MAX_PENDING");
+    assert_eq!(h.engine.deliverer_count(), 3);
+    // Without a webhook: never refused for this.
+    assert!(
+        submit_and_cancel(&h.engine, TENANT, Submission::default())
+            .await
+            .is_some()
+    );
+    // Another tenant has its own share; then the whole instance is full.
+    for _ in 0..3 {
+        assert!(
+            submit_and_cancel(&h.engine, OTHER, with_callback(&rx.url("/y"), None))
+                .await
+                .is_some()
+        );
+    }
+    let manifests = s3
+        .keys()
+        .iter()
+        .filter(|k| k.ends_with("/manifest.json"))
+        .count();
+    assert_eq!((h.engine.deliverer_count(), manifests), (6, 6));
+    let third = submit_and_cancel(&h.engine, "tenant-c", with_callback(&rx.url("/z"), None));
+    assert!(third.await.is_none(), "CALLBACK_MAX_PENDING in all");
+}
+
+/// H4: a restart resumes at most what the bounds allow, oldest first, and
+/// gives the rest up (a cancelled job kept only for its webhook is deleted),
+/// so a restart can't hold more than the running server could.
+#[test]
+fn h4_a_restart_resumes_within_the_bounds() {
+    let (s3, rx, bin, scratch) = (
+        FakeS3::start(),
+        Receiver::start(),
+        TempDir::new(),
+        TempDir::new(),
+    );
+    rx.answer(|_| Response::status(503));
+    let cmd = slow_job(&bin);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut wh = testutil::webhooks(LOOPBACK, true);
+    wh.max_pending = Some(8);
+    let cfg = testutil::config(&s3, &scratch.0, &cmd, Some(wh));
+    let t0 = now();
+    rt.block_on(async {
+        let engine = Engine::start_with(cfg, Clock::manual(t0)).await.unwrap();
+        for tenant in [TENANT, OTHER] {
+            for _ in 0..3 {
+                let sub = with_callback(&rx.url("/x"), None);
+                assert!(submit_and_cancel(&engine, tenant, sub).await.is_some());
+            }
+        }
+        assert_eq!(engine.deliverer_count(), 6);
+    });
+    rt.shutdown_background();
+
+    // The bound is lowered to 2 (1 per tenant) across the restart.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut wh = testutil::webhooks(LOOPBACK, true);
+    wh.max_pending = Some(2);
+    let cfg = testutil::config(&s3, &scratch.0, &cmd, Some(wh));
+    rt.block_on(async {
+        let engine = Engine::start_with(cfg, Clock::manual(t0)).await.unwrap();
+        assert_eq!(engine.deliverer_count(), 2);
+        let manifests: Vec<String> = s3
+            .keys()
+            .into_iter()
+            .filter(|k| k.ends_with("/manifest.json"))
+            .collect();
+        assert_eq!(manifests.len(), 2, "{manifests:?}");
+        assert!(manifests.iter().any(|k| k.contains(TENANT)));
+        assert!(manifests.iter().any(|k| k.contains(OTHER)));
+    });
+    rt.shutdown_background();
+}
+
+/// L1 (review test R3): a cancelled job whose `job.cancelled` webhook is
+/// still pending keeps none of its params or presigned URLs, in the bucket
+/// or in memory, and the webhook still goes out, signed, once the receiver
+/// answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn l1_a_cancelled_job_keeps_only_what_its_webhook_needs() {
+    let (s3, rx, bin) = (FakeS3::start(), Receiver::start(), TempDir::new());
+    fail_once(&rx, 204);
+    let clock = Clock::manual(now());
+    let h = start(&s3, &slow_job(&bin), loopback(), clock.clone()).await;
+    let mut sub = with_callback(&rx.url("/cancel"), None);
+    sub.params = serde_json::json!({"patient": "jcfix-param-canary"});
+    sub.outputs = vec![crate::job::Output {
+        name: "out.bin".into(),
+        url: "https://example.invalid/out.bin?X-Amz-Signature=jcfixsigcanary".into(),
+    }];
+    let view = submit_and_cancel(&h.engine, TENANT, sub).await.unwrap();
+    received(&rx, 1).await;
+    let canaries = |s3: &FakeS3| -> Vec<String> {
+        s3.keys()
+            .into_iter()
+            .filter(|k| {
+                let b = s3.object(k).unwrap();
+                let s = String::from_utf8_lossy(&b);
+                s.contains("jcfix-param-canary") || s.contains("jcfixsigcanary")
+            })
+            .collect()
+    };
+    let key = format!("jobs/test/{TENANT}/{}/manifest.json", view.id);
+    wait("the failed attempt to be recorded", || {
+        s3.object(&key)
+            .is_some_and(|b| String::from_utf8_lossy(&b).contains("HTTP 500"))
+    });
+    assert!(canaries(&s3).is_empty(), "{:?}", canaries(&s3));
+    clock.advance(3600);
+    let reqs = received(&rx, 2).await;
+    assert_eq!(body(&reqs[1])["type"], "job.cancelled");
+    assert_signed(&reqs[1], &view.callback_secret.unwrap());
+    let prefix = format!("jobs/test/{TENANT}/{}/", view.id);
+    wait("the cancelled job's objects to go", || {
+        !s3.keys().iter().any(|k| k.starts_with(&prefix))
+    });
+}

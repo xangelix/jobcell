@@ -407,6 +407,8 @@ pub fn webhooks(allow: &str, allow_http: bool) -> Webhooks {
         max_attempts: 25,
         max_age: Duration::from_secs(24 * 3600),
         timeout: Duration::from_secs(5),
+        max_pending: None,
+        max_pending_per_tenant: None,
     }
 }
 
