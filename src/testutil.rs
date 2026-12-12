@@ -762,6 +762,7 @@ impl RealStore {
         cfg.s3_secret_key = self.secret_key.clone();
         // The store is on loopback, as a caller's would be here.
         cfg.input_allow_private = true;
+        cfg.max_output_parts = 1000;
         cfg
     }
 }

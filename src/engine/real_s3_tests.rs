@@ -1,5 +1,7 @@
 //! Multipart uploads against a real S3 store, end to end, with 5 MiB parts:
-//! results and logs in the server's bucket, and the crash-leftover sweep.
+//! results and logs in the server's bucket, the crash-leftover sweep, and
+//! outputs into a caller's bucket through requests the test presigns as a
+//! caller would (with this crate's own SigV4 code).
 //! Ignored by default: they need a store. Run them against one on loopback
 //! (RustFS 1.0.7, what compose.yml pins, in its own network namespace):
 //!
@@ -226,4 +228,189 @@ fn real_s3_a_crash_s_leftover_is_aborted_at_the_next_start() {
         );
     });
     rt.shutdown_background();
+}
+
+// ------------------------------------------- outputs in the caller's bucket
+
+/// The caller: a client of its own, on a bucket of its own.
+async fn caller(store: &RealStore) -> crate::s3::Client {
+    let bucket = format!(
+        "jc-caller-{}",
+        &uuid::Uuid::now_v7().simple().to_string()[20..]
+    );
+    let parts = crate::s3::Parts {
+        size: crate::multipart::MIN_PART,
+        concurrency: 1,
+    };
+    let keys = (store.access_key.as_str(), store.secret_key.as_str());
+    let endpoint = store.endpoint.as_str();
+    let client =
+        crate::s3::Client::new(endpoint, endpoint, &bucket, "us-east-1", keys, parts).unwrap();
+    client.create_bucket().await.unwrap();
+    client
+}
+
+/// What a caller does for an output: `CreateMultipartUpload` on `key`, then
+/// presign `parts` UploadPart URLs, the completion and the abort (for the
+/// completion, the upload id `complete_id` if given: a broken one).
+async fn presigned(
+    caller: &crate::s3::Client,
+    name: &str,
+    key: &str,
+    (part_size, parts): (u64, usize),
+    complete_id: Option<&str>,
+) -> (String, Output) {
+    use reqwest::Method;
+    let id = caller.start_upload(key).await.unwrap();
+    let upload = |id: &str| vec![("uploadId", id.to_string())];
+    let part_urls = (1..=parts)
+        .map(|n| {
+            let query = [("partNumber", n.to_string()), ("uploadId", id.clone())];
+            caller.presign(Method::PUT, key, &query, 3600)
+        })
+        .collect();
+    let mp = crate::job::MultipartOutput {
+        part_size,
+        part_urls,
+        complete_url: caller.presign(Method::POST, key, &upload(complete_id.unwrap_or(&id)), 3600),
+        abort_url: Some(caller.presign(Method::DELETE, key, &upload(&id), 3600)),
+    };
+    let output = Output {
+        name: name.into(),
+        url: None,
+        multipart: Some(mp),
+    };
+    (id, output)
+}
+
+async fn submit_outputs(engine: &Arc<Engine>, outputs: Vec<Output>) -> JobView {
+    let sub = Submission {
+        outputs,
+        ..Submission::default()
+    };
+    engine.submit(TENANT, sub, None).await.unwrap().view
+}
+
+const PART: u64 = 5 * MIB as u64;
+
+/// A 12 MiB output arrives in the caller's bucket in three parts (of four
+/// part URLs), through presigned requests only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a real S3 store: see the module's doc"]
+async fn real_s3_a_multipart_output_arrives_in_the_caller_s_bucket() {
+    let (store, bin, scratch) = (RealStore::from_env(), TempDir::new(), TempDir::new());
+    let caller = caller(&store).await;
+    let engine = start(store.config(&scratch.0, &writer(&bin, &[("big.bin", 12 * MIB)], ""))).await;
+    let (_, output) = presigned(&caller, "big.bin", "out/big.bin", (PART, 4), None).await;
+    let job = submit_outputs(&engine, vec![output]).await;
+    let v = until(&engine, TENANT, &job.id, 60, |v| v.state.is_terminal())
+        .await
+        .unwrap();
+    assert_eq!(v.state, JobState::Succeeded, "{:?}", v.error);
+    assert_eq!(
+        (v.delivered[0].size, v.delivered[0].parts),
+        (12 * MIB as u64, Some(3))
+    );
+    assert!(caller.get("out/big.bin").await.unwrap().unwrap() == copy_of(&bin, "big.bin"));
+    assert!(caller.list_uploads("out/", 1000).await.unwrap().is_empty());
+    assert!(v.files.is_empty());
+    eprintln!("real S3: a 12 MiB output arrived in the caller's bucket in 3 presigned parts");
+}
+
+/// Too few part URLs: the job fails before sending anything, and the
+/// caller's upload is aborted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a real S3 store: see the module's doc"]
+async fn real_s3_too_few_part_urls_abort_the_caller_s_upload() {
+    let (store, bin, scratch) = (RealStore::from_env(), TempDir::new(), TempDir::new());
+    let caller = caller(&store).await;
+    let engine = start(store.config(&scratch.0, &writer(&bin, &[("big.bin", 12 * MIB)], ""))).await;
+    let (id, output) = presigned(&caller, "big.bin", "out/big.bin", (PART, 2), None).await;
+    assert_eq!(caller.list_uploads("out/", 1000).await.unwrap()[0].id, id);
+    let job = submit_outputs(&engine, vec![output]).await;
+    let v = until(&engine, TENANT, &job.id, 60, |v| v.state.is_terminal())
+        .await
+        .unwrap();
+    assert_eq!(v.state, JobState::Failed);
+    eprintln!(
+        "real S3: too few part URLs: {}",
+        v.error.as_deref().unwrap()
+    );
+    eventually("the caller's upload to be aborted", || async {
+        caller.list_uploads("out/", 1000).await.unwrap().is_empty()
+    })
+    .await;
+    assert!(caller.get("out/big.bin").await.unwrap().is_none());
+}
+
+/// A completion the caller's store refuses (here a completion URL for an
+/// upload that doesn't exist): the job fails, the upload is aborted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a real S3 store: see the module's doc"]
+async fn real_s3_a_refused_completion_aborts_the_caller_s_upload() {
+    let (store, bin, scratch) = (RealStore::from_env(), TempDir::new(), TempDir::new());
+    let caller = caller(&store).await;
+    let engine = start(store.config(&scratch.0, &writer(&bin, &[("big.bin", 12 * MIB)], ""))).await;
+    let wrong = Some("bm8tc3VjaC11cGxvYWQ");
+    let (_, output) = presigned(&caller, "big.bin", "out/big.bin", (PART, 3), wrong).await;
+    let job = submit_outputs(&engine, vec![output]).await;
+    let v = until(&engine, TENANT, &job.id, 60, |v| v.state.is_terminal())
+        .await
+        .unwrap();
+    assert_eq!(v.state, JobState::Failed);
+    let error = v.error.unwrap();
+    eprintln!("real S3: a refused completion: {error}");
+    assert!(
+        error.contains("completing output big.bin") && error.contains("HTTP 4"),
+        "{error}"
+    );
+    assert!(!error.contains("X-Amz-"), "{error}");
+    eventually("the caller's upload to be aborted", || async {
+        caller.list_uploads("out/", 1000).await.unwrap().is_empty()
+    })
+    .await;
+    assert!(caller.get("out/big.bin").await.unwrap().is_none());
+}
+
+/// A job cancelled while it uploads its output's parts aborts the caller's
+/// upload.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a real S3 store: see the module's doc"]
+async fn real_s3_a_cancel_mid_upload_aborts_the_caller_s_upload() {
+    let (store, bin, scratch) = (RealStore::from_env(), TempDir::new(), TempDir::new());
+    let caller = caller(&store).await;
+    let mut cfg = store.config(&scratch.0, &writer(&bin, &[("big.bin", 200 * MIB)], ""));
+    cfg.upload_concurrency = 1;
+    let engine = start(cfg).await;
+    let (_, output) = presigned(&caller, "big.bin", "out/big.bin", (PART, 40), None).await;
+    let job = submit_outputs(&engine, vec![output]).await;
+    until(&engine, TENANT, &job.id, 60, |v| {
+        v.state == JobState::Uploading
+    })
+    .await
+    .unwrap();
+    engine.cancel(TENANT, &job.id).await.unwrap();
+    eventually("the caller's upload to be aborted", || async {
+        caller.list_uploads("out/", 1000).await.unwrap().is_empty()
+    })
+    .await;
+    assert!(caller.get("out/big.bin").await.unwrap().is_none());
+    eprintln!("real S3: a cancel mid-upload aborted the caller's upload");
+}
+
+/// An empty output is one empty part, and an empty object.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a real S3 store: see the module's doc"]
+async fn real_s3_an_empty_multipart_output_is_an_empty_object() {
+    let (store, bin, scratch) = (RealStore::from_env(), TempDir::new(), TempDir::new());
+    let caller = caller(&store).await;
+    let engine = start(store.config(&scratch.0, &writer(&bin, &[("empty.bin", 0)], ""))).await;
+    let (_, output) = presigned(&caller, "empty.bin", "out/empty.bin", (PART, 1), None).await;
+    let job = submit_outputs(&engine, vec![output]).await;
+    let v = until(&engine, TENANT, &job.id, 60, |v| v.state.is_terminal())
+        .await
+        .unwrap();
+    assert_eq!(v.state, JobState::Succeeded, "{:?}", v.error);
+    assert_eq!(caller.get("out/empty.bin").await.unwrap(), Some(vec![]));
+    eprintln!("real S3: an empty output became an empty object");
 }

@@ -610,6 +610,20 @@ impl Client {
     }
 }
 
+#[cfg(test)]
+impl Client {
+    /// `CreateMultipartUpload` as a caller makes it for an output (not one
+    /// of this process's own uploads): the upload's id.
+    pub async fn start_upload(&self, key: &str) -> Result<String> {
+        let query = [("uploads", String::new())];
+        let resp = self
+            .send(Method::POST, key, &query, EMPTY_SHA256, &[], None)
+            .await?;
+        tag(&text(resp).await?, "UploadId")
+            .ok_or_else(|| Error::Protocol("CreateMultipartUpload answered no UploadId".into()))
+    }
+}
+
 /// Marks a key as being opened (`CreateMultipartUpload` in flight) for as
 /// long as it lives.
 struct Creating<'a> {
