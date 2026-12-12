@@ -17,7 +17,6 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use ntex::http::StatusCode;
-use ntex::util::Bytes;
 use ntex::web::{self, HttpRequest, HttpResponse};
 use serde::Deserialize;
 
@@ -147,8 +146,50 @@ macro_rules! tri {
     };
 }
 
-async fn submit(req: HttpRequest, body: Bytes) -> HttpResponse {
+/// The most a `POST /jobs` body may hold: params plus headroom for the
+/// envelope, the input and output URLs (presigned URLs run to a couple of
+/// KB) and the webhook fields.
+fn body_limit(cfg: &crate::config::Config) -> usize {
+    cfg.max_params_bytes + 4096 + cfg.max_inputs * 2 * 8192 + crate::webhook::MAX_URL_BYTES + 512
+}
+
+/// The request's body, at most `limit` bytes (`413` past it). Read only once
+/// the caller is authenticated, so no one without a key makes the server
+/// hold a body.
+async fn read_body(
+    req: &HttpRequest,
+    mut payload: web::types::Payload,
+    limit: usize,
+) -> Result<Vec<u8>, HttpResponse> {
+    let too_large = || {
+        err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            &format!("the body is larger than {limit} bytes"),
+        )
+    };
+    let declared = req
+        .headers()
+        .get(ntex::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok());
+    if declared.is_some_and(|n| n > limit) {
+        return Err(too_large());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = payload.recv().await {
+        let chunk =
+            chunk.map_err(|e| err(StatusCode::BAD_REQUEST, &format!("reading the body: {e}")))?;
+        if body.len() + chunk.len() > limit {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+async fn submit(req: HttpRequest, payload: web::types::Payload) -> HttpResponse {
     let tenant = tri!(authenticate(&req));
+    let body = tri!(read_body(&req, payload, body_limit(&engine().cfg)).await);
     let parsed: SubmitBody = if body.iter().all(u8::is_ascii_whitespace) {
         SubmitBody::default()
     } else {
@@ -210,19 +251,11 @@ async fn delete_job(req: HttpRequest) -> HttpResponse {
 }
 
 pub async fn serve(listen: &str) -> std::io::Result<()> {
-    // Params plus headroom for the envelope, the input and output URLs
-    // (presigned URLs run to a couple of KB) and the webhook fields.
     let cfg = &engine().cfg;
-    let body_limit = cfg.max_params_bytes
-        + 4096
-        + cfg.max_inputs * 2 * 8192
-        + crate::webhook::MAX_URL_BYTES
-        + 512;
     web::HttpServer::new(async move |_| {
+        // `POST /jobs` reads its body itself, after authenticating
+        // (`read_body`); no other route takes one.
         web::App::new()
-            .with_config(
-                web::WebAppConfig::default().set_value(web::types::PayloadConfig::new(body_limit)),
-            )
             .service(web::resource("/healthz").route(web::get().to(async || "ok")))
             .service(web::resource("/status").route(web::get().to(status)))
             .service(
@@ -267,6 +300,28 @@ mod tests {
         );
         let b = parse("{}").unwrap();
         assert!(b.callback_url.is_none() && b.callback_events.is_none());
+    }
+
+    fn parts(body: &'static [u8], declared: Option<&str>) -> (HttpRequest, web::types::Payload) {
+        let mut req = ntex::web::test::TestRequest::post().payload(body);
+        if let Some(len) = declared {
+            req = req.header("content-length", len);
+        }
+        let (req, payload, ()) = req.to_http_parts();
+        (req, web::types::Payload(payload))
+    }
+
+    #[tokio::test]
+    async fn a_body_is_read_up_to_its_limit() {
+        let (req, payload) = parts(b"0123456789", None);
+        assert_eq!(read_body(&req, payload, 10).await.unwrap(), b"0123456789");
+        let (req, payload) = parts(b"0123456789", None);
+        let refused = read_body(&req, payload, 9).await.unwrap_err();
+        assert_eq!(refused.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        // A declared length past the limit is refused before reading.
+        let (req, payload) = parts(b"", Some("11"));
+        let refused = read_body(&req, payload, 10).await.unwrap_err();
+        assert_eq!(refused.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     #[test]
