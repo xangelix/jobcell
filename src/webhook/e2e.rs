@@ -1239,3 +1239,74 @@ fn a_rotation_keeps_each_job_s_secret() {
     });
     rt.shutdown_background();
 }
+
+// ------------------------------------------------------------- TLS (I1)
+
+/// I1 (open question 5), through a real handshake: a delivery that fails in
+/// TLS records a fixed text, in `last_error` and in the log, with none of the
+/// certificate's names. The receiver presents a self-signed certificate made
+/// at test time with `openssl` (skipped where there is none).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn i1_a_tls_failure_is_a_fixed_message() {
+    use rustls::pki_types::pem::PemObject as _;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    testutil::logs();
+    let dir = TempDir::new();
+    let (cert, key) = (dir.0.join("cert.pem"), dir.0.join("key.pem"));
+    let made = std::process::Command::new("openssl")
+        .args([
+            "req", "-x509", "-newkey", "rsa:3072", "-nodes", "-days", "1",
+        ])
+        .args(["-subj", "/CN=jcfix-secret-cn.internal"])
+        .args([
+            "-addext",
+            "subjectAltName=DNS:jcfix-secret-san.internal,IP:127.0.0.1",
+        ])
+        .arg("-keyout")
+        .arg(&key)
+        .arg("-out")
+        .arg(&cert)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    if !made.is_ok_and(|s| s.success()) {
+        eprintln!("skipped: no openssl to make a certificate");
+        return;
+    }
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(&cert)
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let key = PrivateKeyDer::from_pem_file(&key).unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = Arc::new(
+        rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap(),
+    );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for tcp in listener.incoming().flatten() {
+            let config = config.clone();
+            std::thread::spawn(move || {
+                let conn = rustls::ServerConnection::new(config).unwrap();
+                let mut tls = rustls::StreamOwned::new(conn, tcp);
+                let _ = std::io::Read::read(&mut tls, &mut [0u8; 1024]);
+            });
+        }
+    });
+    let s3 = FakeS3::start();
+    let wh = testutil::webhooks("127.0.0.1/32", false);
+    let h = start(&s3, "true", Some(wh), Clock::manual(now())).await;
+    let view = submit(&h, &format!("https://127.0.0.1:{port}/x"), None).await;
+    let v = until(&h.engine, &view.id, "the attempt", |v| attempts(v) == 1).await;
+    let error = v.deliveries[0].last_error.clone().unwrap();
+    eprintln!("I1: last_error {error:?}");
+    assert!(error.starts_with("request failed: TLS: "), "{error}");
+    assert!(!error.contains("jcfix-secret"), "{error}");
+    assert!(!testutil::logs().contains("jcfix-secret"));
+}

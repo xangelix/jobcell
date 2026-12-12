@@ -931,3 +931,75 @@ fn key_ids_and_rotation_signatures() {
     wh.previous = None;
     assert_eq!(wh.signing_secrets(Some(b.id()), JOB_A).unwrap().len(), 1);
 }
+
+/// I1 (open question 5): TLS errors become fixed texts. rustls's own message
+/// for a certificate that doesn't match names the host and every name the
+/// certificate is valid for; the delivery's error carries neither, however
+/// deep in the error chain (and inside an `io::Error`) rustls's error sits.
+#[test]
+fn tls_errors_name_nothing() {
+    use rustls::CertificateError as C;
+    use rustls::pki_types::ServerName;
+    #[derive(Debug)]
+    struct Outer(std::io::Error);
+    impl std::fmt::Display for Outer {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("error sending request")
+        }
+    }
+    impl std::error::Error for Outer {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+    let wrapped = |e: rustls::Error| Outer(std::io::Error::new(std::io::ErrorKind::InvalidData, e));
+    let named = rustls::Error::InvalidCertificate(C::NotValidForNameContext {
+        expected: ServerName::try_from("hooks.example.com").unwrap(),
+        presented: vec!["DNS name \"jcfix-secret.internal\"".into()],
+    });
+    assert!(
+        named.to_string().contains("jcfix-secret.internal"),
+        "{named}"
+    );
+    let why = tls_failure(&wrapped(named)).unwrap();
+    assert_eq!(
+        why,
+        "TLS: the receiver's certificate is not valid for its host name"
+    );
+    for (e, want) in [
+        (
+            rustls::Error::InvalidCertificate(C::UnknownIssuer),
+            "TLS: the receiver's certificate is not issued by a trusted authority",
+        ),
+        (
+            rustls::Error::InvalidCertificate(C::Expired),
+            "TLS: the receiver's certificate has expired",
+        ),
+        (
+            rustls::Error::InvalidCertificate(C::BadEncoding),
+            "TLS: the receiver's certificate was rejected",
+        ),
+        (
+            rustls::Error::AlertReceived(rustls::AlertDescription::HandshakeFailure),
+            "TLS: the receiver ended the handshake",
+        ),
+        (
+            rustls::Error::HandshakeNotComplete,
+            "TLS: the handshake failed",
+        ),
+    ] {
+        assert_eq!(tls_failure(&wrapped(e.clone())), Some(want), "{e}");
+        assert_eq!(tls_failure(&e), Some(want), "{e}");
+    }
+    // As hyper-rustls hands it up: an io::Error inside an io::Error.
+    let nested = Outer(std::io::Error::other(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        rustls::Error::InvalidCertificate(C::UnknownIssuer),
+    )));
+    assert_eq!(
+        tls_failure(&nested),
+        Some("TLS: the receiver's certificate is not issued by a trusted authority")
+    );
+    let plain = Outer(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+    assert_eq!(tls_failure(&plain), None);
+}

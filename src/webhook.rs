@@ -515,12 +515,13 @@ pub async fn post(
         .await;
     let mut resp = match sent {
         Ok(resp) => resp,
-        // `without_url`: reqwest's errors embed the URL.
+        // `without_url`: reqwest's errors embed the URL. A TLS error becomes
+        // a fixed text: rustls's own names the host and the certificate's.
         Err(e) => {
-            let error = clip(format!(
-                "request failed: {}",
-                fetch::error_chain(&e.without_url())
-            ));
+            let error = clip(match tls_failure(&e) {
+                Some(why) => format!("request failed: {why}"),
+                None => format!("request failed: {}", fetch::error_chain(&e.without_url())),
+            });
             return Answer::Failed {
                 error,
                 retry_after: None,
@@ -561,6 +562,49 @@ pub async fn post(
             error: format!("HTTP {status}"),
             retry_after,
         }
+    }
+}
+
+/// What went wrong with TLS, if that is why a request failed, as a fixed
+/// text. rustls's own messages name the host and, for a certificate that
+/// doesn't match it, every name the certificate is valid for, which against
+/// an allowlisted network would tell a tenant the internal names there.
+/// tokio-rustls hands rustls's error up inside an `io::Error`, and
+/// hyper-rustls wraps that in another one; an `io::Error`'s own `source`
+/// skips the error it wraps (it returns that error's source), so each one is
+/// looked inside.
+pub fn tls_failure(e: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
+    if let Some(tls) = e.downcast_ref::<rustls::Error>() {
+        return Some(describe_tls(tls));
+    }
+    let wrapped = e
+        .downcast_ref::<std::io::Error>()
+        .and_then(|io| io.get_ref());
+    if let Some(why) = wrapped.and_then(|inner| tls_failure(inner)) {
+        return Some(why);
+    }
+    e.source().and_then(tls_failure)
+}
+
+fn describe_tls(e: &rustls::Error) -> &'static str {
+    use rustls::CertificateError as C;
+    match e {
+        rustls::Error::InvalidCertificate(c) => match c {
+            C::Expired | C::ExpiredContext { .. } => "TLS: the receiver's certificate has expired",
+            C::NotValidYet | C::NotValidYetContext { .. } => {
+                "TLS: the receiver's certificate is not valid yet"
+            }
+            C::NotValidForName | C::NotValidForNameContext { .. } => {
+                "TLS: the receiver's certificate is not valid for its host name"
+            }
+            C::UnknownIssuer => {
+                "TLS: the receiver's certificate is not issued by a trusted authority"
+            }
+            C::Revoked => "TLS: the receiver's certificate is revoked",
+            _ => "TLS: the receiver's certificate was rejected",
+        },
+        rustls::Error::AlertReceived(_) => "TLS: the receiver ended the handshake",
+        _ => "TLS: the handshake failed",
     }
 }
 

@@ -964,6 +964,7 @@ dependencies = [
  "libc",
  "ntex",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "tokio",
