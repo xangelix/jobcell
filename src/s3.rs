@@ -414,8 +414,12 @@ impl Client {
                 continue;
             }
             tracing::info!("aborting an incomplete upload of {}", upload.key);
-            self.abort_upload(&upload.key, &upload.id).await?;
-            aborted += 1;
+            // One that can't be aborted keeps no other one: the next sweep
+            // tries it again.
+            match self.abort_upload(&upload.key, &upload.id).await {
+                Ok(()) => aborted += 1,
+                Err(e) => tracing::warn!("aborting an incomplete upload of {}: {e}", upload.key),
+            }
         }
         Ok(aborted)
     }
@@ -1018,14 +1022,54 @@ pub(crate) fn tag(xml: &str, name: &str) -> Option<String> {
     let open = format!("<{name}>");
     let start = xml.find(&open)? + open.len();
     let len = xml[start..].find(&format!("</{name}>"))?;
-    Some(
-        xml[start..start + len]
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", "\"")
-            .replace("&apos;", "'")
-            .replace("&amp;", "&"),
-    )
+    Some(unescape(&xml[start..start + len]))
+}
+
+/// XML text with its references decoded, in one pass: the five named ones,
+/// and numeric ones (`&#13;`, `&#x0D;`, which S3 uses for characters XML 1.0
+/// can't hold as they are). Anything else is left as it is.
+fn unescape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at..];
+        let decoded = after
+            .find(';')
+            .filter(|&end| end <= 12)
+            .and_then(|end| reference(&after[1..end]).map(|c| (c, end)));
+        match decoded {
+            Some((c, end)) => {
+                out.push(c);
+                rest = &after[end + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &after[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The character a reference's name (between `&` and `;`) stands for.
+fn reference(name: &str) -> Option<char> {
+    match name {
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "amp" => Some('&'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        _ => {
+            let number = name.strip_prefix('#')?;
+            let code = match number.strip_prefix(['x', 'X']) {
+                Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                None => number.parse().ok()?,
+            };
+            char::from_u32(code)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1126,6 +1170,17 @@ mod tests {
             parse_list("<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>")
                 .unwrap();
         assert!(last.objects.is_empty() && last.next.is_none());
+    }
+
+    /// Review (info): numeric references were left as they were, so a key
+    /// holding a character S3 escapes so (`\r`) never matched its upload.
+    #[test]
+    fn decodes_numeric_references() {
+        let xml = "<Key>a&#13;b&#x41;&lt;&amp;#13;&#;&bogus;&#1114112;&</Key>";
+        assert_eq!(
+            tag(xml, "Key").as_deref(),
+            Some("a\rbA<&#13;&#;&bogus;&#1114112;&")
+        );
     }
 
     #[test]

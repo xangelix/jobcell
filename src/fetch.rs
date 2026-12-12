@@ -318,6 +318,11 @@ async fn deliver_parts(
     let idle = pace.idle;
     let what = format!("output {name} ({})", redact(&mp.complete_url));
     let len = file.metadata().map_err(|e| format!("{what}: {e}"))?.len();
+    if len > multipart::MAX_OBJECT {
+        return Err(format!(
+            "{what}: {len} bytes is more than one object may hold (5 TiB)"
+        ));
+    }
     let count = multipart::part_count(len, mp.part_size);
     if count > mp.part_urls.len() as u64 {
         return Err(format!(

@@ -1722,3 +1722,69 @@ async fn r6_main_loads_every_manifest_this_branch_writes() {
     let m = load(&ok.id).expect("main parses a succeeded job's manifest");
     assert_eq!(m.delivered[0].name, "big.bin");
 }
+
+/// Review (info): a declared output over 5 TiB, S3's largest object, was
+/// sent part after part until the store refused the completion. It is
+/// refused before anything is sent (a sparse 6 TiB file here).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_output_over_5_tib_is_refused_before_anything_is_sent() {
+    let (s3, caller, bin, scratch) = (
+        FakeS3::start(),
+        FakeS3::start(),
+        TempDir::new(),
+        TempDir::new(),
+    );
+    let cmd = script(
+        &bin,
+        "sparse",
+        "#!/bin/sh\ntruncate -s 6T \"$JOB_OUTPUT_DIR/huge.bin\"\n",
+    );
+    let engine = start_for_outputs(&s3, &scratch, &cmd).await;
+    // One part URL: before, the job failed on the part count instead
+    // (and never read the file).
+    let mp = caller_upload(&caller, "out/huge.bin", 5 * 1024 * MIB as u64, 1, true);
+    let job = submit_outputs(&engine, vec![multipart_output("huge.bin", mp)])
+        .await
+        .unwrap();
+    let v = until(&engine, TENANT, &job.id, 30, |v| v.state.is_terminal())
+        .await
+        .unwrap();
+    let error = v.error.unwrap_or_default();
+    eprintln!("info: {error}");
+    assert_eq!(v.state, JobState::Failed);
+    assert!(
+        error.contains("more than one object may hold (5 TiB)"),
+        "{error}"
+    );
+    assert_eq!(count(&caller, |r| r.method == "PUT"), 0);
+}
+
+/// Review (info): the sweep stopped at the first upload it couldn't
+/// abort, so one such upload kept every later key's leftovers; and keys
+/// the store escapes with numeric references (`&#13;`) were never matched.
+#[test]
+fn the_sweep_goes_on_past_a_failed_abort_and_decodes_numeric_references() {
+    let (s3, scratch) = (FakeS3::start(), TempDir::new());
+    let id = "test.01936f6e-0000-7000-8000-000000000001";
+    let key = |name: &str| format!("jobs/test/{TENANT}/{id}/files/{name}");
+    s3.create_upload(&key("a-stuck.bin"));
+    s3.create_upload(&key("b.bin"));
+    s3.create_upload(&key("c\rd.bin"));
+    fail(
+        &s3,
+        usize::MAX,
+        |r| is_abort(r) && r.path.contains("a-stuck"),
+        || s3_error(403, "AccessDenied"),
+    );
+    let rt = runtime();
+    rt.block_on(async {
+        let _engine = start(&s3, &scratch, "true").await;
+    });
+    rt.shutdown_background();
+    let left: Vec<String> = s3.uploads().into_iter().map(|(_, u)| u.key).collect();
+    assert_eq!(
+        left,
+        [key("a-stuck.bin")],
+        "the sweep stopped, or missed a key"
+    );
+}

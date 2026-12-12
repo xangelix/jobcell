@@ -607,6 +607,13 @@ fn list_uploads(mp: &Multipart, req: &Request) -> Response {
         ));
     }
     for (k, id) in all {
+        // As S3 does: XML's own escapes, and a numeric reference for a
+        // carriage return.
+        let k = k
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('\r', "&#13;");
         xml.push_str(&format!(
             "<Upload><Key>{k}</Key><UploadId>{id}</UploadId></Upload>"
         ));
