@@ -1,0 +1,51 @@
+# cargo-deny: advisories, licenses, bans and sources for jobcell's dependency graph.
+[graph]
+# jobcell runs on Linux only (process groups, the container image).
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+
+[advisories]
+yanked = "deny"
+unmaintained = "all"
+unsound = "all"
+unused-ignored-advisory = "deny"
+# An advisory is ignored only when no fixed version can be reached and it is informational (an
+# unmaintained crate, no known flaw). Each entry says why and when to look again; remove it as soon
+# as a fix is reachable.
+ignore = [
+    # backoff 0.4.0 is unmaintained (no patched version). It enters through ntex 4: ntex-util 4.6.0
+    # and later depend on it unconditionally (for `services::reconnect`, which jobcell does not use),
+    # and no ntex 4 release without it can be reached. Accepted, time-boxed: review by 2027-02-15,
+    # or as soon as an ntex-util release drops it.
+    { id = "RUSTSEC-2025-0012", reason = "unmaintained, via ntex-util; no ntex 4 release without it (review by 2027-02-15)" },
+    # instant 0.1.13 is unmaintained (no patched version). Its only parent is backoff (above): it
+    # leaves with it. Review by 2027-02-15.
+    { id = "RUSTSEC-2024-0384", reason = "unmaintained, via backoff (above); leaves with it (review by 2027-02-15)" },
+]
+
+[licenses]
+confidence-threshold = 0.93
+# Exactly the licenses in the graph today; a dependency that brings another one adds it here, in
+# the same reviewed change.
+allow = ["Apache-2.0", "BSD-3-Clause", "ISC", "MIT", "Unicode-3.0", "Zlib"]
+
+[licenses.private]
+ignore = false
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Cryptography and TLS run on aws-lc-rs only. ring stays in Cargo.lock (rustls-webpki's `alloc`
+# feature names it as a weak dependency, `ring?/alloc`, and Cargo locks weak dependencies), but it
+# is never built: this check runs on the resolved graph, so it fails the moment anything enables it.
+deny = [
+    { crate = "ring", reason = "a second cryptography backend: jobcell uses aws-lc-rs only" },
+    { crate = "openssl", reason = "a second cryptography and TLS stack: jobcell uses aws-lc-rs and rustls" },
+    { crate = "openssl-sys", reason = "links OpenSSL: jobcell uses aws-lc-rs and rustls" },
+    { crate = "native-tls", reason = "a platform TLS stack: jobcell uses rustls on aws-lc-rs" },
+    { crate = "boring", reason = "a second cryptography stack: jobcell uses aws-lc-rs" },
+    { crate = "boring-sys", reason = "a second cryptography stack: jobcell uses aws-lc-rs" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
