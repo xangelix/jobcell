@@ -1,4 +1,6 @@
-use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// In the order a job moves through them (which is also the order webhook
 /// deliveries are made in).
@@ -54,8 +56,30 @@ pub struct Output {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub multipart: Option<MultipartOutput>,
+    /// Shared: a copy of the manifest (the runner's, a webhook's) shares
+    /// the part URLs rather than copying them, and only the runner reads
+    /// them.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "shared")]
+    pub multipart: Option<Arc<MultipartOutput>>,
+}
+
+/// An `Option<Arc<T>>` (de)serialized as the `Option<T>` it holds (serde's
+/// own impls need its `rc` feature).
+mod shared {
+    use super::*;
+
+    pub fn serialize<S: Serializer, T: Serialize>(
+        v: &Option<Arc<T>>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        v.as_deref().serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+        d: D,
+    ) -> Result<Option<Arc<T>>, D::Error> {
+        Option::<T>::deserialize(d).map(|v| v.map(Arc::new))
+    }
 }
 
 impl Output {

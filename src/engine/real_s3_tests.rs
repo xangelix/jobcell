@@ -295,7 +295,7 @@ async fn presigned(
     let output = Output {
         name: name.into(),
         url: None,
-        multipart: Some(mp),
+        multipart: Some(Arc::new(mp)),
     };
     (id, output)
 }

@@ -123,8 +123,13 @@ impl Store {
 
     pub async fn put_manifest(&self, m: &Manifest) -> Result<()> {
         let body = serde_json::to_vec(m).expect("manifest serializes");
+        self.put_manifest_body(&m.tenant, &m.id, body).await
+    }
+
+    /// A manifest already serialized.
+    pub async fn put_manifest_body(&self, tenant: &str, id: &str, body: Vec<u8>) -> Result<()> {
         self.s3
-            .put_bytes(&self.manifest_key(&m.tenant, &m.id), body, JSON)
+            .put_bytes(&self.manifest_key(tenant, id), body, JSON)
             .await
     }
 

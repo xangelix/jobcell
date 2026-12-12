@@ -478,7 +478,7 @@ fn multipart_output(name: &str, mp: crate::job::MultipartOutput) -> Output {
     Output {
         name: name.into(),
         url: None,
-        multipart: Some(mp),
+        multipart: Some(Arc::new(mp)),
     }
 }
 
@@ -1525,4 +1525,80 @@ async fn r1_a_tenant_s_abort_queue_is_bounded() {
     eprintln!("r1: of 70 aborts, {dropped} dropped");
     // One in flight and 64 waiting.
     assert_eq!(dropped, 5);
+}
+
+/// Review finding 2: `GET /jobs` read and parsed every live job's manifest
+/// from the bucket (up to ~8.6 MB each, with its part URLs) and then copied
+/// the live one too. A live job is now viewed from memory, borrowed; only
+/// finished jobs' manifests (which hold no output URLs) are read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r2_listing_reads_no_live_job_from_the_bucket() {
+    let (s3, caller, bin, scratch) = (
+        FakeS3::start(),
+        FakeS3::start(),
+        TempDir::new(),
+        TempDir::new(),
+    );
+    let engine = start_impatient(&s3, &scratch, &by_params(&bin), 1).await;
+    let done = submit(&engine, TENANT, json!("fine")).await;
+    finished(&engine, &done.id).await;
+    let running = submit(&engine, TENANT, json!("sleep")).await;
+    until(&engine, TENANT, &running.id, 20, |v| {
+        v.state == JobState::Running
+    })
+    .await
+    .unwrap();
+    for i in 0..3 {
+        let mp = caller_upload(&caller, &format!("q/{i}"), PART, 16, true);
+        let sub = Submission {
+            params: json!("big"),
+            outputs: vec![multipart_output("big.bin", mp)],
+            ..Submission::default()
+        };
+        engine.submit(TENANT, sub, None).await.unwrap();
+    }
+    let manifest_reads = || {
+        count(&s3, |r| {
+            r.method == "GET" && r.path.ends_with("/manifest.json")
+        })
+    };
+    let before = manifest_reads();
+    let listed = engine.list(TENANT).await.unwrap();
+    let reads = manifest_reads() - before;
+    eprintln!("r2: GET /jobs of 5 jobs (4 live) read {reads} manifests from the bucket");
+    assert_eq!(listed.len(), 5);
+    assert_eq!(reads, 1, "only the finished job's manifest is read");
+    engine.cancel(TENANT, &running.id).await.unwrap();
+}
+
+/// Review finding 2: a copy of a manifest (the runner's snapshot, a
+/// webhook's) shares a multipart output's URLs instead of copying them, and
+/// the manifest is stored just as before.
+#[test]
+fn r2_a_manifest_copy_shares_its_part_urls() {
+    let caller = FakeS3::start();
+    let mp = caller_upload(&caller, "k", PART, 1000, true);
+    let m: Manifest = serde_json::from_value(json!({
+        "id": "test.01936f6e-0000-7000-8000-000000000001", "tenant": TENANT, "state": "queued",
+        "params": {}, "attempts": 0, "created_at": 0,
+        "outputs": [{"name": "big.bin", "multipart": mp}],
+    }))
+    .unwrap();
+    let copy = m.clone();
+    let (a, b) = (
+        m.outputs[0].multipart.as_ref(),
+        copy.outputs[0].multipart.as_ref(),
+    );
+    assert!(
+        Arc::ptr_eq(a.unwrap(), b.unwrap()),
+        "the part URLs were copied"
+    );
+    let stored = serde_json::to_value(&copy).unwrap();
+    assert_eq!(
+        stored["outputs"][0]["multipart"]["part_urls"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1000
+    );
 }

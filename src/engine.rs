@@ -128,9 +128,19 @@ impl JobCell {
             return Ok(false);
         }
         self.manifest.send_modify(f);
-        let m = self.manifest.borrow().clone();
+        // Serialized from the manifest borrowed: never a copy of it.
+        let (id, body) = {
+            let m = self.manifest.borrow();
+            (
+                m.id.clone(),
+                serde_json::to_vec(&*m).expect("manifest serializes"),
+            )
+        };
         self.wake.notify_one();
-        store.put_manifest(&m).await.map(|()| true)
+        store
+            .put_manifest_body(&self.tenant, &id, body)
+            .await
+            .map(|()| true)
     }
 }
 
@@ -737,13 +747,16 @@ impl Engine {
                 // The state, not just the manifest: webhook deliveries rewrite it too.
                 let _ = tokio::time::timeout(wait, rx.wait_for(|m| m.state != state)).await;
             }
-            let m = rx.borrow().clone();
-            // A cancelled job is gone, even while its webhooks are still
-            // being delivered.
-            if m.state == JobState::Cancelled || m.is_expired(now()) {
-                return Err(EngineError::NotFound);
-            }
-            return self.view(&m, true).await;
+            let view = {
+                let m = rx.borrow();
+                // A cancelled job is gone, even while its webhooks are still
+                // being delivered.
+                if m.state == JobState::Cancelled || m.is_expired(now()) {
+                    return Err(EngineError::NotFound);
+                }
+                self.view_of(&m, true)
+            };
+            return Ok(self.completed(view).await);
         }
         let m = self
             .store
@@ -768,7 +781,7 @@ impl Engine {
             });
             return Err(EngineError::NotFound);
         }
-        self.view(&m, true).await
+        Ok(self.completed(self.view_of(&m, true)).await)
     }
 
     pub async fn list(&self, tenant: &str) -> Result<Vec<JobView>, EngineError> {
@@ -785,16 +798,22 @@ impl Engine {
             if owner != tenant {
                 continue;
             }
-            let Some(m) = self.store.get_manifest(tenant, id).await? else {
-                continue;
+            let shown = |m: &Manifest| {
+                (!m.is_expired(now) && m.state != JobState::Cancelled)
+                    .then(|| self.view_of(m, false))
             };
-            // Prefer the live in-memory state over the (possibly stale) persisted one.
-            let m = match self.subscribe(tenant, &m.id) {
-                Some(rx) => rx.borrow().clone(),
-                None => m,
+            // A live job is viewed from memory, borrowed: its manifest in
+            // the bucket (all of its URLs) is never read for a listing.
+            let live = self.subscribe(tenant, id).map(|rx| shown(&rx.borrow()));
+            let view = match live {
+                Some(view) => view,
+                None => match self.store.get_manifest(tenant, id).await? {
+                    Some(m) => shown(&m),
+                    None => continue,
+                },
             };
-            if !m.is_expired(now) && m.state != JobState::Cancelled {
-                out.push(self.view(&m, false).await?);
+            if let Some(view) = view {
+                out.push(self.completed(view).await);
             }
         }
         out.sort_by_key(|v| std::cmp::Reverse(v.created_at));
@@ -881,7 +900,12 @@ impl Engine {
         Some(ahead + 1)
     }
 
-    async fn view(&self, m: &Manifest, with_urls: bool) -> Result<JobView, EngineError> {
+    /// The job's view, from its manifest borrowed: a view copies only what
+    /// it shows, never the inputs' or outputs' URLs. It reads no other
+    /// manifest (a second borrow of a watch's lock can deadlock against a
+    /// waiting writer): [`Engine::completed`] adds the queue position and
+    /// the progress once the borrow is over.
+    fn view_of(&self, m: &Manifest, with_urls: bool) -> JobView {
         let mut v = JobView {
             id: m.id.clone(),
             state: m.state,
@@ -919,17 +943,8 @@ impl Engine {
                 })
                 .collect(),
         };
-        if m.state == JobState::Queued {
-            v.queue_position = self.queue_position(&m.id);
-        }
-        if m.state == JobState::Running {
-            v.progress = self
-                .side_file(&m.id, "progress.json")
-                .await
-                .and_then(|text| serde_json::from_str(&text).ok());
-        }
         if !with_urls || !m.state.is_terminal() {
-            return Ok(v);
+            return v;
         }
         let now = now();
         // Never hand out a URL that outlives the retention window.
@@ -959,7 +974,23 @@ impl Engine {
         if !v.files.is_empty() || v.log_url.is_some() {
             v.urls_expire_at = Some(now + ttl as u64);
         }
-        Ok(v)
+        v
+    }
+
+    /// A view with what [`Engine::view_of`] leaves out, with no manifest
+    /// borrowed: a queued job's place in the queue, a running job's latest
+    /// `$JOB_PROGRESS` (read from the job's own file).
+    async fn completed(&self, mut v: JobView) -> JobView {
+        if v.state == JobState::Queued {
+            v.queue_position = self.queue_position(&v.id);
+        }
+        if v.state == JobState::Running {
+            v.progress = self
+                .side_file(&v.id, "progress.json")
+                .await
+                .and_then(|text| serde_json::from_str(&text).ok());
+        }
+        v
     }
 
     fn enqueue(self: &Arc<Self>, m: Manifest) {
