@@ -615,6 +615,110 @@ fn list_uploads(mp: &Multipart, req: &Request) -> Response {
     Response::status(200).body(xml)
 }
 
+// ---------------------------------------------------------------- stand-ins
+
+/// How a [`stand_in`] store misbehaves.
+pub enum StandIn {
+    /// Accepts connections, and never reads or answers.
+    Silent,
+    /// Reads the request, then sends an answer's head whose promised body
+    /// never comes.
+    HalfAnswer,
+    /// Reads the body `chunk` bytes at a time with `pause` between them for
+    /// its first `slow` bytes, then at full speed, and answers `200` with an
+    /// ETag: slow, but never still for long.
+    Slow {
+        chunk: usize,
+        pause: Duration,
+        slow: usize,
+    },
+}
+
+/// The requests a stand-in has fully read: request line, body length.
+pub type Seen = Arc<Mutex<Vec<(String, usize)>>>;
+
+/// A store that misbehaves as `kind` says, on loopback. Returns its address
+/// and the requests it has fully read.
+pub fn stand_in(kind: StandIn) -> (SocketAddr, Seen) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let seen: Seen = Arc::default();
+    let (kind, log) = (Arc::new(kind), seen.clone());
+    std::thread::spawn(move || {
+        let held = Arc::new(Mutex::new(Vec::new()));
+        for stream in listener.incoming().flatten() {
+            let (kind, log, held) = (kind.clone(), log.clone(), held.clone());
+            std::thread::spawn(move || {
+                if let StandIn::Silent = *kind {
+                    held.lock().unwrap().push(stream);
+                    return;
+                }
+                let _ = misbehave(stream, &kind, &log, &held);
+            });
+        }
+    });
+    (addr, seen)
+}
+
+fn misbehave(
+    stream: TcpStream,
+    kind: &StandIn,
+    log: &Mutex<Vec<(String, usize)>>,
+    held: &Mutex<Vec<TcpStream>>,
+) -> std::io::Result<()> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let (mut line, mut request, mut len) = (String::new(), String::new(), 0usize);
+    reader.read_line(&mut request)?;
+    loop {
+        line.clear();
+        reader.read_line(&mut line)?;
+        if line.trim_end().is_empty() {
+            break;
+        }
+        if let Some((n, v)) = line.split_once(':')
+            && n.trim().eq_ignore_ascii_case("content-length")
+        {
+            len = v.trim().parse().unwrap_or(0);
+        }
+    }
+    let mut buf = vec![0; 64 * 1024];
+    let mut got = 0;
+    while got < len {
+        let want = match kind {
+            StandIn::Slow { chunk, slow, .. } if got < *slow => (*chunk).min(len - got),
+            _ => buf.len().min(len - got),
+        };
+        if buf.len() < want {
+            buf.resize(want, 0);
+        }
+        reader.read_exact(&mut buf[..want])?;
+        got += want;
+        if let StandIn::Slow { pause, slow, .. } = kind
+            && got < *slow
+        {
+            std::thread::sleep(*pause);
+        }
+    }
+    log.lock()
+        .unwrap()
+        .push((request.trim_end().to_string(), got));
+    let mut stream = stream;
+    match kind {
+        StandIn::HalfAnswer => {
+            stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n<Complete")?;
+            stream.flush()?;
+            held.lock().unwrap().push(stream);
+        }
+        _ => {
+            stream.write_all(
+                b"HTTP/1.1 200 OK\r\nETag: \"slow\"\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            )?;
+            stream.flush()?;
+        }
+    }
+    Ok(())
+}
+
 // ----------------------------------------------------------------- receiver
 
 type Script = Box<dyn FnMut(&Request) -> Response + Send>;
@@ -799,6 +903,7 @@ pub fn config_for(
         s3_secret_key: "test-secret".into(),
         s3_part_size: crate::multipart::MIN_PART,
         upload_concurrency: 2,
+        upload_idle_timeout: Duration::from_secs(60),
         scratch_dir: scratch.to_path_buf(),
         job_command: command.into(),
         job_mode: JobMode::Oneshot,

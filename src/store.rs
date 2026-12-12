@@ -60,6 +60,7 @@ impl Store {
             crate::s3::Parts {
                 size: cfg.s3_part_size,
                 concurrency: cfg.upload_concurrency,
+                idle: cfg.upload_idle_timeout,
             },
         )?;
         Ok(Store {

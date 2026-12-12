@@ -1108,8 +1108,7 @@ impl Engine {
                     .await
                     .map_err(|e| format!("reading result {name}: {e}"))?;
                 if let Some(output) = m.outputs.iter().find(|o| o.name == name) {
-                    let concurrency = self.cfg.upload_concurrency;
-                    let done = fetch::deliver(&self.http, file, output, concurrency).await?;
+                    let done = fetch::deliver(&self.http, file, output, self.pace()).await?;
                     self.cell(id).delivered.lock().unwrap().push(name.clone());
                     let parts = done
                         .parts
@@ -1381,9 +1380,18 @@ impl Engine {
                 .is_some_and(|mp| mp.abort_url.is_some());
             if abortable && !delivered.contains(&output.name) {
                 let (client, output) = (self.http.clone(), output.clone());
-                let task = async move { fetch::abort(&client, &output).await };
+                let idle = self.cfg.upload_idle_timeout;
+                let task = async move { fetch::abort(&client, &output, idle).await };
                 tokio::spawn(task.instrument(tracing::Span::current()));
             }
+        }
+    }
+
+    /// How outputs go up (`UPLOAD_CONCURRENCY`, `UPLOAD_IDLE_TIMEOUT_SECS`).
+    fn pace(&self) -> fetch::Pace {
+        fetch::Pace {
+            concurrency: self.cfg.upload_concurrency,
+            idle: self.cfg.upload_idle_timeout,
         }
     }
 

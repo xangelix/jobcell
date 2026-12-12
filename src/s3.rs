@@ -103,6 +103,9 @@ pub struct Parts {
     pub size: u64,
     /// `UPLOAD_CONCURRENCY`: parts of one file in flight at once.
     pub concurrency: usize,
+    /// `UPLOAD_IDLE_TIMEOUT_SECS`: the longest any request may go without
+    /// sending or receiving a byte.
+    pub idle: std::time::Duration,
 }
 
 /// The multipart uploads this process has open, which a sweep leaves alone.
@@ -171,14 +174,13 @@ impl Client {
 
     pub async fn put_bytes(&self, key: &str, body: Vec<u8>, content_type: &str) -> Result<()> {
         let hash = hex(digest::digest(&digest::SHA256, &body).as_ref());
-        let len = body.len() as u64;
         self.send(
             Method::PUT,
             key,
             &[],
             &hash,
             &[("content-type", content_type)],
-            Some((reqwest::Body::from(body), len)),
+            Some(Payload::Bytes(body)),
         )
         .await
         .map(drop)
@@ -209,7 +211,7 @@ impl Client {
             &[],
             &hash,
             &[("content-type", content_type)],
-            Some((multipart::body(&file, 0, len), len)),
+            Some(Payload::File(&file, 0, len)),
         )
         .await?;
         Ok(len)
@@ -278,7 +280,7 @@ impl Client {
                 let resp = client
                     .send(Method::POST, &key, &query, EMPTY_SHA256, &headers, None)
                     .await?;
-                text(resp).await
+                client.text(resp).await
             })
             .await?;
             let id = tag(&xml, "UploadId")
@@ -319,9 +321,9 @@ impl Client {
             ("partNumber", n.to_string()),
             ("uploadId", upload_id.to_string()),
         ];
-        let body = multipart::body(file, offset, len);
+        let body = Payload::File(file, offset, len);
         let resp = self
-            .send(Method::PUT, key, &query, &hash, &[], Some((body, len)))
+            .send(Method::PUT, key, &query, &hash, &[], Some(body))
             .await?;
         etag(&resp)
     }
@@ -331,7 +333,6 @@ impl Client {
     async fn complete_upload(&self, key: &str, upload_id: &str, etags: &[String]) -> Result<()> {
         let xml = multipart::complete_xml(etags);
         let hash = hex(digest::digest(&digest::SHA256, xml.as_bytes()).as_ref());
-        let len = xml.len() as u64;
         let query = [("uploadId", upload_id.to_string())];
         let resp = self
             .send(
@@ -340,10 +341,10 @@ impl Client {
                 &query,
                 &hash,
                 &[("content-type", "application/xml")],
-                Some((reqwest::Body::from(xml), len)),
+                Some(Payload::Bytes(xml.into_bytes())),
             )
             .await?;
-        multipart::check_complete(&text(resp).await?)
+        multipart::check_complete(&self.text(resp).await?)
             .map_err(|f| Error::InBody(f.detail, f.transient))
     }
 
@@ -384,7 +385,7 @@ impl Client {
             let resp = self
                 .send(Method::GET, "", &query, EMPTY_SHA256, &[], None)
                 .await?;
-            let listed = parse_uploads(&text(resp).await?)?;
+            let listed = parse_uploads(&self.text(resp).await?)?;
             out.extend(listed.uploads);
             match listed.next {
                 None => return Ok(out),
@@ -432,12 +433,10 @@ impl Client {
             .send(Method::GET, key, &[], EMPTY_SHA256, &[], None)
             .await
         {
-            Ok(resp) => Ok(Some(
-                resp.bytes()
-                    .await
-                    .map_err(|e| Error::Transport(e.to_string()))?
-                    .to_vec(),
-            )),
+            Ok(resp) => {
+                let body = multipart::read_body(resp, usize::MAX, self.parts.idle).await;
+                body.map_err(Error::Transport)
+            }
             Err(Error::Status(StatusCode::NOT_FOUND, _)) => Ok(None),
             Err(e) => Err(e),
         }
@@ -469,7 +468,7 @@ impl Client {
             let resp = self
                 .send(Method::GET, "", &query, EMPTY_SHA256, &[], None)
                 .await?;
-            let page = parse_list(&text(resp).await?)?;
+            let page = parse_list(&self.text(resp).await?)?;
             out.extend(page.objects);
             match page.next {
                 Some(next) => token = Some(next),
@@ -535,6 +534,14 @@ impl Client {
         )
     }
 
+    /// A response's body as text, read within the idle timeout.
+    async fn text(&self, resp: reqwest::Response) -> Result<String> {
+        multipart::read_body(resp, usize::MAX, self.parts.idle)
+            .await
+            .map_err(Error::Transport)
+            .map(|b| String::from_utf8_lossy(&b.unwrap_or_default()).into_owned())
+    }
+
     fn path(&self, key: &str) -> String {
         if key.is_empty() {
             format!("/{}", self.bucket)
@@ -543,7 +550,9 @@ impl Client {
         }
     }
 
-    /// One signed request. `headers` are lowercase names, all signed.
+    /// One signed request. `headers` are lowercase names, all signed. It
+    /// is given up once it goes `UPLOAD_IDLE_TIMEOUT_SECS` without a chunk of
+    /// its body taken to be sent, or without its answer once all of it is.
     async fn send(
         &self,
         method: Method,
@@ -551,7 +560,7 @@ impl Client {
         query: &[(&str, String)],
         payload_hash: &str,
         headers: &[(&str, &str)],
-        body: Option<(reqwest::Body, u64)>,
+        body: Option<Payload<'_>>,
     ) -> Result<reqwest::Response> {
         let now = AmzTime::now();
         let path = self.path(key);
@@ -591,19 +600,30 @@ impl Client {
         for (name, value) in headers.iter().filter(|(n, _)| n != "host") {
             req = req.header(name, value);
         }
-        if let Some((body, len)) = body {
-            req = req.header("content-length", len).body(body);
-        }
-        let resp = req
-            .send()
+        let progress = multipart::Progress::new();
+        req = match body {
+            None => req,
+            Some(Payload::Bytes(bytes)) => req.header("content-length", bytes.len()).body(bytes),
+            Some(Payload::File(file, offset, len)) => req
+                .header("content-length", len)
+                .body(multipart::body(file, offset, len, &progress)),
+        };
+        let idle = self.parts.idle;
+        let resp = multipart::unless_idle(&progress, idle, req.send())
             .await
+            .ok_or_else(|| Error::Transport(format!("stalled for {idle:?}")))?
             .map_err(|e| Error::Transport(e.without_url().to_string()))?;
         let status = resp.status();
         if status.is_success() {
             return Ok(resp);
         }
         // S3 errors are XML: <Error><Code>NoSuchBucket</Code><Message>…</Message></Error>.
-        let text = resp.text().await.unwrap_or_default();
+        let text = multipart::read_body(resp, 64 * 1024, idle)
+            .await
+            .ok()
+            .flatten()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
         let detail = match (tag(&text, "Code"), tag(&text, "Message")) {
             (Some(code), Some(message)) => format!("{code}: {message}"),
             (Some(code), None) => code,
@@ -622,7 +642,7 @@ impl Client {
         let resp = self
             .send(Method::POST, key, &query, EMPTY_SHA256, &[], None)
             .await?;
-        tag(&text(resp).await?, "UploadId")
+        tag(&self.text(resp).await?, "UploadId")
             .ok_or_else(|| Error::Protocol("CreateMultipartUpload answered no UploadId".into()))
     }
 }
@@ -717,11 +737,11 @@ impl Drop for OpenUpload {
     }
 }
 
-/// A response's body as text.
-async fn text(resp: reqwest::Response) -> Result<String> {
-    resp.text()
-        .await
-        .map_err(|e| Error::Transport(e.without_url().to_string()))
+/// What a request carries.
+enum Payload<'a> {
+    Bytes(Vec<u8>),
+    /// `len` bytes of a file from an offset, read as they are sent.
+    File(&'a Arc<std::fs::File>, u64, u64),
 }
 
 /// The `ETag` an `UploadPart` answered with.
@@ -1178,6 +1198,7 @@ mod tests {
         let parts = Parts {
             size: multipart::MIN_PART,
             concurrency: 2,
+            idle: std::time::Duration::from_secs(60),
         };
         let keys = (store.access_key.as_str(), store.secret_key.as_str());
         let endpoint = store.endpoint.as_str();
@@ -1201,7 +1222,7 @@ mod tests {
         // A part whose bytes aren't what its signed hash says.
         let up = client.create_upload("k/hash", octet).await.unwrap();
         let wrong = hex(digest::digest(&digest::SHA256, b"other bytes").as_ref());
-        let body = reqwest::Body::from(vec![7u8; 1024]);
+        let body = Payload::Bytes(vec![7u8; 1024]);
         let got = client
             .send(
                 Method::PUT,
@@ -1209,7 +1230,7 @@ mod tests {
                 &part_query(&up.id),
                 &wrong,
                 &[],
-                Some((body, 1024)),
+                Some(body),
             )
             .await;
         eprintln!("real S3: a part with a wrong signed hash: {got:?}");

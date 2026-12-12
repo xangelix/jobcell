@@ -257,6 +257,7 @@ async fn caller(store: &RealStore) -> crate::s3::Client {
     let parts = crate::s3::Parts {
         size: crate::multipart::MIN_PART,
         concurrency: 1,
+        idle: Duration::from_secs(60),
     };
     let keys = (store.access_key.as_str(), store.secret_key.as_str());
     let endpoint = store.endpoint.as_str();

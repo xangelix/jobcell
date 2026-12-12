@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::{StatusCode, Url};
-use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 
 use crate::job::{Input, MultipartOutput, Output};
 use crate::{multipart, safefs};
@@ -211,20 +211,30 @@ pub struct Delivered {
     pub parts: Option<u64>,
 }
 
+/// How an output goes up: `UPLOAD_CONCURRENCY` parts at once, and no
+/// request longer than `UPLOAD_IDLE_TIMEOUT_SECS` without a byte sent or
+/// received.
+#[derive(Clone, Copy)]
+pub struct Pace {
+    pub concurrency: usize,
+    pub idle: Duration,
+}
+
 /// Upload a finished output, already open: one `PUT` to its `url` (at most
-/// 5 GiB), or its `multipart` upload's parts, `concurrency` at once, and the
-/// completion. Every request is retried on network errors, `5xx` and `429`.
-/// A failed multipart output is not aborted here: the job's end does that,
+/// 5 GiB), or its `multipart` upload's parts, `pace.concurrency` at once,
+/// and the completion. Every request is retried on network errors, `5xx`,
+/// `429` and a stall (`pace.idle` without a byte sent or received). A
+/// failed multipart output is not aborted here: the job's end does that,
 /// for every multipart output it didn't complete.
 pub async fn deliver(
     client: &reqwest::Client,
     file: std::fs::File,
     output: &Output,
-    concurrency: usize,
+    pace: Pace,
 ) -> Result<Delivered, String> {
     match (&output.url, &output.multipart) {
-        (_, Some(mp)) => deliver_parts(client, file, &output.name, mp, concurrency).await,
-        (Some(url), None) => put_output(client, file, &output.name, url)
+        (_, Some(mp)) => deliver_parts(client, file, &output.name, mp, pace).await,
+        (Some(url), None) => put_output(client, file, &output.name, url, pace.idle)
             .await
             .map(|size| Delivered { size, parts: None }),
         (None, None) => Err(format!("output {} has no URL", output.name)),
@@ -237,33 +247,28 @@ async fn put_output(
     file: std::fs::File,
     name: &str,
     url: &str,
+    idle: Duration,
 ) -> Result<u64, String> {
     let what = format!("output {name} ({})", redact(url));
+    let len = file.metadata().map_err(|e| format!("{what}: {e}"))?.len();
+    if len > crate::s3::MAX_PUT_BYTES {
+        return Err(format!("{what} is larger than a single PUT allows (5 GiB)"));
+    }
+    let file = Arc::new(file);
     let mut attempt = 0;
     loop {
         attempt += 1;
-        let mut file = file
-            .try_clone()
-            .map(tokio::fs::File::from_std)
-            .map_err(|e| format!("{what}: {e}"))?;
-        file.rewind().await.map_err(|e| format!("{what}: {e}"))?;
-        let len = file
-            .metadata()
-            .await
-            .map_err(|e| format!("{what}: {e}"))?
-            .len();
-        if len > crate::s3::MAX_PUT_BYTES {
-            return Err(format!("{what} is larger than a single PUT allows (5 GiB)"));
-        }
-        let sent = client
+        let progress = multipart::Progress::new();
+        let request = client
             .put(url)
             .header("content-length", len)
-            .body(reqwest::Body::from(file))
-            .send()
-            .await;
+            .body(multipart::body(&file, 0, len, &progress))
+            .send();
+        let sent = multipart::unless_idle(&progress, idle, request).await;
         let failure = match sent {
-            Ok(resp) if resp.status().is_success() => return Ok(len),
-            Ok(resp) => {
+            None => format!("delivering {what}: stalled for {idle:?}"),
+            Some(Ok(resp)) if resp.status().is_success() => return Ok(len),
+            Some(Ok(resp)) => {
                 let status = resp.status();
                 let msg = format!("delivering {what}: HTTP {status}");
                 if !(status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS) {
@@ -271,7 +276,7 @@ async fn put_output(
                 }
                 msg
             }
-            Err(e) => format!("delivering {what}: {}", error_chain(&e.without_url())),
+            Some(Err(e)) => format!("delivering {what}: {}", error_chain(&e.without_url())),
         };
         if attempt >= ATTEMPTS {
             return Err(failure);
@@ -289,8 +294,9 @@ async fn deliver_parts(
     file: std::fs::File,
     name: &str,
     mp: &MultipartOutput,
-    concurrency: usize,
+    pace: Pace,
 ) -> Result<Delivered, String> {
+    let idle = pace.idle;
     let what = format!("output {name} ({})", redact(&mp.complete_url));
     let len = file.metadata().map_err(|e| format!("{what}: {e}"))?.len();
     let count = multipart::part_count(len, mp.part_size);
@@ -302,21 +308,24 @@ async fn deliver_parts(
         ));
     }
     let file = Arc::new(file);
-    let etags = multipart::each_part(count, concurrency, |n| {
+    let etags = multipart::each_part(count, pace.concurrency, |n| {
         let (offset, part_len) = multipart::part_range(n, mp.part_size, len);
         let url = mp.part_urls[(n - 1) as usize].as_str();
         let file = &file;
         async move {
             let part = format!("output {name}: part {n} of {count} ({})", redact(url));
             multipart::retry(&part, Attempt::transient, || async {
-                let resp = client
+                let progress = multipart::Progress::new();
+                let request = client
                     .put(url)
                     .header("content-length", part_len)
-                    .body(multipart::body(file, offset, part_len))
-                    .send()
+                    .body(multipart::body(file, offset, part_len, &progress))
+                    .send();
+                let resp = multipart::unless_idle(&progress, idle, request)
                     .await
+                    .ok_or_else(|| Attempt::stalled(&part, idle))?
                     .map_err(|e| Attempt::network(&part, e))?;
-                let resp = Attempt::check(&part, resp).await?;
+                let resp = Attempt::check(&part, resp, idle).await?;
                 resp.headers()
                     .get(reqwest::header::ETAG)
                     .and_then(|v| v.to_str().ok())
@@ -332,20 +341,23 @@ async fn deliver_parts(
     let xml = multipart::complete_xml(&etags);
     let completing = format!("completing {what}");
     multipart::retry(&completing, Attempt::transient, || async {
-        let resp = client
+        let request = client
             .post(&mp.complete_url)
             .header("content-type", "application/xml")
             .body(xml.clone())
-            .send()
+            .send();
+        let resp = multipart::unless_idle(&multipart::Progress::new(), idle, request)
             .await
+            .ok_or_else(|| Attempt::stalled(&completing, idle))?
             .map_err(|e| Attempt::network(&completing, e))?;
-        let resp = Attempt::check(&completing, resp).await?;
-        let body = capped_text(resp, COMPLETE_BODY_MAX)
+        let resp = Attempt::check(&completing, resp, idle).await?;
+        let body = multipart::read_body(resp, COMPLETE_BODY_MAX, idle)
             .await
-            .map_err(|e| Attempt::network(&completing, e))?
+            .map_err(|e| Attempt(format!("{completing}: {e}"), true))?
             .ok_or_else(|| {
                 Attempt::permanent(format!("{completing}: the answer is larger than 1 MiB"))
             })?;
+        let body = String::from_utf8_lossy(&body);
         multipart::check_complete(&body)
             .map_err(|f| Attempt(format!("{completing}: {}", f.detail), f.transient))
     })
@@ -358,9 +370,9 @@ async fn deliver_parts(
 }
 
 /// Abort a multipart output through its `abort_url`, if it has one (the job
-/// ended without completing it): best effort, retried, and logged. An upload
-/// that is already gone is fine.
-pub async fn abort(client: &reqwest::Client, output: &Output) {
+/// ended without completing it): best effort, retried (a stall included),
+/// and logged. An upload that is already gone is fine.
+pub async fn abort(client: &reqwest::Client, output: &Output, idle: Duration) {
     let Some(url) = output
         .multipart
         .as_ref()
@@ -370,15 +382,15 @@ pub async fn abort(client: &reqwest::Client, output: &Output) {
     };
     let what = format!("aborting output {} ({})", output.name, redact(url));
     let aborted = multipart::retry(&what, Attempt::transient, || async {
-        let resp = client
-            .delete(url)
-            .send()
+        let request = client.delete(url).send();
+        let resp = multipart::unless_idle(&multipart::Progress::new(), idle, request)
             .await
+            .ok_or_else(|| Attempt::stalled(&what, idle))?
             .map_err(|e| Attempt::network(&what, e))?;
         if resp.status() == StatusCode::NOT_FOUND {
             return Ok(());
         }
-        Attempt::check(&what, resp).await.map(drop)
+        Attempt::check(&what, resp, idle).await.map(drop)
     })
     .await;
     match aborted {
@@ -410,18 +422,27 @@ impl Attempt {
         Attempt(format!("{what}: {}", error_chain(&e.without_url())), true)
     }
 
+    fn stalled(what: &str, idle: Duration) -> Self {
+        Attempt(format!("{what}: stalled for {idle:?}"), true)
+    }
+
     /// The response if it is a `2xx`; otherwise its status, and the S3 error
     /// code from its body if there is one (only the code: an error body can
     /// echo the request, presigned query and all).
-    async fn check(what: &str, resp: reqwest::Response) -> Result<reqwest::Response, Attempt> {
+    async fn check(
+        what: &str,
+        resp: reqwest::Response,
+        idle: Duration,
+    ) -> Result<reqwest::Response, Attempt> {
         let status = resp.status();
         if status.is_success() {
             return Ok(resp);
         }
-        let body = capped_text(resp, ERROR_BODY_MAX)
+        let body = multipart::read_body(resp, ERROR_BODY_MAX, idle)
             .await
             .ok()
             .flatten()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
             .unwrap_or_default();
         let code = crate::s3::tag(&body, "Code")
             .filter(|c| {
@@ -432,22 +453,6 @@ impl Attempt {
         let transient = status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS;
         Err(Attempt(format!("{what}: HTTP {status}{code}"), transient))
     }
-}
-
-/// At most `max` bytes of a response's body, as text; `None` if it is
-/// longer (the rest is never read: the store is the caller's to choose).
-async fn capped_text(
-    mut resp: reqwest::Response,
-    max: usize,
-) -> Result<Option<String>, reqwest::Error> {
-    let mut body = Vec::new();
-    while let Some(chunk) = resp.chunk().await? {
-        if body.len() + chunk.len() > max {
-            return Ok(None);
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(Some(String::from_utf8_lossy(&body).into_owned()))
 }
 
 enum Failure {

@@ -79,6 +79,30 @@ impl Hold {
         hold
     }
 
+    /// Hold every request `matches` holds for (until released, at most
+    /// 20 s each).
+    fn on_every(
+        s3: &FakeS3,
+        matches: impl Fn(&Request) -> bool + Send + Sync + 'static,
+    ) -> Arc<Hold> {
+        let hold = Arc::new(Hold {
+            held: AtomicBool::new(false),
+            release: AtomicBool::new(false),
+        });
+        let h = hold.clone();
+        s3.inject(move |req| {
+            if matches(req) {
+                h.held.store(true, Ordering::SeqCst);
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while !h.release.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            None
+        });
+        hold
+    }
+
     async fn wait_held(&self) {
         let deadline = Instant::now() + Duration::from_secs(20);
         while !self.held.load(Ordering::SeqCst) {
@@ -910,4 +934,196 @@ async fn a_resubmit_with_fresh_part_urls_replays_the_job() {
         other.err()
     );
     engine.cancel(TENANT, &first.view.id).await.unwrap();
+}
+
+// ------------------------------------------------------------------ stalls
+
+/// An engine whose upload requests give up after 1 s without progress
+/// (`UPLOAD_IDLE_TIMEOUT_SECS`), with `slots` job slots; outputs may go to
+/// loopback.
+async fn start_impatient(
+    s3: &FakeS3,
+    scratch: &TempDir,
+    command: &str,
+    slots: usize,
+) -> Arc<Engine> {
+    let mut cfg = testutil::config(s3, &scratch.0, command, None);
+    cfg.upload_idle_timeout = Duration::from_secs(1);
+    cfg.max_concurrent_jobs = slots;
+    cfg.input_allow_private = true;
+    Engine::start(cfg).await.expect("engine starts")
+}
+
+/// A job that writes, by its params, `big.bin` (12 MiB), `huge.bin`
+/// (64 MiB), `stuck.txt` or `fine.txt`.
+fn by_params(bin: &TempDir) -> String {
+    script(
+        bin,
+        "by-params",
+        "#!/bin/sh
+set -e
+case \"$(cat \"$JOB_PARAMS\")\" in
+\
+         '\"big\"') head -c 12582912 /dev/urandom > \"$JOB_OUTPUT_DIR/big.bin\" ;;\n\
+         '\"huge\"') head -c 67108864 /dev/urandom > \"$JOB_OUTPUT_DIR/huge.bin\" ;;\n\
+         '\"stuck\"') echo stuck > \"$JOB_OUTPUT_DIR/stuck.txt\" ;;\n\
+         *) echo fine > \"$JOB_OUTPUT_DIR/fine.txt\" ;;\nesac\n",
+    )
+}
+
+async fn finished(engine: &Arc<Engine>, id: &str) -> JobView {
+    until(engine, TENANT, id, 60, |v| v.state.is_terminal())
+        .await
+        .unwrap()
+}
+
+/// A part whose answer doesn't come within the idle timeout is given up
+/// and sent again, like a network error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stalled_part_is_given_up_and_sent_again() {
+    let (s3, bin, scratch) = (FakeS3::start(), TempDir::new(), TempDir::new());
+    let hold = Hold::on(&s3, |r| is_part(r, 2));
+    let engine = start_impatient(&s3, &scratch, &writer(&bin, &[("big.bin", 12 * MIB)]), 1).await;
+    let job = submit(&engine, TENANT, json!({})).await;
+    let v = finished(&engine, &job.id).await;
+    hold.release();
+    assert_eq!(v.state, JobState::Succeeded, "{:?}", v.error);
+    assert!(s3.object(&file_key(&job.id, "big.bin")).unwrap() == copy_of(&bin, "big.bin"));
+    assert_eq!(count(&s3, |r| is_part(r, 2)), 2);
+}
+
+/// A store that stops answering doesn't keep the job's slot: a part that
+/// stalls on every attempt fails its job (and the upload is aborted), so
+/// does a single PUT that stalls, and the next job gets the slot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_store_that_stops_answering_does_not_keep_the_slot() {
+    let (s3, bin, scratch) = (FakeS3::start(), TempDir::new(), TempDir::new());
+    let hold = Hold::on_every(&s3, |r| is_part(r, 2) || r.path.ends_with("/stuck.txt"));
+    let engine = start_impatient(&s3, &scratch, &by_params(&bin), 1).await;
+    let (a, b, c) = (
+        submit(&engine, TENANT, json!("big")).await,
+        submit(&engine, TENANT, json!("stuck")).await,
+        submit(&engine, TENANT, json!("fine")).await,
+    );
+    let (a, b, c) = (
+        finished(&engine, &a.id).await,
+        finished(&engine, &b.id).await,
+        finished(&engine, &c.id).await,
+    );
+    hold.release();
+    eprintln!("stalls: {:?}; {:?}", a.error, b.error);
+    for v in [&a, &b] {
+        assert_eq!(v.state, JobState::Failed);
+        assert!(
+            v.error.as_deref().unwrap().contains("stalled for 1s"),
+            "{:?}",
+            v.error
+        );
+    }
+    assert_eq!(
+        count(&s3, |r| is_part(r, 2)),
+        3,
+        "the stalled part's attempts"
+    );
+    assert_eq!(c.state, JobState::Succeeded, "{:?}", c.error);
+    eventually("the stalled upload to be aborted", || {
+        s3.aborted().len() == 1
+    })
+    .await;
+}
+
+/// Outputs to a caller's store that stalls: one that never reads a part,
+/// one whose completion answer stops halfway, and a single PUT that is
+/// never read all fail (the multipart ones are aborted) instead of hanging.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn outputs_to_a_store_that_stalls_fail_instead_of_hanging() {
+    let (s3, caller, bin, scratch) = (
+        FakeS3::start(),
+        FakeS3::start(),
+        TempDir::new(),
+        TempDir::new(),
+    );
+    let (silent, _) = testutil::stand_in(testutil::StandIn::Silent);
+    let (half, _) = testutil::stand_in(testutil::StandIn::HalfAnswer);
+    let engine = start_impatient(&s3, &scratch, &by_params(&bin), 3).await;
+    let at = |addr: std::net::SocketAddr, q: &str| format!("http://{addr}/b/k?{q}");
+
+    // Parts to a store that never reads them (64 MiB: more than the socket
+    // buffers hold, so the body itself stops moving).
+    let mut never_read = caller_upload(&caller, "out/never-read", 64 * MIB as u64, 1, true);
+    never_read.part_urls = vec![at(silent, "partNumber=1&uploadId=u")];
+    // Parts that arrive, and a completion whose answer stops halfway.
+    let mut half_done = caller_upload(&caller, "out/half", PART, 3, true);
+    half_done.complete_url = at(half, "uploadId=u");
+    let single = Output {
+        name: "fine.txt".into(),
+        url: Some(at(silent, "x=1")),
+        multipart: None,
+    };
+    // Each job writes the file its output names.
+    let submit = async |params: &str, output: Output| {
+        let sub = Submission {
+            params: json!(params),
+            outputs: vec![output],
+            ..Submission::default()
+        };
+        engine.submit(TENANT, sub, None).await.unwrap().view
+    };
+    let jobs = [
+        submit("huge", multipart_output("huge.bin", never_read)).await,
+        submit("big", multipart_output("big.bin", half_done)).await,
+        submit("fine", single).await,
+    ];
+    for job in &jobs {
+        let v = finished(&engine, &job.id).await;
+        eprintln!("stalled output: {:?}", v.error);
+        assert_eq!(v.state, JobState::Failed);
+        assert!(
+            v.error.as_deref().unwrap().contains("stalled for 1s"),
+            "{:?}",
+            v.error
+        );
+    }
+    eventually("both multipart outputs to be aborted", || {
+        caller.aborted().len() == 2
+    })
+    .await;
+}
+
+/// A store that is slow but keeps reading is not cut off: the idle timeout
+/// counts from the last chunk taken, not from the request's start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_store_that_keeps_reading_is_not_cut_off() {
+    let (s3, bin, scratch) = (FakeS3::start(), TempDir::new(), TempDir::new());
+    let slow = testutil::StandIn::Slow {
+        chunk: MIB,
+        pause: Duration::from_millis(400),
+        slow: 8 * MIB,
+    };
+    let (addr, seen) = testutil::stand_in(slow);
+    let engine = start_impatient(&s3, &scratch, &by_params(&bin), 1).await;
+    let output = Output {
+        name: "huge.bin".into(),
+        url: Some(format!("http://{addr}/b/huge.bin")),
+        multipart: None,
+    };
+    let started = Instant::now();
+    let sub = Submission {
+        params: json!("huge"),
+        outputs: vec![output],
+        ..Submission::default()
+    };
+    let job = engine.submit(TENANT, sub, None).await.unwrap().view;
+    let v = finished(&engine, &job.id).await;
+    let took = started.elapsed();
+    assert_eq!(v.state, JobState::Succeeded, "{:?}", v.error);
+    // Seven pauses of 400 ms: more than twice the idle timeout.
+    assert!(
+        took > Duration::from_secs(2),
+        "{took:?}: not slower than the idle timeout"
+    );
+    assert_eq!(
+        seen.lock().unwrap().as_slice(),
+        [("PUT /b/huge.bin HTTP/1.1".to_string(), 64 * MIB)]
+    );
 }

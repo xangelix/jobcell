@@ -9,6 +9,13 @@
 //! [`CHUNK`] bytes (by offset, so parts in flight don't share a file
 //! position), once to hash it where the store checks the hash, and again
 //! as it is sent.
+//!
+//! No upload request may stall: one that goes `UPLOAD_IDLE_TIMEOUT_SECS`
+//! without a chunk of its body taken to be sent or a chunk of its answer
+//! received is given up ([`unless_idle`], [`read_body`]), then retried like
+//! a network error, so a store that stops reading or answering can't hold a
+//! job's slot. (reqwest's own read timeout runs from the request's start to
+//! its answer, whatever the body does, so it would cut a slow large part.)
 
 use std::fmt::Display;
 use std::fs::File;
@@ -77,13 +84,76 @@ pub async fn sha256(file: &Arc<File>, offset: u64, len: u64) -> std::io::Result<
     .map_err(std::io::Error::other)?
 }
 
+/// When an upload request last moved: a chunk of its body taken to be
+/// sent, or (see [`read_body`]) a chunk of its answer received.
+#[derive(Clone)]
+pub struct Progress(Arc<std::sync::Mutex<tokio::time::Instant>>);
+
+impl Progress {
+    pub fn new() -> Self {
+        Progress(Arc::new(std::sync::Mutex::new(tokio::time::Instant::now())))
+    }
+
+    fn moved(&self) {
+        *self.0.lock().unwrap() = tokio::time::Instant::now();
+    }
+
+    fn last(&self) -> tokio::time::Instant {
+        *self.0.lock().unwrap()
+    }
+}
+
+/// `request` (a request being sent, until its answer's head arrives), or
+/// `None` once `idle` passes without `progress` moving.
+pub async fn unless_idle<T>(
+    progress: &Progress,
+    idle: Duration,
+    request: impl Future<Output = T>,
+) -> Option<T> {
+    let mut request = std::pin::pin!(request);
+    loop {
+        tokio::select! {
+            out = &mut request => return Some(out),
+            () = tokio::time::sleep_until(progress.last() + idle) => {
+                if progress.last() + idle <= tokio::time::Instant::now() {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+/// A response's body, a chunk at a time, each within `idle` of the one
+/// before: at most `max` bytes (`Ok(None)` past it; the rest is never read).
+pub async fn read_body(
+    mut resp: reqwest::Response,
+    max: usize,
+    idle: Duration,
+) -> Result<Option<Vec<u8>>, String> {
+    let mut body = Vec::new();
+    loop {
+        let chunk = match tokio::time::timeout(idle, resp.chunk()).await {
+            Err(_) => return Err(format!("stalled for {idle:?}")),
+            Ok(Err(e)) => return Err(crate::fetch::error_chain(&e.without_url())),
+            Ok(Ok(None)) => return Ok(Some(body)),
+            Ok(Ok(Some(chunk))) => chunk,
+        };
+        if body.len() + chunk.len() > max {
+            return Ok(None);
+        }
+        body.extend_from_slice(&chunk);
+    }
+}
+
 /// A request body of `len` bytes of `file` from `offset`, read a chunk at a
-/// time as it is sent. A file that ends early fails the request.
-pub fn body(file: &Arc<File>, offset: u64, len: u64) -> reqwest::Body {
-    let file = file.clone();
+/// time as it is sent, each chunk taken moving `progress`. A file that ends
+/// early fails the request.
+pub fn body(file: &Arc<File>, offset: u64, len: u64, progress: &Progress) -> reqwest::Body {
+    let (file, progress) = (file.clone(), progress.clone());
     let chunks = futures_util::stream::try_unfold(0u64, move |done| {
-        let file = file.clone();
+        let (file, progress) = (file.clone(), progress.clone());
         async move {
+            progress.moved();
             if done == len {
                 return Ok(None);
             }
@@ -306,6 +376,41 @@ mod tests {
         assert_eq!(part_range(3, MIN_PART, 12 * MIB), (10 * MIB, 2 * MIB));
         // A caller's 5 GiB parts reach the largest object in 1,024 of them.
         assert_eq!(part_count(5 * TIB, MAX_PART), 1024);
+    }
+
+    /// The idle timeout counts from the last progress, not from the start:
+    /// a request that keeps moving runs well past it, one that stops is
+    /// given up about `idle` after its last move.
+    #[tokio::test]
+    async fn the_idle_timeout_counts_from_the_last_progress() {
+        let idle = Duration::from_millis(300);
+        let progress = Progress::new();
+        let moving = async {
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                progress.moved();
+            }
+            "done"
+        };
+        let started = tokio::time::Instant::now();
+        assert_eq!(unless_idle(&progress, idle, moving).await, Some("done"));
+        assert!(started.elapsed() >= Duration::from_millis(1000));
+
+        let progress = Progress::new();
+        let stuck = async {
+            for _ in 0..4 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                progress.moved();
+            }
+            std::future::pending::<()>().await
+        };
+        let started = tokio::time::Instant::now();
+        assert_eq!(unless_idle(&progress, idle, stuck).await, None);
+        let took = started.elapsed();
+        assert!(
+            took >= Duration::from_millis(500) && took < Duration::from_millis(1500),
+            "{took:?}"
+        );
     }
 
     #[test]

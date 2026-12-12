@@ -28,6 +28,9 @@ pub struct Config {
     /// Parts of one file uploaded at once, to the server's bucket or to an
     /// output's presigned part URLs.
     pub upload_concurrency: usize,
+    /// The longest an upload request (or any request to the server's
+    /// bucket) may go without sending or receiving a byte.
+    pub upload_idle_timeout: Duration,
 
     pub scratch_dir: PathBuf,
     pub job_command: PathBuf,
@@ -322,6 +325,7 @@ impl Config {
             s3_secret_key: req("S3_SECRET_KEY")?,
             s3_part_size: part_size_mib(num("S3_PART_SIZE_MIB", 64)?)?,
             upload_concurrency: num("UPLOAD_CONCURRENCY", 4)?.max(1),
+            upload_idle_timeout: Duration::from_secs(num("UPLOAD_IDLE_TIMEOUT_SECS", 60)?.max(1)),
 
             scratch_dir: var("SCRATCH_DIR")
                 .unwrap_or_else(|| "/scratch".into())
