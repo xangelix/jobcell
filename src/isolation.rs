@@ -261,10 +261,10 @@ const CAP_SETUID: u32 = 7;
 
 /// Check that `user` can't get at the open file `file` (at `path`), a key
 /// only the server may read: neither read it (its owner, group or mode bits,
-/// or a POSIX ACL) nor swap it before the next start (write in a directory on
-/// its path, as the path is given or once its links are resolved). The ACLs
-/// are read from the file and the directories themselves, and anything that
-/// can't be read is refused.
+/// or a POSIX ACL) nor swap it before the next start (write in any directory
+/// the path is looked up in, the way the kernel resolves it: see
+/// [`lookups`]). The ACLs are read from the file and the directories
+/// themselves, and anything that can't be read is refused.
 pub fn check_private_file(file: &std::fs::File, path: &Path, user: JobUser) -> Result<(), String> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::MetadataExt;
@@ -280,11 +280,14 @@ pub fn check_private_file(file: &std::fs::File, path: &Path, user: JobUser) -> R
              make it the server's only: owned by the server's user, mode 0400, no ACL"
         ));
     }
-    let absolute = std::env::current_dir()
-        .map_err(|e| e.to_string())?
-        .join(path);
-    let canonical = std::fs::canonicalize(path).map_err(|e| e.to_string())?;
-    for (dir, entry) in steps(&absolute).into_iter().chain(steps(&canonical)) {
+    let (resolved, lookups) = lookups(path)?;
+    // The walk must end at the file that was opened (it could only differ
+    // after a swap while the server starts).
+    let at_end = std::fs::metadata(&resolved).map_err(|e| e.to_string())?;
+    if (at_end.dev(), at_end.ino()) != (meta.dev(), meta.ino()) {
+        return Err("the path no longer leads to the file opened; try again".into());
+    }
+    for (dir, entry) in lookups {
         let shown = dir.display();
         let dir_meta = std::fs::metadata(&dir).map_err(|e| format!("{shown}: {e}"))?;
         let c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes())
@@ -314,16 +317,86 @@ pub fn check_private_file(file: &std::fs::File, path: &Path, user: JobUser) -> R
     Ok(())
 }
 
-/// Each directory on `path` with the entry in it the path goes through:
-/// `/a/b/key` is (`/a/b`, `key`), (`/a`, `b`), (`/`, `a`).
-fn steps(path: &Path) -> Vec<(std::path::PathBuf, std::ffi::OsString)> {
-    let mut out = Vec::new();
-    let mut at = path;
-    while let (Some(parent), Some(name)) = (at.parent(), at.file_name()) {
-        out.push((parent.to_path_buf(), name.to_os_string()));
-        at = parent;
+/// The most links followed resolving a path, as the kernel's limit.
+const MAX_LINKS: usize = 40;
+/// The most components looked up resolving a path (links splice theirs in).
+const MAX_LOOKUPS: usize = 4096;
+
+/// Resolve `path` the way the kernel does, one component at a time from `/`
+/// (or the current directory): `.` is skipped, `..` goes to the parent of
+/// the directory reached so far (which has no links left in it, so that is
+/// the physical parent), and a link splices its target in front of what is
+/// left (from `/` if absolute, else from the link's own directory). Returns
+/// where the path ends, and every lookup on the way as (directory, entry):
+/// the directories holding the links met included, as a job that can write
+/// in one could repoint its link. Too many links (a loop) or lookups, and
+/// any entry that can't be read, are errors.
+fn lookups(
+    path: &Path,
+) -> Result<
+    (
+        std::path::PathBuf,
+        Vec<(std::path::PathBuf, std::ffi::OsString)>,
+    ),
+    String,
+> {
+    use std::collections::VecDeque;
+    use std::path::{Component, PathBuf};
+    fn parts(p: &Path) -> VecDeque<Component<'_>> {
+        p.components().collect()
     }
-    out
+    let mut dir = if path.is_absolute() {
+        PathBuf::from("/")
+    } else {
+        std::env::current_dir().map_err(|e| e.to_string())?
+    };
+    // Owned, so link targets can be spliced in.
+    let mut left: VecDeque<std::ffi::OsString> = parts(path)
+        .into_iter()
+        .filter(|c| !matches!(c, Component::RootDir | Component::Prefix(_)))
+        .map(|c| c.as_os_str().to_os_string())
+        .collect();
+    let (mut links, mut looked_up) = (0, Vec::new());
+    while let Some(name) = left.pop_front() {
+        if name == "." {
+            continue;
+        }
+        if name == ".." {
+            dir = dir
+                .parent()
+                .map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
+            continue;
+        }
+        if looked_up.len() >= MAX_LOOKUPS {
+            return Err("its path takes too many lookups to resolve".into());
+        }
+        looked_up.push((dir.clone(), name.clone()));
+        let next = dir.join(&name);
+        let meta =
+            std::fs::symlink_metadata(&next).map_err(|e| format!("{}: {e}", next.display()))?;
+        if !meta.file_type().is_symlink() {
+            dir = next;
+            continue;
+        }
+        links += 1;
+        if links > MAX_LINKS {
+            return Err(format!(
+                "its path follows more than {MAX_LINKS} links (a loop?)"
+            ));
+        }
+        let target = std::fs::read_link(&next).map_err(|e| format!("{}: {e}", next.display()))?;
+        if target.is_absolute() {
+            dir = PathBuf::from("/");
+        }
+        let mut spliced: VecDeque<std::ffi::OsString> = parts(&target)
+            .into_iter()
+            .filter(|c| !matches!(c, Component::RootDir | Component::Prefix(_)))
+            .map(|c| c.as_os_str().to_os_string())
+            .collect();
+        spliced.extend(left);
+        left = spliced;
+    }
+    Ok((dir, looked_up))
 }
 
 /// POSIX ACL entry tags and permission bits (`linux/posix_acl_xattr.h`).
@@ -587,6 +660,74 @@ mod tests {
     /// its path lets the job user or group write (it could swap the key before
     /// a restart). A sticky directory, like /tmp, is safe for entries the job
     /// user doesn't own.
+    /// V3-1 (the review's R14 and R15): the key's path is walked the way the
+    /// kernel resolves it, so a directory that holds a symlink met on the way
+    /// counts too: the job user could repoint the link, and the key with it,
+    /// before the next start. A middle link of a chain, a link followed by
+    /// `..`, and a relative link are each refused when their directory is the
+    /// job's to write; a chain of links in directories it can't write is
+    /// fine; a loop is refused.
+    #[test]
+    fn a_symlink_the_key_path_goes_through_is_judged_by_its_directory() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+        let chmod = |p: &Path, mode: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        let t = crate::testutil::TempDir::new();
+        chmod(&t.0, 0o755);
+        let (real, sub, mid, top) = (
+            t.0.join("real"),
+            t.0.join("real/sub"),
+            t.0.join("mid"),
+            t.0.join("top"),
+        );
+        for d in [&real, &sub, &mid, &top] {
+            std::fs::create_dir(d).unwrap();
+            chmod(d, 0o755);
+        }
+        std::fs::write(real.join("key"), "k").unwrap();
+        chmod(&real.join("key"), 0o400);
+        let m = std::fs::metadata(real.join("key")).unwrap();
+        let job = JobUser {
+            uid: m.uid() + 1,
+            gid: m.gid() + 1,
+        };
+        let check = |path: &Path| {
+            let file = std::fs::File::open(path).unwrap();
+            check_private_file(&file, path, job)
+        };
+        symlink(&real, mid.join("s")).unwrap();
+        symlink(mid.join("s"), top.join("secrets")).unwrap();
+        symlink(&sub, top.join("link")).unwrap();
+        symlink("../real", top.join("rel")).unwrap();
+        let chain = top.join("secrets/key");
+        let dotdot = top.join("link/../key");
+        let relative = top.join("rel/key");
+        // Every link in a directory only the server can write: fine.
+        for path in [&chain, &dotdot, &relative] {
+            assert!(check(path).is_ok(), "{}: {:?}", path.display(), check(path));
+        }
+        // R14: the chain's middle link sits in a directory the job can write.
+        chmod(&mid, 0o777);
+        assert!(check(&chain).is_err(), "R14: {:?}", check(&chain));
+        chmod(&mid, 0o755);
+        // R15, and a relative link: the link's own directory is the job's.
+        chmod(&top, 0o777);
+        assert!(check(&dotdot).is_err(), "R15: {:?}", check(&dotdot));
+        assert!(
+            check(&relative).is_err(),
+            "relative: {:?}",
+            check(&relative)
+        );
+        chmod(&top, 0o755);
+        // A loop: refused, not followed forever.
+        symlink(t.0.join("loop-b"), t.0.join("loop-a")).unwrap();
+        symlink(t.0.join("loop-a"), t.0.join("loop-b")).unwrap();
+        let file = std::fs::File::open(real.join("key")).unwrap();
+        let looped = check_private_file(&file, &t.0.join("loop-a/key"), job);
+        assert!(looped.is_err(), "a loop: {looped:?}");
+    }
+
     #[test]
     fn a_key_file_is_refused_if_an_acl_or_a_directory_lets_the_job_user_in() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
