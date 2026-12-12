@@ -1262,11 +1262,15 @@ mod tests {
         .await;
         let object = client.get("k/empty").await.unwrap().map(|b| b.len());
         eprintln!("real S3: one empty part: {got:?}; the object: {object:?} bytes");
-        if got.is_ok() {
-            up.close();
-        } else {
-            up.abort().await;
-        }
+        assert!(got.is_ok() && object == Some(0));
+        // A part sent again to the completed upload (a re-run after a crash
+        // that followed the completion) is a 404 NoSuchUpload.
+        let again = client.upload_part("k/empty", &up.id, 1, &f, (0, 0)).await;
+        eprintln!("real S3: a part for a completed upload: {again:?}");
+        assert!(
+            matches!(&again, Err(Error::Status(s, d)) if *s == StatusCode::NOT_FOUND && d.starts_with("NoSuchUpload"))
+        );
+        up.close();
 
         // Paging, and a sweep that leaves an open upload alone.
         let live = client.create_upload("p/0", octet).await.unwrap();
