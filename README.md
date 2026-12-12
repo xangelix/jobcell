@@ -34,7 +34,7 @@ All endpoints except `/healthz` require `Authorization: Bearer <api key>`.
 
 | Method | Path | Description |
 |---|---|---|
-| `POST` | `/jobs` | Body `{"params": <any JSON>, "inputs": [{"name": "audio.flac", "url": "https://…"}], "outputs": [{"name": "clip.mp4", "url": "https://…"}], "callback_url": "https://…", "callback_events": ["succeeded", "failed"]}`, all optional (params max `MAX_PARAMS_BYTES`, at most `MAX_INPUTS` inputs). Returns `202` with the job, or `503` + `Retry-After` when the queue is full. With an `Idempotency-Key` header, see [Idempotency](#idempotency). With a `callback_url`, see [Webhooks](#webhooks): the response carries the job's `callback_secret`. |
+| `POST` | `/jobs` | Body `{"params": <any JSON>, "inputs": [{"name": "audio.flac", "url": "https://…"}], "outputs": [{"name": "clip.mp4", "url": "https://…"}], "callback_url": "https://…", "callback_events": ["succeeded", "failed"]}`, all optional (params max `MAX_PARAMS_BYTES`, at most `MAX_INPUTS` inputs). An output may carry a `multipart` upload instead of its `url`: see [Large outputs](#large-outputs). Returns `202` with the job, or `503` + `Retry-After` when the queue is full. With an `Idempotency-Key` header, see [Idempotency](#idempotency). With a `callback_url`, see [Webhooks](#webhooks): the response carries the job's `callback_secret`. |
 | `GET` | `/jobs/{id}?wait=N` | Job status. If the job is still in progress, `wait` long-polls for up to N seconds (capped at `MAX_WAIT_SECS`) until the state changes. A running job shows its latest `progress`. Once `succeeded`, the response contains presigned `files[].url`. A `failed` job has `error`. Both have `log_url`. A job with a `callback_url` shows its `callback_events` and each webhook delivery's status under `deliveries`. |
 | `GET` | `/status` | This instance's capacity: `{"instance", "slots", "running", "queued", "max_queued"}`. For clients choosing between instances. |
 | `GET` | `/jobs` | The caller's unexpired jobs, newest first. No URLs. |
@@ -47,11 +47,55 @@ Job ids are `{instance}.{uuid}`: any id says which instance owns it (see [Severa
 
 **Inputs.** Each input is fetched (`GET`, following redirects) into `$JOB_INPUT_DIR/{name}` when the job starts, before the command runs, and fetched again if the job is re-run after a restart. Typically the URLs are presigned links into the caller's own bucket, so jobcell never holds the caller's credentials. Names match `[A-Za-z0-9._-]` and don't start with a dot. A `4xx` fails the job at once (an expired link, a missing object); network errors, `5xx` and `429` are retried. URLs are never returned by the API, and query strings (where presigned signatures live) are stripped from logs and errors. By default, URLs that are or resolve to loopback, private, link-local and other non-public addresses are refused, so a tenant can't make the server fetch from its own network; set `INPUT_ALLOW_PRIVATE=true` when inputs live on a private object store. "Public" means globally reachable in IANA's special-purpose registries: `192.0.0.0/24` (which holds a cloud metadata address) and the other special blocks are not, IPv6 forms that carry an IPv4 address (NAT64 `64:ff9b::/96`, 6to4 `2002::/16`, IPv4-mapped, -compatible and -translated) are judged by that address, and any other IPv6 address must be global unicast (`2000::/3`, minus Teredo, benchmarking and documentation). The check runs on the resolved addresses, and the connection goes to exactly those: `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` are ignored, since a proxy would connect past it.
 
-**Outputs.** By default every file the job writes is kept in the server's bucket and served through presigned `files[].url`. A declared output is delivered instead: when the job succeeds, `$JOB_OUTPUT_DIR/{name}` is uploaded with one `PUT` to its URL (typically presigned into the caller's bucket, at most 5 GiB) and listed under `delivered` (name and size) rather than `files`. A declared output the job didn't write fails the job. Output URLs follow the same rules as input URLs: same name charset, never returned by the API, non-public addresses refused unless `INPUT_ALLOW_PRIVATE=true`. So a job can read from and write to the caller's storage while the server never holds the caller's credentials.
+**Outputs.** By default every file the job writes is kept in the server's bucket and served through presigned `files[].url`. A declared output is delivered instead: when the job succeeds, `$JOB_OUTPUT_DIR/{name}` is uploaded with one `PUT` to its `url` (typically presigned into the caller's bucket, at most 5 GiB), or, for anything larger, as the parts of a multipart upload the caller started (`multipart`, up to 5 TiB; see [Large outputs](#large-outputs)), and listed under `delivered` (name, size, and a multipart output's `parts`) rather than `files`. A declared output the job didn't write fails the job. Output URLs follow the same rules as input URLs: same name charset, never returned by the API, non-public addresses refused unless `INPUT_ALLOW_PRIVATE=true`. So a job can read from and write to the caller's storage while the server never holds the caller's credentials.
+
+### Large outputs
+
+An output larger than one `PUT` allows goes into a multipart upload in the caller's bucket. The caller runs `CreateMultipartUpload` itself, presigns the requests the server will make, and sends them instead of the output's `url` (an output has one or the other):
+
+```json
+{"name": "image.raw", "multipart": {
+  "part_size": 536870912,
+  "part_urls": ["https://…?partNumber=1&uploadId=…&X-Amz-Signature=…", "https://…?partNumber=2&…", "…"],
+  "complete_url": "https://…?uploadId=…&X-Amz-Signature=…",
+  "abort_url": "https://…?uploadId=…&X-Amz-Signature=…"}}
+```
+
+- **`part_size`**: every part's size but the last one's, 5 MiB to 5 GiB.
+- **`part_urls`**: presigned `UploadPart` (`PUT`) URLs, part 1 first. The server sends exactly `ceil(size / part_size)` parts (one empty part for an empty file), streamed from the file, to the first ones in order, `UPLOAD_CONCURRENCY` at once; spare URLs are never used, so presign as many as the largest output can need. A file that needs more parts than there are URLs fails the job before anything is sent. An output has 1 to 10,000 of them, and a job's outputs at most `MAX_OUTPUT_PARTS` (1000) in all: 1000 parts of 5 GiB reach S3's largest object, 5 TiB.
+- **`complete_url`**: the presigned `CompleteMultipartUpload` (`POST`). The server posts the part numbers and the ETags the store answered with. A `200` whose body is an `<Error>` (S3 can answer so) is a failure.
+- **`abort_url`**, optional: the presigned `AbortMultipartUpload` (`DELETE`). A job that ends without completing the upload (it failed, before or during the upload, was cancelled, or was given up after restarts) aborts it through this URL. Without one, aborting is up to you. A job re-run after a restart sends every part again, to the same upload.
+
+Every request is retried on network errors, `5xx` and `429`, like an input. An error from the caller's store shows its status and S3 error code (not its body, which can echo the request); like every URL in logs and errors, the request's URL loses its query string. The URLs are held to the rules of an output's `url`, idempotency compares output names only (fresh URLs, even another `part_size`, replay the job), and each URL has the same 8 KiB in `POST /jobs`'s body limit as any other, so the limit grows with `MAX_OUTPUT_PARTS` (about 8.6 MB with the defaults; the body is read only once the request is authenticated). Presign with an expiry that covers the job's time in the queue and its run (up to `JOB_TIMEOUT_SECS`), within SigV4's 7 days. Presigned parts carry no checksum of their own (the server can't have them sign a body the job has yet to write), so if you need one, have the job write a `SHA256SUMS`.
+
+With Python and boto3, as a caller (any SDK's presigner works the same way):
+
+```python
+import json
+import boto3
+from botocore.config import Config
+
+s3 = boto3.client("s3", config=Config(signature_version="s3v4"))  # endpoint_url=… for R2, RustFS, MinIO
+bucket, key = "my-bucket", "results/image.raw"
+part_size, parts, ttl = 512 * 1024**2, 200, 24 * 3600  # room for 100 GiB, valid for a day
+
+upload = {"Bucket": bucket, "Key": key,
+          "UploadId": s3.create_multipart_upload(Bucket=bucket, Key=key)["UploadId"]}
+presign = lambda op, **extra: s3.generate_presigned_url(op, Params={**upload, **extra}, ExpiresIn=ttl)
+output = {"name": "image.raw", "multipart": {
+    "part_size": part_size,
+    "part_urls": [presign("upload_part", PartNumber=n) for n in range(1, parts + 1)],
+    "complete_url": presign("complete_multipart_upload"),
+    "abort_url": presign("abort_multipart_upload"),
+}}
+print(json.dumps({"params": {}, "outputs": [output]}))  # the body of POST /jobs
+```
+
+When the job succeeds, the object is in your bucket and `GET /jobs/{id}` lists `"delivered": [{"name": "image.raw", "size": 87960930222, "parts": 164}]`.
 
 ### Idempotency
 
-Send `Idempotency-Key: <any string up to 255 chars>` with `POST /jobs` to make retries safe. If a job submitted with the same key is queued, running, or succeeded (and not expired), that job is returned with `200` and `Idempotent-Replayed: true` instead of starting another. If it failed or was cancelled, the key starts a new job. Reusing a key with different `params`, input or output *names*, or `callback_events` is a `409` (URLs may differ, since presigned links change on every request). Keys are per tenant and per instance. A replayed job with a webhook carries its `callback_secret` again, from the key it was submitted under: a replay is the same submit (see [rotating the key](#webhooks)).
+Send `Idempotency-Key: <any string up to 255 chars>` with `POST /jobs` to make retries safe. If a job submitted with the same key is queued, running, or succeeded (and not expired), that job is returned with `200` and `Idempotent-Replayed: true` instead of starting another. If it failed or was cancelled, the key starts a new job. Reusing a key with different `params`, input or output *names*, or `callback_events` is a `409` (URLs may differ, since presigned links change on every request, and so may a multipart output's part size). Keys are per tenant and per instance. A replayed job with a webhook carries its `callback_secret` again, from the key it was submitted under: a replay is the same submit (see [rotating the key](#webhooks)).
 
 A typical client derives the key from what the job is for (`video:ABCD:asr:run-3`), so a client that crashes between submitting and recording the job id can simply submit again.
 
@@ -203,10 +247,10 @@ jobcell bucket
 - **What counts as a manifest.** Only `jobs/{instance}/{tenant}/{job id}/manifest.json` itself, with a valid tenant name and job id, and only if it names that tenant and job. A job's result files sit under its own prefix with names it chooses, so a result named `manifest.json` (or `x/manifest.json`) is just a file.
 - **Expiry.** Two layers:
   1. **Lazy:** a `GET` on an expired job returns `404` and deletes it. Expired results are never served, even if nothing else has run yet.
-  2. **Janitor:** every `JANITOR_INTERVAL_SECS`, the server lists `jobs/{instance}/`, deletes expired jobs (and their idempotency keys), and deletes orphaned files with no manifest. Timing is to the second.
+  2. **Janitor:** every `JANITOR_INTERVAL_SECS`, the server lists `jobs/{instance}/`, deletes expired jobs (and their idempotency keys), deletes orphaned files with no manifest, and aborts incomplete multipart uploads that no upload in progress owns. Timing is to the second.
 
-  As a safety net for an instance that never comes back, give the bucket a lifecycle rule when you provision it (expire objects a couple of days after `RESULT_TTL_SECS`).
-- **Bucket.** Created at startup if it doesn't exist. Result files are uploaded with a single PUT each, so one file can be at most 5 GiB (have a job split anything larger).
+  As a safety net for an instance that never comes back, give the bucket a lifecycle rule when you provision it (expire objects a couple of days after `RESULT_TTL_SECS`, and abort incomplete multipart uploads after a day).
+- **Bucket.** Created at startup if it doesn't exist. Results and logs up to `S3_PART_SIZE_MIB` (64 MiB) go up with one PUT each. Larger ones go up as multipart uploads, so one file can be up to 5 TiB: parts of that size (larger past 10,000 of them), the same size but for the last (R2 requires it), `UPLOAD_CONCURRENCY` at once, each signed with its SHA-256, which the store checks (a part whose bytes change between hashing and sending is refused, not stored). A failed upload is aborted, and so is the upload of a job cancelled mid-upload. A crash leaves its uploads incomplete: at startup, before any job runs, and in every janitor sweep, the server lists its instance's incomplete uploads (`ListMultipartUploads` under `jobs/{instance}/`) and aborts the ones it isn't making. A job re-run after a restart starts its uploads over.
 
 ## Security
 
@@ -255,6 +299,8 @@ Any other way to give the server those capabilities works too (file capabilities
 | `S3_PUBLIC_ENDPOINT` | `S3_ENDPOINT` | Address clients use; it is signed into the URLs. |
 | `S3_ACCESS_KEY` / `S3_SECRET_KEY` | required | |
 | `S3_BUCKET` / `S3_REGION` | `jobcell` / `us-east-1` | |
+| `S3_PART_SIZE_MIB` | `64` | Results and logs larger than this go up as multipart uploads, in parts of this size (or larger, to stay within 10,000 parts). 5 to 5120. |
+| `UPLOAD_CONCURRENCY` | `4` | Parts of one file uploaded at once: results, logs and multipart outputs. A job uploads its files one at a time while it holds its slot, so at most `MAX_CONCURRENT_JOBS` × this many parts are in flight. Each is read from the scratch volume 256 KiB at a time (twice for the server's bucket: once to hash it), never held in memory. |
 | `JOB_COMMAND` | required | Executable to run per job (or as each persistent worker). |
 | `JOB_MODE` | `oneshot` | `oneshot`: one process per job. `worker`: persistent workers (see above). |
 | `WORKER_READY_TIMEOUT_SECS` | `1800` | Worker mode: how long a worker may take to report ready. |
@@ -271,6 +317,7 @@ Any other way to give the server those capabilities works too (file capabilities
 | `MAX_PARAMS_BYTES` | `65536` | |
 | `MAX_INPUTS` | `16` | Inputs per job (and, separately, outputs). |
 | `MAX_INPUT_BYTES` | `68719476736` (64 GiB) | Total input bytes per job; `0` = no limit. Inputs live on the scratch volume while the job runs. |
+| `MAX_OUTPUT_PARTS` | `1000` | Part URLs a job's [multipart outputs](#large-outputs) may give, in all (1 to 10000). Each adds 8 KiB to `POST /jobs`'s body limit. |
 | `INPUT_ALLOW_PRIVATE` | `false` | Allow input URLs on loopback/private/link-local addresses. |
 | `CALLBACK_KEY_FILE` | unset | Path to the webhook signing key, at least 32 bytes of text (`openssl rand -hex 32 > key`; surrounding whitespace is ignored). Unset: webhooks are off and a `callback_url` is a `400`. Needs `JOB_USER` (another user, or `server`). See [Webhooks](#webhooks). |
 | `CALLBACK_KEY_FILE_PREVIOUS` | unset | During a key rotation, the key before `CALLBACK_KEY_FILE`: jobs submitted under it keep their secret, and every delivery is signed with both. See [Webhooks](#webhooks). |
@@ -308,7 +355,7 @@ Clients route: keep the list of instance URLs, ask each `GET /status` for free c
 - **No takeover of a dead instance's jobs** (or of their pending webhook deliveries). The key layout is ready for it: an instance could write a heartbeat object, and a peer could adopt a stale instance's unfinished jobs by rewriting their manifests with a conditional PUT (`If-Match` on the ETag), which R2, S3 and RustFS (1.0.7, tested) all enforce atomically.
 - `GET /jobs` and the janitor `GET` every manifest. That's fine up to thousands of jobs; past that, encode expiry into the key or keep an index.
 - No end-to-end checksum is stored with results. If you need one, have the job write a `SHA256SUMS` file (the example job logs checksums).
-- In production, give jobcell a RustFS IAM user limited to its bucket instead of the root credentials, and put TLS in front of both ports.
+- In production, give jobcell a RustFS IAM user limited to its bucket instead of the root credentials (it puts, gets, deletes and lists objects, and lists and aborts multipart uploads), and put TLS in front of both ports.
 
 ## License
 
