@@ -267,6 +267,20 @@ pub fn readable_by(meta: &std::fs::Metadata, user: JobUser) -> bool {
     meta.uid() == user.uid || (meta.gid() == user.gid && mode & 0o040 != 0) || mode & 0o004 != 0
 }
 
+/// Check that `user` can't read the open file `file` (at `path`): a key only
+/// the server may read.
+pub fn check_private_file(file: &std::fs::File, _path: &Path, user: JobUser) -> Result<(), String> {
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if readable_by(&meta, user) {
+        return Err(format!(
+            "JOB_USER {}:{} could read it; make it the server's only (owned by the server's \
+             user, mode 0400)",
+            user.uid, user.gid
+        ));
+    }
+    Ok(())
+}
+
 /// This process's effective capabilities (`CapEff` in `/proc/self/status`).
 pub fn effective_caps() -> Result<u64, String> {
     let status = std::fs::read_to_string("/proc/self/status")

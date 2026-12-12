@@ -206,19 +206,22 @@ fn read_key(
     name: &str,
     job_user: Option<crate::isolation::JobUser>,
 ) -> Result<Option<crate::webhook::ServerKey>, String> {
-    let Some(path) = var(name) else {
-        return Ok(None);
-    };
-    let file = std::fs::File::open(&path).map_err(|e| format!("{name} {path}: {e}"))?;
+    var(name)
+        .map(|path| read_key_file(name, &path, job_user))
+        .transpose()
+}
+
+/// The key in the file at `path` (named by the variable `name`, for errors):
+/// see [`read_key`].
+pub(crate) fn read_key_file(
+    name: &str,
+    path: &str,
+    job_user: Option<crate::isolation::JobUser>,
+) -> Result<crate::webhook::ServerKey, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("{name} {path}: {e}"))?;
     if let Some(user) = job_user {
-        let meta = file.metadata().map_err(|e| format!("{name} {path}: {e}"))?;
-        if crate::isolation::readable_by(&meta, user) {
-            return Err(format!(
-                "{name} {path}: JOB_USER {}:{} could read it; make it the server's only \
-                 (owned by the server's user, mode 0400)",
-                user.uid, user.gid
-            ));
-        }
+        crate::isolation::check_private_file(&file, std::path::Path::new(path), user)
+            .map_err(|e| format!("{name} {path}: {e}"))?;
     }
     let mut raw = Vec::new();
     std::io::Read::read_to_end(&mut &file, &mut raw).map_err(|e| format!("{name} {path}: {e}"))?;
@@ -232,7 +235,7 @@ fn read_key(
     let key = crate::webhook::ServerKey::new(key);
     // The raw bytes are not needed again.
     crate::webhook::wipe(&mut raw);
-    Ok(Some(key))
+    Ok(key)
 }
 
 /// The webhook settings, if `CALLBACK_KEY_FILE` names a key (see
