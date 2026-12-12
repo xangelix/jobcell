@@ -838,3 +838,38 @@ fn v2_1_key_file_checks_hold_for_a_real_job_user() {
         "a key in a directory the job user can write was accepted"
     );
 }
+
+/// V2-2: a JOB_USER server outside the job group (with CAP_DAC_OVERRIDE
+/// instead, which the check once allowed) loses the setgid bit on the work
+/// dirs, so the job can't read its own params. It must not start like that;
+/// if it starts, the job must work. Run in a user namespace as uid 0, gid 0,
+/// with CAP_SETUID, CAP_SETGID, CAP_KILL, CAP_CHOWN and CAP_DAC_OVERRIDE (setup
+/// C of `ns.sh` in the review notes).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a server with CAP_DAC_OVERRIDE outside the job group: see its doc"]
+async fn v2_2_a_server_outside_the_job_group_does_not_break_jobs() {
+    let user = JobUser::parse(&std::env::var("JOBCELL_TEST_JOB_USER").unwrap()).unwrap();
+    let (s3, bin, scratch) = (FakeS3::start(), TempDir::new(), TempDir::new());
+    let cmd = script(
+        &bin,
+        "params-job",
+        "#!/bin/sh
+cat \"$JOB_PARAMS\" > \"$JOB_OUTPUT_DIR/params.json\"\n",
+    );
+    let mut cfg = testutil::config(&s3, &scratch.0, &cmd, None);
+    cfg.job_user = Some(user);
+    match Engine::start(cfg).await {
+        Err(e) => {
+            eprintln!("V2-2: refused: {e}");
+            assert!(e.contains("group"), "{e}");
+        }
+        Ok(engine) => {
+            let a = submit(&engine, TENANT, json!({"x": 1})).await;
+            let v = until(&engine, TENANT, &a.id, 20, |v| v.state.is_terminal())
+                .await
+                .expect("the job ends");
+            eprintln!("V2-2: started; the job ended {:?}: {:?}", v.state, v.error);
+            assert_eq!(v.state, JobState::Succeeded, "{:?}", v.error);
+        }
+    }
+}

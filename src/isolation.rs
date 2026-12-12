@@ -32,9 +32,10 @@ use std::path::Path;
 ///
 /// The server needs `CAP_SETUID` and `CAP_SETGID` to start jobs as it and
 /// `CAP_KILL` to stop them (to cancel one, time it out, or shut down), must
-/// itself be in the group (or hold `CAP_DAC_OVERRIDE`) to read and remove
-/// what jobs write, and must own the scratch dir (or hold `CAP_CHOWN`, to
-/// take it over). Then:
+/// itself be in the group (its own or a supplementary one; `CAP_DAC_OVERRIDE`
+/// is no substitute: Linux clears a setgid bit set by a non-member, and the
+/// files the server makes for the job then aren't the job's group's), and
+/// must own the scratch dir (or hold `CAP_CHOWN`, to take it over). Then:
 ///
 /// - the job holds no capabilities, whatever the server holds (ambient ones
 ///   included, which `setuid` from a non-root user keeps): between `fork`
@@ -104,10 +105,11 @@ impl JobUser {
                 self.uid, self.gid
             ));
         }
-        if egid != self.gid && !groups()?.contains(&self.gid) && !has(CAP_DAC_OVERRIDE) {
+        if egid != self.gid && !groups()?.contains(&self.gid) {
             return Err(format!(
-                "JOB_USER is set, but the server is not in group {}: it must be, to read \
-                 and remove what jobs write (run it with that group, or as an extra one)",
+                "JOB_USER is set, but the server is not in group {}: it must be (its own group or \
+                 a supplementary one, even with CAP_DAC_OVERRIDE), so the work dirs it makes for \
+                 jobs keep their setgid bit and what either side writes there is the group's",
                 self.gid
             ));
         }
@@ -253,7 +255,6 @@ pub fn kill_group(pgid: u32, signal: libc::c_int) -> io::Result<()> {
     }
 }
 
-const CAP_DAC_OVERRIDE: u32 = 1;
 const CAP_KILL: u32 = 5;
 const CAP_SETGID: u32 = 6;
 const CAP_SETUID: u32 = 7;
