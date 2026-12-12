@@ -12,12 +12,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::process::Command;
-use tracing::Instrument as _;
 use tokio::sync::{Semaphore, mpsc, watch};
+use tracing::Instrument as _;
 
 use crate::config::{Config, JobMode, SECRET_ENV};
 use crate::fetch;
-use crate::job::{FileEntry, FileView, Input, JobState, JobView, Manifest, Output, StatusView, now};
+use crate::job::{
+    FileEntry, FileView, Input, JobState, JobView, Manifest, Output, StatusView, now,
+};
 use crate::store::{KeyRecord, S3Error, Store};
 use crate::worker::{self, Worker};
 
@@ -91,7 +93,13 @@ struct WorkerPool {
 
 impl WorkerPool {
     async fn take(&self) -> Worker {
-        let worker = self.idle_rx.lock().await.recv().await.expect("the pool holds a sender");
+        let worker = self
+            .idle_rx
+            .lock()
+            .await
+            .recv()
+            .await
+            .expect("the pool holds a sender");
         self.ready.fetch_sub(1, Ordering::SeqCst);
         worker
     }
@@ -104,7 +112,11 @@ impl WorkerPool {
     /// Start a worker for `slot`, retrying with backoff until one is ready.
     fn spawn(&self, slot: usize, first_delay: Duration) {
         let (tx, ready) = (self.idle_tx.clone(), self.ready.clone());
-        let (command, scratch, timeout) = (self.command.clone(), self.scratch.clone(), self.ready_timeout);
+        let (command, scratch, timeout) = (
+            self.command.clone(),
+            self.scratch.clone(),
+            self.ready_timeout,
+        );
         tokio::spawn(async move {
             let mut delay = first_delay;
             loop {
@@ -187,7 +199,10 @@ impl Engine {
             }
         });
         if let Some(pool) = &workers {
-            tracing::info!("worker mode: starting {} worker(s)", cfg.max_concurrent_jobs);
+            tracing::info!(
+                "worker mode: starting {} worker(s)",
+                cfg.max_concurrent_jobs
+            );
             for slot in 0..cfg.max_concurrent_jobs {
                 pool.spawn(slot, Duration::ZERO);
             }
@@ -203,7 +218,10 @@ impl Engine {
             seq: AtomicU64::new(0),
             shutting_down: AtomicBool::new(false),
         });
-        engine.recover().await.map_err(|e| format!("recovery: {e}"))?;
+        engine
+            .recover()
+            .await
+            .map_err(|e| format!("recovery: {e}"))?;
         tokio::spawn(engine.clone().janitor());
         Ok(engine)
     }
@@ -222,7 +240,9 @@ impl Engine {
         outputs: Vec<Output>,
         idempotency_key: Option<String>,
     ) -> Result<Submitted, EngineError> {
-        let size = serde_json::to_vec(&params).map(|v| v.len()).unwrap_or(usize::MAX);
+        let size = serde_json::to_vec(&params)
+            .map(|v| v.len())
+            .unwrap_or(usize::MAX);
         if size > self.cfg.max_params_bytes {
             return Err(EngineError::BadRequest(format!(
                 "params too large ({size} > {} bytes)",
@@ -248,7 +268,10 @@ impl Engine {
             fetch::validate(&input.name, &input.url, self.cfg.input_allow_private)
                 .map_err(|e| EngineError::BadRequest(format!("input {e}")))?;
             if !names.insert(input.name.as_str()) {
-                return Err(EngineError::BadRequest(format!("duplicate input name {:?}", input.name)));
+                return Err(EngineError::BadRequest(format!(
+                    "duplicate input name {:?}",
+                    input.name
+                )));
             }
         }
         let mut names = std::collections::HashSet::new();
@@ -256,25 +279,34 @@ impl Engine {
             fetch::validate(&output.name, &output.url, self.cfg.input_allow_private)
                 .map_err(|e| EngineError::BadRequest(format!("output {e}")))?;
             if !names.insert(output.name.as_str()) {
-                return Err(EngineError::BadRequest(format!("duplicate output name {:?}", output.name)));
+                return Err(EngineError::BadRequest(format!(
+                    "duplicate output name {:?}",
+                    output.name
+                )));
             }
         }
 
         let Some(key) = idempotency_key else {
             let view = self.create(tenant, params, inputs, outputs, None).await?;
-            return Ok(Submitted { view, replayed: false });
+            return Ok(Submitted {
+                view,
+                replayed: false,
+            });
         };
         if key.is_empty() || key.len() > 255 || key.chars().any(char::is_control) {
-            return Err(EngineError::BadRequest("Idempotency-Key must be 1-255 printable characters".into()));
+            return Err(EngineError::BadRequest(
+                "Idempotency-Key must be 1-255 printable characters".into(),
+            ));
         }
         let key_hash = sha256_hex(key.as_bytes());
         // Presigned URLs change on every resubmit, so only the names count.
         let fingerprint = {
             let ins: Vec<&str> = inputs.iter().map(|i| i.name.as_str()).collect();
             let outs: Vec<&str> = outputs.iter().map(|o| o.name.as_str()).collect();
-            let canonical =
-                serde_json::to_vec(&serde_json::json!({ "params": params, "inputs": ins, "outputs": outs }))
-                    .expect("json serializes");
+            let canonical = serde_json::to_vec(
+                &serde_json::json!({ "params": params, "inputs": ins, "outputs": outs }),
+            )
+            .expect("json serializes");
             sha256_hex(&canonical)
         };
 
@@ -287,16 +319,29 @@ impl Engine {
                             "Idempotency-Key was already used for a different request".into(),
                         ));
                     }
-                    return Ok(Submitted { view, replayed: true });
+                    return Ok(Submitted {
+                        view,
+                        replayed: true,
+                    });
                 }
                 Ok(_) | Err(EngineError::NotFound) => {} // failed or gone: start over
                 Err(e) => return Err(e),
             }
         }
-        let view = self.create(tenant, params, inputs, outputs, Some(key_hash.clone())).await?;
-        let record = KeyRecord { job_id: view.id.clone(), fingerprint };
-        self.store.put_key_record(tenant, &key_hash, &record).await?;
-        Ok(Submitted { view, replayed: false })
+        let view = self
+            .create(tenant, params, inputs, outputs, Some(key_hash.clone()))
+            .await?;
+        let record = KeyRecord {
+            job_id: view.id.clone(),
+            fingerprint,
+        };
+        self.store
+            .put_key_record(tenant, &key_hash, &record)
+            .await?;
+        Ok(Submitted {
+            view,
+            replayed: false,
+        })
     }
 
     async fn create(
@@ -350,13 +395,18 @@ impl Engine {
             running,
             queued: active.len() - running,
             max_queued: self.cfg.max_queued_jobs,
-            idle_workers: self.workers.as_ref().map(|p| p.ready.load(Ordering::SeqCst)),
+            idle_workers: self
+                .workers
+                .as_ref()
+                .map(|p| p.ready.load(Ordering::SeqCst)),
         }
     }
 
     /// Delete a finished job's objects and its idempotency-key mapping.
     async fn delete_job(&self, m: &Manifest) -> Result<(), S3Error> {
-        self.store.delete_prefix(&self.store.job_prefix(&m.tenant, &m.id)).await?;
+        self.store
+            .delete_prefix(&self.store.job_prefix(&m.tenant, &m.id))
+            .await?;
         if let Some(key) = &m.idempotency_key {
             self.store.drop_key_record(&m.tenant, key, &m.id).await?;
         }
@@ -365,7 +415,12 @@ impl Engine {
 
     /// Look up a job; if it is still in flight and `wait` > 0, long-poll until
     /// its state changes or `wait` elapses.
-    pub async fn get(&self, tenant: &str, id: &str, wait: Duration) -> Result<JobView, EngineError> {
+    pub async fn get(
+        &self,
+        tenant: &str,
+        id: &str,
+        wait: Duration,
+    ) -> Result<JobView, EngineError> {
         if let Some(mut rx) = self.subscribe(tenant, id) {
             if !wait.is_zero() && !rx.borrow().state.is_terminal() {
                 let _ = tokio::time::timeout(wait, rx.changed()).await;
@@ -373,11 +428,18 @@ impl Engine {
             let m = rx.borrow().clone();
             return self.view(&m, true).await;
         }
-        let m = self.store.get_manifest(tenant, id).await?.ok_or(EngineError::NotFound)?;
+        let m = self
+            .store
+            .get_manifest(tenant, id)
+            .await?
+            .ok_or(EngineError::NotFound)?;
         if m.is_expired(now()) {
             // Lazy expiry: never serve expired results even if the janitor hasn't run.
             let (store, prefix) = (self.store.clone(), self.store.job_prefix(tenant, id));
-            let key = m.idempotency_key.clone().map(|k| (m.tenant.clone(), k, m.id.clone()));
+            let key = m
+                .idempotency_key
+                .clone()
+                .map(|k| (m.tenant.clone(), k, m.id.clone()));
             tokio::spawn(async move {
                 let _ = store.delete_prefix(&prefix).await;
                 if let Some((tenant, key, id)) = key {
@@ -392,11 +454,17 @@ impl Engine {
     pub async fn list(&self, tenant: &str) -> Result<Vec<JobView>, EngineError> {
         let now = now();
         let mut out = Vec::new();
-        for obj in self.store.list(&format!("{}{tenant}/", self.store.jobs_root())).await? {
+        for obj in self
+            .store
+            .list(&format!("{}{tenant}/", self.store.jobs_root()))
+            .await?
+        {
             if !obj.key.ends_with("/manifest.json") {
                 continue;
             }
-            let Some(m) = self.store.get_manifest_by_key(&obj.key).await? else { continue };
+            let Some(m) = self.store.get_manifest_by_key(&obj.key).await? else {
+                continue;
+            };
             // Prefer the live in-memory state over the (possibly stale) persisted one.
             let m = match self.subscribe(tenant, &m.id) {
                 Some(rx) => rx.borrow().clone(),
@@ -434,12 +502,19 @@ impl Engine {
         }
         let pgids: Vec<u32> = {
             let active = self.active.lock().unwrap();
-            active.values().map(|a| a.pgid.load(Ordering::SeqCst)).filter(|p| *p != 0).collect()
+            active
+                .values()
+                .map(|a| a.pgid.load(Ordering::SeqCst))
+                .filter(|p| *p != 0)
+                .collect()
         };
         if pgids.is_empty() {
             return;
         }
-        tracing::info!("shutdown: stopping {} running job(s); they will be re-queued on restart", pgids.len());
+        tracing::info!(
+            "shutdown: stopping {} running job(s); they will be re-queued on restart",
+            pgids.len()
+        );
         for &p in &pgids {
             unsafe { libc::kill(-(p as i32), libc::SIGTERM) };
         }
@@ -453,7 +528,10 @@ impl Engine {
 
     fn subscribe(&self, tenant: &str, id: &str) -> Option<watch::Receiver<Manifest>> {
         let active = self.active.lock().unwrap();
-        active.get(id).filter(|a| a.tenant == tenant).map(|a| a.manifest.subscribe())
+        active
+            .get(id)
+            .filter(|a| a.tenant == tenant)
+            .map(|a| a.manifest.subscribe())
     }
 
     fn queue_position(&self, id: &str) -> Option<usize> {
@@ -478,7 +556,11 @@ impl Engine {
             progress: None,
             error: m.error.clone(),
             files: vec![],
-            delivered: if m.state == JobState::Succeeded { m.delivered.clone() } else { vec![] },
+            delivered: if m.state == JobState::Succeeded {
+                m.delivered.clone()
+            } else {
+                vec![]
+            },
             log_url: None,
             urls_expire_at: None,
         };
@@ -502,12 +584,21 @@ impl Engine {
             .min(m.expires_at.map_or(u64::MAX, |e| e.saturating_sub(now))) as u32;
         if m.state == JobState::Succeeded {
             for f in &m.files {
-                let url = self.store.presign_get(&self.store.file_key(&m.tenant, &m.id, &f.name), ttl);
-                v.files.push(FileView { name: f.name.clone(), size: f.size, url });
+                let url = self
+                    .store
+                    .presign_get(&self.store.file_key(&m.tenant, &m.id, &f.name), ttl);
+                v.files.push(FileView {
+                    name: f.name.clone(),
+                    size: f.size,
+                    url,
+                });
             }
         }
         if m.has_log {
-            v.log_url = Some(self.store.presign_get(&self.store.log_key(&m.tenant, &m.id), ttl));
+            v.log_url = Some(
+                self.store
+                    .presign_get(&self.store.log_key(&m.tenant, &m.id), ttl),
+            );
         }
         if !v.files.is_empty() || v.log_url.is_some() {
             v.urls_expire_at = Some(now + ttl as u64);
@@ -573,7 +664,12 @@ impl Engine {
         self.finish(&id, outcome).await;
     }
 
-    async fn execute(&self, id: &str, workdir: &Path, cancel: &mut watch::Receiver<bool>) -> Outcome {
+    async fn execute(
+        &self,
+        id: &str,
+        workdir: &Path,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Outcome {
         let m = self.snapshot(id);
         let out_dir = workdir.join("out");
         let in_dir = workdir.join("in");
@@ -585,9 +681,20 @@ impl Engine {
 
         let prepared = async {
             let _ = tokio::fs::remove_dir_all(workdir).await;
-            tokio::fs::create_dir_all(&out_dir).await.map_err(|e| format!("preparing scratch: {e}"))?;
-            tokio::fs::create_dir_all(&in_dir).await.map_err(|e| format!("preparing scratch: {e}"))?;
-            fetch::fetch_all(&self.http, &m.inputs, &in_dir, self.cfg.max_input_bytes, &progress_path).await
+            tokio::fs::create_dir_all(&out_dir)
+                .await
+                .map_err(|e| format!("preparing scratch: {e}"))?;
+            tokio::fs::create_dir_all(&in_dir)
+                .await
+                .map_err(|e| format!("preparing scratch: {e}"))?;
+            fetch::fetch_all(
+                &self.http,
+                &m.inputs,
+                &in_dir,
+                self.cfg.max_input_bytes,
+                &progress_path,
+            )
+            .await
         };
         tokio::select! {
             r = prepared => if let Err(e) = r { return Outcome::Failed(e) },
@@ -604,7 +711,9 @@ impl Engine {
             error_file: error_path,
             log: log_path.clone(),
         };
-        if let Err(e) = tokio::fs::write(&paths.params, serde_json::to_vec(&m.params).expect("json")).await {
+        if let Err(e) =
+            tokio::fs::write(&paths.params, serde_json::to_vec(&m.params).expect("json")).await
+        {
             return Outcome::Failed(format!("writing params: {e}"));
         }
         let ran = match &self.workers {
@@ -621,20 +730,37 @@ impl Engine {
         }
         let upload = async {
             let (mut files, mut delivered) = (Vec::new(), Vec::new());
-            for (path, name) in walk_files(&out_dir).await.map_err(|e| format!("listing results: {e}"))? {
+            for (path, name) in walk_files(&out_dir)
+                .await
+                .map_err(|e| format!("listing results: {e}"))?
+            {
                 if let Some(output) = m.outputs.iter().find(|o| o.name == name) {
                     let size = fetch::deliver(&self.http, &path, output).await?;
-                    tracing::info!("delivered {name} ({size} bytes) to {}", fetch::redact(&output.url));
+                    tracing::info!(
+                        "delivered {name} ({size} bytes) to {}",
+                        fetch::redact(&output.url)
+                    );
                     delivered.push(FileEntry { name, size });
                 } else {
                     let key = self.store.file_key(&m.tenant, &m.id, &name);
-                    let size = self.store.upload_file(&path, &key).await.map_err(|e| format!("uploading {name}: {e}"))?;
+                    let size = self
+                        .store
+                        .upload_file(&path, &key)
+                        .await
+                        .map_err(|e| format!("uploading {name}: {e}"))?;
                     tracing::info!("uploaded {name} ({size} bytes)");
                     files.push(FileEntry { name, size });
                 }
             }
-            if let Some(missing) = m.outputs.iter().find(|o| !delivered.iter().any(|d| d.name == o.name)) {
-                return Err(format!("the job did not produce its declared output {:?}", missing.name));
+            if let Some(missing) = m
+                .outputs
+                .iter()
+                .find(|o| !delivered.iter().any(|d| d.name == o.name))
+            {
+                return Err(format!(
+                    "the job did not produce its declared output {:?}",
+                    missing.name
+                ));
             }
             Ok::<_, String>((files, delivered))
         };
@@ -686,7 +812,8 @@ impl Engine {
             }
             cmd.spawn()
         })();
-        let mut child = spawned.map_err(|e| Outcome::Failed(format!("failed to start job: {e}")))?;
+        let mut child =
+            spawned.map_err(|e| Outcome::Failed(format!("failed to start job: {e}")))?;
         let pid = child.id().unwrap_or(0);
         let pgid = self.active.lock().unwrap()[id].pgid.clone();
         pgid.store(pid, Ordering::SeqCst);
@@ -711,7 +838,9 @@ impl Engine {
         match status {
             Ok(s) if s.success() => Ok(()),
             Ok(s) => {
-                let error = self.job_error(&p.error_file, None, &format!("job exited with {s}")).await;
+                let error = self
+                    .job_error(&p.error_file, None, &format!("job exited with {s}"))
+                    .await;
                 Err(self.with_log(id, &p.log, Outcome::Failed(error)).await)
             }
             Err(e) => Err(Outcome::Failed(format!("waiting for job: {e}"))),
@@ -796,7 +925,10 @@ impl Engine {
     }
 
     fn timed_out(&self) -> Outcome {
-        Outcome::Failed(format!("timed out after {}s", self.cfg.job_timeout.as_secs()))
+        Outcome::Failed(format!(
+            "timed out after {}s",
+            self.cfg.job_timeout.as_secs()
+        ))
     }
 
     /// The failure message: the job's own (reply, then `$JOB_ERROR_FILE`),
@@ -804,7 +936,9 @@ impl Engine {
     async fn job_error(&self, error_file: &Path, reply: Option<String>, fallback: &str) -> String {
         let own = match reply.filter(|e| !e.trim().is_empty()) {
             Some(e) => Some(e),
-            None => read_side_file(error_file).await.filter(|e| !e.trim().is_empty()),
+            None => read_side_file(error_file)
+                .await
+                .filter(|e| !e.trim().is_empty()),
         };
         match own {
             Some(msg) => format!("{} ({fallback})", msg.trim()),
@@ -825,7 +959,11 @@ impl Engine {
     /// Upload the job log (best effort) and record that it exists.
     async fn with_log(&self, id: &str, log_path: &Path, outcome: Outcome) -> Outcome {
         let m = self.snapshot(id);
-        match self.store.upload_file(log_path, &self.store.log_key(&m.tenant, id)).await {
+        match self
+            .store
+            .upload_file(log_path, &self.store.log_key(&m.tenant, id))
+            .await
+        {
             Ok(_) => {
                 let set = |m: &mut Manifest| m.has_log = true;
                 self.active.lock().unwrap()[id].manifest.send_modify(set);
@@ -842,10 +980,12 @@ impl Engine {
             if let Err(e) = self.delete_job(&m).await {
                 tracing::warn!("deleting cancelled job: {e} (janitor will retry)");
                 // Leave a terminal, already-expired manifest so the janitor cleans up.
-                let _ = self.update(id, |m| {
-                    m.state = JobState::Cancelled;
-                    m.expires_at = Some(now());
-                }).await;
+                let _ = self
+                    .update(id, |m| {
+                        m.state = JobState::Cancelled;
+                        m.expires_at = Some(now());
+                    })
+                    .await;
             }
             self.active.lock().unwrap().remove(id);
             return;
@@ -858,7 +998,13 @@ impl Engine {
             Outcome::Failed(e) => (JobState::Failed, Some(e), vec![]),
             Outcome::Cancelled | Outcome::Interrupted => unreachable!(),
         };
-        tracing::info!("{state:?}{}", error.as_deref().map(|e| format!(": {e}")).unwrap_or_default());
+        tracing::info!(
+            "{state:?}{}",
+            error
+                .as_deref()
+                .map(|e| format!(": {e}"))
+                .unwrap_or_default()
+        );
         let apply = move |m: &mut Manifest| {
             m.state = state;
             m.error = error;
@@ -903,7 +1049,10 @@ impl Engine {
                 tracing::warn!(job = %m.id, "giving up after {} interrupted attempts", m.attempts);
                 let t = now();
                 m.state = JobState::Failed;
-                m.error = Some(format!("interrupted {} times by server restarts", m.attempts));
+                m.error = Some(format!(
+                    "interrupted {} times by server restarts",
+                    m.attempts
+                ));
                 m.finished_at = Some(t);
                 m.expires_at = Some(t + self.cfg.result_ttl.as_secs());
                 self.store.put_manifest(&m).await?;
@@ -934,9 +1083,12 @@ impl Engine {
         let root = self.store.jobs_root();
         let mut jobs: HashMap<String, bool> = HashMap::new();
         for obj in self.store.list(&root).await? {
-            let Some(rest) = obj.key.strip_prefix(&root) else { continue };
+            let Some(rest) = obj.key.strip_prefix(&root) else {
+                continue;
+            };
             let mut parts = rest.splitn(3, '/');
-            let (Some(tenant), Some(id), Some(_)) = (parts.next(), parts.next(), parts.next()) else {
+            let (Some(tenant), Some(id), Some(_)) = (parts.next(), parts.next(), parts.next())
+            else {
                 continue;
             };
             let has_manifest = jobs.entry(format!("{tenant}/{id}")).or_default();
@@ -949,13 +1101,21 @@ impl Engine {
             if self.active.lock().unwrap().contains_key(id) {
                 continue;
             }
-            let manifest = if has_manifest { self.store.get_manifest(tenant, id).await? } else { None };
+            let manifest = if has_manifest {
+                self.store.get_manifest(tenant, id).await?
+            } else {
+                None
+            };
             match manifest {
                 Some(m) if !m.is_expired(now) => continue,
                 Some(m) => self.delete_job(&m).await?,
                 // Orphaned files (e.g. the lifecycle rule removed the manifest
                 // first) or an unreadable manifest.
-                None => self.store.delete_prefix(&self.store.job_prefix(tenant, id)).await?,
+                None => {
+                    self.store
+                        .delete_prefix(&self.store.job_prefix(tenant, id))
+                        .await?
+                }
             }
             deleted += 1;
         }
@@ -991,7 +1151,10 @@ async fn kill_tree(child: &mut tokio::process::Child) {
     let Some(pid) = child.id() else { return };
     let pgid = -(pid as i32);
     unsafe { libc::kill(pgid, libc::SIGTERM) };
-    if tokio::time::timeout(KILL_GRACE, child.wait()).await.is_err() {
+    if tokio::time::timeout(KILL_GRACE, child.wait())
+        .await
+        .is_err()
+    {
         unsafe { libc::kill(pgid, libc::SIGKILL) };
         let _ = child.wait().await;
     } else {

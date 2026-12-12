@@ -81,7 +81,9 @@ impl Client {
                 return Err(format!("{name} must be an http(s) URL"));
             }
             if url.path() != "/" || url.query().is_some() {
-                return Err(format!("{name} must be just scheme://host[:port], got {raw:?}"));
+                return Err(format!(
+                    "{name} must be just scheme://host[:port], got {raw:?}"
+                ));
             }
             Ok(url)
         };
@@ -102,9 +104,15 @@ impl Client {
     pub async fn put_bytes(&self, key: &str, body: Vec<u8>, content_type: &str) -> Result<()> {
         let hash = hex(digest::digest(&digest::SHA256, &body).as_ref());
         let len = body.len() as u64;
-        self.send(Method::PUT, key, &[], &hash, Some((reqwest::Body::from(body), len, content_type)))
-            .await
-            .map(drop)
+        self.send(
+            Method::PUT,
+            key,
+            &[],
+            &hash,
+            Some((reqwest::Body::from(body), len, content_type)),
+        )
+        .await
+        .map(drop)
     }
 
     /// Stream a file into `key`; returns its size. At most [`MAX_PUT_BYTES`].
@@ -112,17 +120,31 @@ impl Client {
         let file = tokio::fs::File::open(path).await?;
         let len = file.metadata().await?.len();
         if len > MAX_PUT_BYTES {
-            return Err(Error::Protocol(format!("{} is larger than a single PUT allows (5 GiB)", path.display())));
+            return Err(Error::Protocol(format!(
+                "{} is larger than a single PUT allows (5 GiB)",
+                path.display()
+            )));
         }
-        self.send(Method::PUT, key, &[], UNSIGNED_PAYLOAD, Some((reqwest::Body::from(file), len, content_type)))
-            .await?;
+        self.send(
+            Method::PUT,
+            key,
+            &[],
+            UNSIGNED_PAYLOAD,
+            Some((reqwest::Body::from(file), len, content_type)),
+        )
+        .await?;
         Ok(len)
     }
 
     /// The object's bytes, or `None` if there is no such object.
     pub async fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
         match self.send(Method::GET, key, &[], EMPTY_SHA256, None).await {
-            Ok(resp) => Ok(Some(resp.bytes().await.map_err(|e| Error::Transport(e.to_string()))?.to_vec())),
+            Ok(resp) => Ok(Some(
+                resp.bytes()
+                    .await
+                    .map_err(|e| Error::Transport(e.to_string()))?
+                    .to_vec(),
+            )),
             Err(Error::Status(StatusCode::NOT_FOUND, _)) => Ok(None),
             Err(e) => Err(e),
         }
@@ -130,7 +152,10 @@ impl Client {
 
     /// Delete `key`; deleting a missing object is not an error.
     pub async fn delete(&self, key: &str) -> Result<()> {
-        match self.send(Method::DELETE, key, &[], EMPTY_SHA256, None).await {
+        match self
+            .send(Method::DELETE, key, &[], EMPTY_SHA256, None)
+            .await
+        {
             Ok(_) | Err(Error::Status(StatusCode::NOT_FOUND, _)) => Ok(()),
             Err(e) => Err(e),
         }
@@ -141,12 +166,20 @@ impl Client {
         let mut out = Vec::new();
         let mut token: Option<String> = None;
         loop {
-            let mut query = vec![("list-type", "2".to_string()), ("prefix", prefix.to_string())];
+            let mut query = vec![
+                ("list-type", "2".to_string()),
+                ("prefix", prefix.to_string()),
+            ];
             if let Some(t) = &token {
                 query.push(("continuation-token", t.clone()));
             }
-            let resp = self.send(Method::GET, "", &query, EMPTY_SHA256, None).await?;
-            let xml = resp.text().await.map_err(|e| Error::Transport(e.to_string()))?;
+            let resp = self
+                .send(Method::GET, "", &query, EMPTY_SHA256, None)
+                .await?;
+            let xml = resp
+                .text()
+                .await
+                .map_err(|e| Error::Transport(e.to_string()))?;
             let page = parse_list(&xml)?;
             out.extend(page.objects);
             match page.next {
@@ -158,13 +191,20 @@ impl Client {
 
     /// Fails unless the bucket exists and the credentials can list it.
     pub async fn check_bucket(&self) -> Result<()> {
-        let query = [("list-type", "2".to_string()), ("max-keys", "1".to_string())];
-        self.send(Method::GET, "", &query, EMPTY_SHA256, None).await.map(drop)
+        let query = [
+            ("list-type", "2".to_string()),
+            ("max-keys", "1".to_string()),
+        ];
+        self.send(Method::GET, "", &query, EMPTY_SHA256, None)
+            .await
+            .map(drop)
     }
 
     /// Create the bucket (in the endpoint's default region).
     pub async fn create_bucket(&self) -> Result<()> {
-        self.send(Method::PUT, "", &[], EMPTY_SHA256, None).await.map(drop)
+        self.send(Method::PUT, "", &[], EMPTY_SHA256, None)
+            .await
+            .map(drop)
     }
 
     /// A URL that lets anyone `GET` `key` for `expires_secs` (max 7 days),
@@ -173,13 +213,31 @@ impl Client {
         let now = AmzTime::now();
         let host = host_header(&self.public_endpoint);
         let path = self.path(key);
-        let creds = Credentials { access_key: &self.access_key, secret_key: &self.secret_key, region: &self.region };
-        let query = presign_query(&creds, &now, &host, &path, expires_secs.clamp(1, 7 * 24 * 3600));
-        format!("{}{}?{query}", self.public_endpoint.as_str().trim_end_matches('/'), path)
+        let creds = Credentials {
+            access_key: &self.access_key,
+            secret_key: &self.secret_key,
+            region: &self.region,
+        };
+        let query = presign_query(
+            &creds,
+            &now,
+            &host,
+            &path,
+            expires_secs.clamp(1, 7 * 24 * 3600),
+        );
+        format!(
+            "{}{}?{query}",
+            self.public_endpoint.as_str().trim_end_matches('/'),
+            path
+        )
     }
 
     fn path(&self, key: &str) -> String {
-        if key.is_empty() { format!("/{}", self.bucket) } else { format!("/{}/{}", self.bucket, uri_encode(key, false)) }
+        if key.is_empty() {
+            format!("/{}", self.bucket)
+        } else {
+            format!("/{}/{}", self.bucket, uri_encode(key, false))
+        }
     }
 
     async fn send(
@@ -201,21 +259,39 @@ impl Client {
         if let Some((_, _, content_type)) = &body {
             headers.push(("content-type".to_string(), content_type.to_string()));
         }
-        let creds = Credentials { access_key: &self.access_key, secret_key: &self.secret_key, region: &self.region };
-        let authorization = authorization(&creds, &now, method.as_str(), &path, &canonical_query, &headers, payload_hash);
+        let creds = Credentials {
+            access_key: &self.access_key,
+            secret_key: &self.secret_key,
+            region: &self.region,
+        };
+        let authorization = authorization(
+            &creds,
+            &now,
+            method.as_str(),
+            &path,
+            &canonical_query,
+            &headers,
+            payload_hash,
+        );
 
         let mut url = format!("{}{path}", self.endpoint.as_str().trim_end_matches('/'));
         if !canonical_query.is_empty() {
             url = format!("{url}?{canonical_query}");
         }
-        let mut req = self.http.request(method, url).header("authorization", authorization);
+        let mut req = self
+            .http
+            .request(method, url)
+            .header("authorization", authorization);
         for (name, value) in headers.iter().filter(|(n, _)| n != "host") {
             req = req.header(name, value);
         }
         if let Some((body, len, _)) = body {
             req = req.header("content-length", len).body(body);
         }
-        let resp = req.send().await.map_err(|e| Error::Transport(e.without_url().to_string()))?;
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| Error::Transport(e.without_url().to_string()))?;
         let status = resp.status();
         if status.is_success() {
             return Ok(resp);
@@ -247,7 +323,10 @@ struct AmzTime {
 
 impl AmzTime {
     fn now() -> Self {
-        let secs = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let secs = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         Self::at(secs)
     }
 
@@ -255,7 +334,12 @@ impl AmzTime {
         let (days, rem) = (unix / 86_400, unix % 86_400);
         let (y, m, d) = civil_from_days(days as i64);
         let date = format!("{y:04}{m:02}{d:02}");
-        let stamp = format!("{date}T{:02}{:02}{:02}Z", rem / 3600, rem / 60 % 60, rem % 60);
+        let stamp = format!(
+            "{date}T{:02}{:02}{:02}Z",
+            rem / 3600,
+            rem / 60 % 60,
+            rem % 60
+        );
         AmzTime { stamp, date }
     }
 }
@@ -287,7 +371,9 @@ fn uri_encode(s: &str, encode_slash: bool) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
             b'/' if !encode_slash => out.push('/'),
             _ => out.push_str(&format!("%{b:02X}")),
         }
@@ -297,9 +383,15 @@ fn uri_encode(s: &str, encode_slash: bool) -> String {
 
 /// Query parameters encoded and sorted, as both the URL and the signature use them.
 fn canonical_query<'a>(params: impl Iterator<Item = (&'a str, &'a str)>) -> String {
-    let mut pairs: Vec<(String, String)> = params.map(|(k, v)| (uri_encode(k, true), uri_encode(v, true))).collect();
+    let mut pairs: Vec<(String, String)> = params
+        .map(|(k, v)| (uri_encode(k, true), uri_encode(v, true)))
+        .collect();
     pairs.sort();
-    pairs.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("&")
+    pairs
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&")
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -307,7 +399,9 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn hmac_sha256(key: &[u8], data: &str) -> Vec<u8> {
-    hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), data.as_bytes()).as_ref().to_vec()
+    hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), data.as_bytes())
+        .as_ref()
+        .to_vec()
 }
 
 fn scope(creds: &Credentials<'_>, time: &AmzTime) -> String {
@@ -342,10 +436,18 @@ fn authorization(
 ) -> String {
     let mut headers: Vec<&(String, String)> = headers.iter().collect();
     headers.sort();
-    let canonical_headers: String = headers.iter().map(|(n, v)| format!("{n}:{}\n", v.trim())).collect();
-    let signed_headers = headers.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(";");
-    let canonical_request =
-        format!("{method}\n{path}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}");
+    let canonical_headers: String = headers
+        .iter()
+        .map(|(n, v)| format!("{n}:{}\n", v.trim()))
+        .collect();
+    let signed_headers = headers
+        .iter()
+        .map(|(n, _)| n.as_str())
+        .collect::<Vec<_>>()
+        .join(";");
+    let canonical_request = format!(
+        "{method}\n{path}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+    );
     format!(
         "AWS4-HMAC-SHA256 Credential={}/{},SignedHeaders={signed_headers},Signature={}",
         creds.access_key,
@@ -355,7 +457,13 @@ fn authorization(
 }
 
 /// The query string of a presigned GET (signature last).
-fn presign_query(creds: &Credentials<'_>, time: &AmzTime, host: &str, path: &str, expires: u32) -> String {
+fn presign_query(
+    creds: &Credentials<'_>,
+    time: &AmzTime,
+    host: &str,
+    path: &str,
+    expires: u32,
+) -> String {
     let credential = format!("{}/{}", creds.access_key, scope(creds, time));
     let expires = expires.to_string();
     let query = canonical_query(
@@ -368,8 +476,12 @@ fn presign_query(creds: &Credentials<'_>, time: &AmzTime, host: &str, path: &str
         ]
         .into_iter(),
     );
-    let canonical_request = format!("GET\n{path}\n{query}\nhost:{host}\n\nhost\n{UNSIGNED_PAYLOAD}");
-    format!("{query}&X-Amz-Signature={}", signature(creds, time, &canonical_request))
+    let canonical_request =
+        format!("GET\n{path}\n{query}\nhost:{host}\n\nhost\n{UNSIGNED_PAYLOAD}");
+    format!(
+        "{query}&X-Amz-Signature={}",
+        signature(creds, time, &canonical_request)
+    )
 }
 
 struct ListPage {
@@ -384,15 +496,21 @@ fn parse_list(xml: &str) -> Result<ListPage> {
     let mut rest = xml;
     while let Some(start) = rest.find("<Contents>") {
         let after = &rest[start..];
-        let end = after.find("</Contents>").ok_or_else(|| Error::Protocol("unterminated <Contents>".into()))?;
+        let end = after
+            .find("</Contents>")
+            .ok_or_else(|| Error::Protocol("unterminated <Contents>".into()))?;
         let entry = &after[..end];
-        let key = tag(entry, "Key").ok_or_else(|| Error::Protocol("<Contents> without <Key>".into()))?;
+        let key =
+            tag(entry, "Key").ok_or_else(|| Error::Protocol("<Contents> without <Key>".into()))?;
         objects.push(Object { key });
         rest = &after[end..];
     }
     let truncated = tag(xml, "IsTruncated").as_deref() == Some("true");
     let next = if truncated {
-        Some(tag(xml, "NextContinuationToken").ok_or_else(|| Error::Protocol("truncated listing without a token".into()))?)
+        Some(
+            tag(xml, "NextContinuationToken")
+                .ok_or_else(|| Error::Protocol("truncated listing without a token".into()))?,
+        )
     } else {
         None
     };
@@ -432,7 +550,10 @@ mod tests {
     #[test]
     fn dates() {
         let t = example_time();
-        assert_eq!((t.stamp.as_str(), t.date.as_str()), ("20130524T000000Z", "20130524"));
+        assert_eq!(
+            (t.stamp.as_str(), t.date.as_str()),
+            ("20130524T000000Z", "20130524")
+        );
         assert_eq!(AmzTime::at(951_782_400).date, "20000229");
         assert_eq!(AmzTime::at(0).stamp, "19700101T000000Z");
     }
@@ -440,12 +561,23 @@ mod tests {
     #[test]
     fn signs_a_get_like_the_aws_example() {
         let headers = vec![
-            ("host".to_string(), "examplebucket.s3.amazonaws.com".to_string()),
+            (
+                "host".to_string(),
+                "examplebucket.s3.amazonaws.com".to_string(),
+            ),
             ("range".to_string(), "bytes=0-9".to_string()),
             ("x-amz-content-sha256".to_string(), EMPTY_SHA256.to_string()),
             ("x-amz-date".to_string(), "20130524T000000Z".to_string()),
         ];
-        let auth = authorization(&CREDS, &example_time(), "GET", "/test.txt", "", &headers, EMPTY_SHA256);
+        let auth = authorization(
+            &CREDS,
+            &example_time(),
+            "GET",
+            "/test.txt",
+            "",
+            &headers,
+            EMPTY_SHA256,
+        );
         assert_eq!(
             auth,
             "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,\
@@ -456,17 +588,32 @@ mod tests {
 
     #[test]
     fn presigns_like_the_aws_example() {
-        let query = presign_query(&CREDS, &example_time(), "examplebucket.s3.amazonaws.com", "/test.txt", 86_400);
-        assert!(query.ends_with(
-            "&X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404"
-        ), "{query}");
+        let query = presign_query(
+            &CREDS,
+            &example_time(),
+            "examplebucket.s3.amazonaws.com",
+            "/test.txt",
+            86_400,
+        );
+        assert!(
+            query.ends_with(
+                "&X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404"
+            ),
+            "{query}"
+        );
     }
 
     #[test]
     fn encodes_like_sigv4() {
-        assert_eq!(uri_encode("jobs/a b/c+d~e.f", false), "jobs/a%20b/c%2Bd~e.f");
+        assert_eq!(
+            uri_encode("jobs/a b/c+d~e.f", false),
+            "jobs/a%20b/c%2Bd~e.f"
+        );
         assert_eq!(uri_encode("a/b", true), "a%2Fb");
-        assert_eq!(canonical_query([("prefix", "jobs/x/"), ("list-type", "2")].into_iter()), "list-type=2&prefix=jobs%2Fx%2F");
+        assert_eq!(
+            canonical_query([("prefix", "jobs/x/"), ("list-type", "2")].into_iter()),
+            "list-type=2&prefix=jobs%2Fx%2F"
+        );
     }
 
     #[test]
@@ -479,7 +626,9 @@ mod tests {
         let keys: Vec<_> = page.objects.iter().map(|o| o.key.as_str()).collect();
         assert_eq!(keys, ["jobs/a&b/manifest.json", "jobs/c"]);
         assert_eq!(page.next.as_deref(), Some("tok/1="));
-        let last = parse_list("<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>").unwrap();
+        let last =
+            parse_list("<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>")
+                .unwrap();
         assert!(last.objects.is_empty() && last.next.is_none());
     }
 }

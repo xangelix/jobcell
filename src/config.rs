@@ -4,7 +4,6 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
-
 #[derive(Clone)]
 pub struct Config {
     /// This instance's name. It prefixes every object key and job id, so
@@ -83,14 +82,25 @@ fn flag(name: &str, default: bool) -> Result<bool, String> {
 fn instance_name(raw: &str) -> Result<String, String> {
     let ok = !raw.is_empty()
         && raw.len() <= 32
-        && raw.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-    if ok { Ok(raw.to_string()) } else { Err(format!("invalid INSTANCE_ID {raw:?} (use [A-Za-z0-9_-], max 32)")) }
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if ok {
+        Ok(raw.to_string())
+    } else {
+        Err(format!(
+            "invalid INSTANCE_ID {raw:?} (use [A-Za-z0-9_-], max 32)"
+        ))
+    }
 }
 
 fn num<T: std::str::FromStr>(name: &str, default: T) -> Result<T, String> {
     match var(name) {
         None => Ok(default),
-        Some(v) => v.trim().parse().map_err(|_| format!("invalid number in {name}: {v:?}")),
+        Some(v) => v
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid number in {name}: {v:?}")),
     }
 }
 
@@ -104,19 +114,29 @@ pub fn hash_key(key: &str) -> [u8; 32] {
 /// are restricted to a safe charset and must NOT be secret.
 fn parse_api_keys(raw: &str) -> Result<HashMap<[u8; 32], String>, String> {
     let mut map = HashMap::new();
-    for entry in raw.split([',', '\n']).map(str::trim).filter(|e| !e.is_empty()) {
+    for entry in raw
+        .split([',', '\n'])
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+    {
         let (tenant, key) = entry
             .split_once(':')
             .ok_or_else(|| format!("API_KEYS entry must be tenant:key, got {entry:?}"))?;
         let (tenant, key) = (tenant.trim(), key.trim());
         if tenant.is_empty()
             || tenant.len() > 64
-            || !tenant.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            || !tenant
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         {
-            return Err(format!("invalid tenant name {tenant:?} (use [A-Za-z0-9_-], max 64)"));
+            return Err(format!(
+                "invalid tenant name {tenant:?} (use [A-Za-z0-9_-], max 64)"
+            ));
         }
         if key.len() < 16 {
-            return Err(format!("API key for tenant {tenant:?} is shorter than 16 chars"));
+            return Err(format!(
+                "API key for tenant {tenant:?} is shorter than 16 chars"
+            ));
         }
         if map.insert(hash_key(key), tenant.to_string()).is_some() {
             return Err(format!("duplicate API key (tenant {tenant:?})"));
@@ -144,12 +164,16 @@ impl Config {
             s3_access_key: req("S3_ACCESS_KEY")?,
             s3_secret_key: req("S3_SECRET_KEY")?,
 
-            scratch_dir: var("SCRATCH_DIR").unwrap_or_else(|| "/scratch".into()).into(),
+            scratch_dir: var("SCRATCH_DIR")
+                .unwrap_or_else(|| "/scratch".into())
+                .into(),
             job_command: req("JOB_COMMAND")?.into(),
             job_mode: match var("JOB_MODE").as_deref().map(str::trim) {
                 None | Some("oneshot") => JobMode::Oneshot,
                 Some("worker") => JobMode::Worker,
-                Some(other) => return Err(format!("JOB_MODE must be oneshot or worker, got {other:?}")),
+                Some(other) => {
+                    return Err(format!("JOB_MODE must be oneshot or worker, got {other:?}"));
+                }
             },
             worker_ready_timeout: Duration::from_secs(num("WORKER_READY_TIMEOUT_SECS", 1800)?),
             max_concurrent_jobs: num("MAX_CONCURRENT_JOBS", 2)?.max(1),
@@ -166,7 +190,6 @@ impl Config {
             presign_ttl: Duration::from_secs(num("PRESIGN_TTL_SECS", 3600)?),
             janitor_interval: Duration::from_secs(num("JANITOR_INTERVAL_SECS", 900)?.max(10)),
             max_wait: Duration::from_secs(num("MAX_WAIT_SECS", 60)?),
-
         };
         if cfg.presign_ttl.as_secs() > 7 * 24 * 3600 {
             return Err("PRESIGN_TTL_SECS cannot exceed 7 days (SigV4 limit)".into());

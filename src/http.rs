@@ -147,8 +147,13 @@ async fn submit(req: HttpRequest, body: Bytes) -> HttpResponse {
         Some(Err(_)) => return err(StatusCode::BAD_REQUEST, "Idempotency-Key must be ASCII"),
     };
     let eng = engine().clone();
-    let submitted =
-        tri!(on_engine(async move { eng.submit(&tenant, parsed.params, parsed.inputs, parsed.outputs, key).await }).await);
+    let submitted = tri!(
+        on_engine(async move {
+            eng.submit(&tenant, parsed.params, parsed.inputs, parsed.outputs, key)
+                .await
+        })
+        .await
+    );
     if submitted.replayed {
         let mut r = HttpResponse::Ok().json(&submitted.view);
         r.headers_mut().insert(
@@ -200,7 +205,9 @@ pub async fn serve(listen: &str) -> std::io::Result<()> {
     let body_limit = cfg.max_params_bytes + 4096 + cfg.max_inputs * 2 * 8192;
     web::HttpServer::new(async move |_| {
         web::App::new()
-            .with_config(web::WebAppConfig::default().set_value(web::types::PayloadConfig::new(body_limit)))
+            .with_config(
+                web::WebAppConfig::default().set_value(web::types::PayloadConfig::new(body_limit)),
+            )
             .service(web::resource("/healthz").route(web::get().to(async || "ok")))
             .service(web::resource("/status").route(web::get().to(status)))
             .service(

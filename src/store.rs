@@ -49,7 +49,10 @@ impl Store {
             &cfg.s3_access_key,
             &cfg.s3_secret_key,
         )?;
-        Ok(Store { s3: Arc::new(s3), instance: cfg.instance.clone() })
+        Ok(Store {
+            s3: Arc::new(s3),
+            instance: cfg.instance.clone(),
+        })
     }
 
     /// `jobs/{instance}/`: every job this instance owns.
@@ -86,15 +89,20 @@ impl Store {
 
     pub async fn put_manifest(&self, m: &Manifest) -> Result<()> {
         let body = serde_json::to_vec(m).expect("manifest serializes");
-        self.s3.put_bytes(&self.manifest_key(&m.tenant, &m.id), body, JSON).await
+        self.s3
+            .put_bytes(&self.manifest_key(&m.tenant, &m.id), body, JSON)
+            .await
     }
 
     pub async fn get_manifest(&self, tenant: &str, id: &str) -> Result<Option<Manifest>> {
-        self.get_manifest_by_key(&self.manifest_key(tenant, id)).await
+        self.get_manifest_by_key(&self.manifest_key(tenant, id))
+            .await
     }
 
     pub async fn get_manifest_by_key(&self, key: &str) -> Result<Option<Manifest>> {
-        let Some(bytes) = self.s3.get(key).await? else { return Ok(None) };
+        let Some(bytes) = self.s3.get(key).await? else {
+            return Ok(None);
+        };
         match serde_json::from_slice(&bytes) {
             Ok(m) => Ok(Some(m)),
             Err(e) => {
@@ -109,9 +117,16 @@ impl Store {
         Ok(bytes.and_then(|b| serde_json::from_slice(&b).ok()))
     }
 
-    pub async fn put_key_record(&self, tenant: &str, key_hash: &str, record: &KeyRecord) -> Result<()> {
+    pub async fn put_key_record(
+        &self,
+        tenant: &str,
+        key_hash: &str,
+        record: &KeyRecord,
+    ) -> Result<()> {
         let body = serde_json::to_vec(record).expect("key record serializes");
-        self.s3.put_bytes(&self.key_record_key(tenant, key_hash), body, JSON).await
+        self.s3
+            .put_bytes(&self.key_record_key(tenant, key_hash), body, JSON)
+            .await
     }
 
     /// Drop a key's mapping if it still points at `job_id` (a newer job may
@@ -120,7 +135,9 @@ impl Store {
         if let Some(record) = self.get_key_record(tenant, key_hash).await?
             && record.job_id == job_id
         {
-            self.s3.delete(&self.key_record_key(tenant, key_hash)).await?;
+            self.s3
+                .delete(&self.key_record_key(tenant, key_hash))
+                .await?;
         }
         Ok(())
     }
@@ -132,7 +149,12 @@ impl Store {
     /// Delete everything under a prefix. Deletes the manifest LAST so a partially
     /// deleted job still has a manifest and is retried by the next janitor sweep.
     pub async fn delete_prefix(&self, prefix: &str) -> Result<()> {
-        let mut keys: Vec<String> = self.list(prefix).await?.into_iter().map(|o| o.key).collect();
+        let mut keys: Vec<String> = self
+            .list(prefix)
+            .await?
+            .into_iter()
+            .map(|o| o.key)
+            .collect();
         keys.sort_by_key(|k| k.ends_with("/manifest.json"));
         for key in keys {
             self.s3.delete(&key).await?;

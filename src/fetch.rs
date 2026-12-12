@@ -50,9 +50,13 @@ pub fn validate(name: &str, url: &str, allow_private: bool) -> Result<(), String
     let name_ok = !name.is_empty()
         && name.len() <= 128
         && !name.starts_with('.')
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
     if !name_ok {
-        return Err(format!("name {name:?} must match [A-Za-z0-9._-]{{1,128}} and not start with '.'"));
+        return Err(format!(
+            "name {name:?} must match [A-Za-z0-9._-]{{1,128}} and not start with '.'"
+        ));
     }
     let url = Url::parse(url).map_err(|e| format!("{name}: invalid URL: {e}"))?;
     if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
@@ -70,7 +74,12 @@ pub fn redact(url: &str) -> String {
     match Url::parse(url) {
         Ok(u) => {
             let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
-            format!("{}://{}{port}{}", u.scheme(), u.host_str().unwrap_or("?"), u.path())
+            format!(
+                "{}://{}{port}{}",
+                u.scheme(),
+                u.host_str().unwrap_or("?"),
+                u.path()
+            )
         }
         Err(_) => "<invalid url>".into(),
     }
@@ -85,7 +94,9 @@ pub async fn fetch_all(
     limit: u64,
     progress: &Path,
 ) -> Result<(), String> {
-    tokio::fs::create_dir_all(dir).await.map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    tokio::fs::create_dir_all(dir)
+        .await
+        .map_err(|e| format!("creating {}: {e}", dir.display()))?;
     let mut total = 0u64;
     for (i, input) in inputs.iter().enumerate() {
         let label = format!("fetching input {}/{} ({})", i + 1, inputs.len(), input.name);
@@ -93,7 +104,17 @@ pub async fn fetch_all(
         let mut attempt = 0;
         let got = loop {
             attempt += 1;
-            match fetch_one(client, input, &dir.join(&input.name), limit, total, progress, &label).await {
+            match fetch_one(
+                client,
+                input,
+                &dir.join(&input.name),
+                limit,
+                total,
+                progress,
+                &label,
+            )
+            .await
+            {
                 Ok(n) => break n,
                 Err(Failure::Permanent(e)) => return Err(e),
                 Err(Failure::Transient(e)) if attempt >= ATTEMPTS => return Err(e),
@@ -104,20 +125,34 @@ pub async fn fetch_all(
             }
         };
         total += got;
-        tracing::info!("fetched input {} ({got} bytes) from {}", input.name, redact(&input.url));
+        tracing::info!(
+            "fetched input {} ({got} bytes) from {}",
+            input.name,
+            redact(&input.url)
+        );
     }
     Ok(())
 }
 
 /// Upload a finished output to its URL: one `PUT`, at most 5 GiB, retried on
 /// network errors, `5xx` and `429`. Returns the size.
-pub async fn deliver(client: &reqwest::Client, path: &Path, output: &Output) -> Result<u64, String> {
+pub async fn deliver(
+    client: &reqwest::Client,
+    path: &Path,
+    output: &Output,
+) -> Result<u64, String> {
     let what = format!("output {} ({})", output.name, redact(&output.url));
     let mut attempt = 0;
     loop {
         attempt += 1;
-        let file = tokio::fs::File::open(path).await.map_err(|e| format!("{what}: {e}"))?;
-        let len = file.metadata().await.map_err(|e| format!("{what}: {e}"))?.len();
+        let file = tokio::fs::File::open(path)
+            .await
+            .map_err(|e| format!("{what}: {e}"))?;
+        let len = file
+            .metadata()
+            .await
+            .map_err(|e| format!("{what}: {e}"))?
+            .len();
         if len > crate::s3::MAX_PUT_BYTES {
             return Err(format!("{what} is larger than a single PUT allows (5 GiB)"));
         }
@@ -168,20 +203,29 @@ async fn fetch_one(
         .send()
         .await
         // `without_url`: reqwest's errors embed the full URL, signature and all.
-        .map_err(|e| Failure::Transient(format!("fetching {what}: {}", error_chain(&e.without_url()))))?;
+        .map_err(|e| {
+            Failure::Transient(format!(
+                "fetching {what}: {}",
+                error_chain(&e.without_url())
+            ))
+        })?;
     let status = resp.status();
     if !status.is_success() {
         let msg = format!("fetching {what}: HTTP {status}");
-        return Err(if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
-            Failure::Transient(msg)
-        } else {
-            Failure::Permanent(msg)
-        });
+        return Err(
+            if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
+                Failure::Transient(msg)
+            } else {
+                Failure::Permanent(msg)
+            },
+        );
     }
     let length = resp.content_length();
     let over = |n: u64| limit > 0 && already + n > limit;
     if length.is_some_and(over) {
-        return Err(Failure::Permanent(format!("{what} is larger than MAX_INPUT_BYTES ({limit})")));
+        return Err(Failure::Permanent(format!(
+            "{what} is larger than MAX_INPUT_BYTES ({limit})"
+        )));
     }
 
     let io = |e: std::io::Error| Failure::Transient(format!("writing {what}: {e}"));
@@ -191,16 +235,25 @@ async fn fetch_one(
     let mut reported = Instant::now();
     loop {
         let chunk = match tokio::time::timeout(IDLE_TIMEOUT, stream.next()).await {
-            Err(_) => return Err(Failure::Transient(format!("fetching {what}: stalled for {IDLE_TIMEOUT:?}"))),
+            Err(_) => {
+                return Err(Failure::Transient(format!(
+                    "fetching {what}: stalled for {IDLE_TIMEOUT:?}"
+                )));
+            }
             Ok(None) => break,
             Ok(Some(Err(e))) => {
-                return Err(Failure::Transient(format!("fetching {what}: {}", error_chain(&e.without_url()))));
+                return Err(Failure::Transient(format!(
+                    "fetching {what}: {}",
+                    error_chain(&e.without_url())
+                )));
             }
             Ok(Some(Ok(chunk))) => chunk,
         };
         got += chunk.len() as u64;
         if over(got) {
-            return Err(Failure::Permanent(format!("{what} is larger than MAX_INPUT_BYTES ({limit})")));
+            return Err(Failure::Permanent(format!(
+                "{what} is larger than MAX_INPUT_BYTES ({limit})"
+            )));
         }
         file.write_all(&chunk).await.map_err(io)?;
         if reported.elapsed() >= Duration::from_secs(1) {
@@ -211,7 +264,10 @@ async fn fetch_one(
     }
     file.flush().await.map_err(io)?;
     if length.is_some_and(|l| l != got) {
-        return Err(Failure::Transient(format!("fetching {what}: got {got} of {} bytes", length.unwrap_or(0))));
+        return Err(Failure::Transient(format!(
+            "fetching {what}: got {got} of {} bytes",
+            length.unwrap_or(0)
+        )));
     }
     Ok(got)
 }
@@ -317,8 +373,18 @@ mod tests {
             assert!(is_public(ip.parse().unwrap()), "{ip}");
         }
         for ip in [
-            "127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1",
-            "0.0.0.0", "::1", "fd00::1", "fe80::1", "::ffff:127.0.0.1", "::ffff:10.0.0.1",
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
         ] {
             assert!(!is_public(ip.parse().unwrap()), "{ip}");
         }
@@ -326,7 +392,14 @@ mod tests {
 
     #[test]
     fn input_validation() {
-        assert!(validate("audio.flac", "https://example.com/a?X-Amz-Signature=s", false).is_ok());
+        assert!(
+            validate(
+                "audio.flac",
+                "https://example.com/a?X-Amz-Signature=s",
+                false
+            )
+            .is_ok()
+        );
         assert!(validate("../x", "https://example.com/a", false).is_err());
         assert!(validate(".hidden", "https://example.com/a", false).is_err());
         assert!(validate("a", "file:///etc/passwd", false).is_err());
@@ -340,6 +413,9 @@ mod tests {
             redact("https://user:pw@r2.example.com/bucket/key.flac?X-Amz-Signature=secret"),
             "https://r2.example.com/bucket/key.flac"
         );
-        assert_eq!(redact("http://127.0.0.1:9000/b/k?sig=1"), "http://127.0.0.1:9000/b/k");
+        assert_eq!(
+            redact("http://127.0.0.1:9000/b/k?sig=1"),
+            "http://127.0.0.1:9000/b/k"
+        );
     }
 }

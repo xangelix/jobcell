@@ -32,7 +32,6 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 use crate::config::SECRET_ENV;
 
-
 /// Where a worker's log lines go while it runs a job.
 type LogSink = Arc<Mutex<Option<File>>>;
 
@@ -77,7 +76,12 @@ pub enum Reply {
 
 impl Worker {
     /// Start a worker and wait until it reports ready (or `timeout`).
-    pub async fn start(command: &Path, scratch: &Path, slot: usize, timeout: Duration) -> Result<Worker, String> {
+    pub async fn start(
+        command: &Path,
+        scratch: &Path,
+        slot: usize,
+        timeout: Duration,
+    ) -> Result<Worker, String> {
         let mut cmd = Command::new(command);
         cmd.current_dir(scratch)
             .env("JOB_WORKER_SLOT", slot.to_string())
@@ -90,13 +94,21 @@ impl Worker {
         for k in SECRET_ENV {
             cmd.env_remove(k);
         }
-        let mut child = cmd.spawn().map_err(|e| format!("starting {}: {e}", command.display()))?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("starting {}: {e}", command.display()))?;
         let stdin = child.stdin.take().expect("piped");
         let stdout = BufReader::new(child.stdout.take().expect("piped")).lines();
         let stderr = BufReader::new(child.stderr.take().expect("piped")).lines();
         let log: LogSink = Arc::new(Mutex::new(None));
         tokio::spawn(forward(stderr, slot, log.clone()));
-        let mut worker = Worker { slot, child, stdin, stdout, log };
+        let mut worker = Worker {
+            slot,
+            child,
+            stdin,
+            stdout,
+            log,
+        };
 
         let ready = async {
             loop {
@@ -115,7 +127,10 @@ impl Worker {
             Ok(Err(e)) => Err(format!("worker {slot} exited before it was ready: {e}")),
             Err(_) => {
                 worker.kill().await;
-                Err(format!("worker {slot} was not ready within {}s", timeout.as_secs()))
+                Err(format!(
+                    "worker {slot} was not ready within {}s",
+                    timeout.as_secs()
+                ))
             }
         }
     }
@@ -126,12 +141,19 @@ impl Worker {
 
     /// Send a job; its log lines go to `log_path` until [`Worker::finish`].
     pub async fn send(&mut self, request: &Request<'_>, log_path: &Path) -> Result<(), String> {
-        let file = File::create(log_path).map_err(|e| format!("creating {}: {e}", log_path.display()))?;
+        let file =
+            File::create(log_path).map_err(|e| format!("creating {}: {e}", log_path.display()))?;
         *self.log.lock().unwrap() = Some(file);
         let mut line = serde_json::to_vec(request).expect("request serializes");
         line.push(b'\n');
-        self.stdin.write_all(&line).await.map_err(|e| format!("sending the job to worker {}: {e}", self.slot))?;
-        self.stdin.flush().await.map_err(|e| format!("sending the job to worker {}: {e}", self.slot))
+        self.stdin
+            .write_all(&line)
+            .await
+            .map_err(|e| format!("sending the job to worker {}: {e}", self.slot))?;
+        self.stdin
+            .flush()
+            .await
+            .map_err(|e| format!("sending the job to worker {}: {e}", self.slot))
     }
 
     /// Wait for the outcome of the job just sent.
@@ -139,7 +161,11 @@ impl Worker {
         loop {
             match self.next_message().await {
                 Some(Message { ok: Some(true), .. }) => return Reply::Ok,
-                Some(Message { ok: Some(false), error, .. }) => return Reply::Failed(error),
+                Some(Message {
+                    ok: Some(false),
+                    error,
+                    ..
+                }) => return Reply::Failed(error),
                 Some(_) => continue,
                 None => return Reply::Died(self.exit_reason().await),
             }
@@ -158,7 +184,10 @@ impl Worker {
         if let Some(pid) = self.child.id() {
             let pgid = -(pid as i32);
             unsafe { libc::kill(pgid, libc::SIGTERM) };
-            if tokio::time::timeout(Duration::from_secs(10), self.child.wait()).await.is_err() {
+            if tokio::time::timeout(Duration::from_secs(10), self.child.wait())
+                .await
+                .is_err()
+            {
                 unsafe { libc::kill(pgid, libc::SIGKILL) };
                 let _ = self.child.wait().await;
             } else {
@@ -196,7 +225,11 @@ impl Worker {
     }
 }
 
-async fn forward(mut lines: Lines<BufReader<tokio::process::ChildStderr>>, slot: usize, log: LogSink) {
+async fn forward(
+    mut lines: Lines<BufReader<tokio::process::ChildStderr>>,
+    slot: usize,
+    log: LogSink,
+) {
     while let Ok(Some(line)) = lines.next_line().await {
         write_log(&log, slot, &line);
     }

@@ -34,7 +34,9 @@ fn env(name: &str) -> Result<String, String> {
 fn num(params: &serde_json::Value, key: &str, default: u64) -> Result<u64, String> {
     match params.get(key) {
         None | Some(serde_json::Value::Null) => Ok(default),
-        Some(v) => v.as_u64().ok_or_else(|| format!("param {key:?} must be a non-negative integer, got {v}")),
+        Some(v) => v
+            .as_u64()
+            .ok_or_else(|| format!("param {key:?} must be a non-negative integer, got {v}")),
     }
 }
 
@@ -56,7 +58,9 @@ impl Job {
         Ok(Job {
             id: env("JOB_ID")?,
             tenant: env("JOB_TENANT")?,
-            attempt: env("JOB_ATTEMPT")?.parse().map_err(|_| "JOB_ATTEMPT is not a number")?,
+            attempt: env("JOB_ATTEMPT")?
+                .parse()
+                .map_err(|_| "JOB_ATTEMPT is not a number")?,
             params: env("JOB_PARAMS")?.into(),
             input_dir: env("JOB_INPUT_DIR")?.into(),
             output_dir: env("JOB_OUTPUT_DIR")?.into(),
@@ -75,23 +79,36 @@ fn run(job: &Job) -> Result<(), String> {
     let id = &job.id;
     let out_dir = &job.output_dir;
     let raw = std::fs::read(&job.params).map_err(|e| format!("reading params: {e}"))?;
-    let params: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| format!("params: {e}"))?;
+    let params: serde_json::Value =
+        serde_json::from_slice(&raw).map_err(|e| format!("params: {e}"))?;
 
     say!("job {id} (tenant {}, attempt {})", job.tenant, job.attempt);
     say!("params: {params}");
 
     {
         let dir = &job.input_dir;
-        let mut inputs: Vec<_> =
-            std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?.flatten().collect();
+        let mut inputs: Vec<_> = std::fs::read_dir(dir)
+            .map_err(|e| format!("{}: {e}", dir.display()))?
+            .flatten()
+            .collect();
         inputs.sort_by_key(|e| e.file_name());
         for entry in inputs {
-            let bytes = std::fs::read(entry.path()).map_err(|e| format!("{}: {e}", entry.path().display()))?;
-            say!("input {:?}: {} bytes, sha256 {}", entry.file_name(), bytes.len(), hex::encode(digest(&SHA256, &bytes)));
+            let bytes = std::fs::read(entry.path())
+                .map_err(|e| format!("{}: {e}", entry.path().display()))?;
+            say!(
+                "input {:?}: {} bytes, sha256 {}",
+                entry.file_name(),
+                bytes.len(),
+                hex::encode(digest(&SHA256, &bytes))
+            );
         }
     }
 
-    if params.get("fail").and_then(|v| v.as_bool().or(v.as_u64().map(|n| n != 0))) == Some(true) {
+    if params
+        .get("fail")
+        .and_then(|v| v.as_bool().or(v.as_u64().map(|n| n != 0)))
+        == Some(true)
+    {
         return Err("failing on purpose".into());
     }
     let size_mb = num(&params, "size_mb", 64)?;
@@ -100,7 +117,11 @@ fn run(job: &Job) -> Result<(), String> {
 
     say!("simulating work for {sleep}s");
     for s in 0..sleep {
-        progress(&job.progress, &format!("working ({s}/{sleep}s)"), s as f64 / sleep as f64);
+        progress(
+            &job.progress,
+            &format!("working ({s}/{sleep}s)"),
+            s as f64 / sleep as f64,
+        );
         std::thread::sleep(Duration::from_secs(1));
     }
 
@@ -109,7 +130,8 @@ fn run(job: &Job) -> Result<(), String> {
     for i in 1..=files {
         let name = format!("result-{i}.bin");
         say!("writing {name} ({size_mb} MiB)");
-        let file = std::fs::File::create(out_dir.join(&name)).map_err(|e| format!("{name}: {e}"))?;
+        let file =
+            std::fs::File::create(out_dir.join(&name)).map_err(|e| format!("{name}: {e}"))?;
         let mut w = BufWriter::new(file);
         let mut hasher = Context::new(&SHA256);
         let mut state = 0x9E37_79B9_7F4A_7C15u64 ^ i ^ (id.len() as u64);
@@ -123,7 +145,10 @@ fn run(job: &Job) -> Result<(), String> {
             hasher.update(&chunk);
             w.write_all(&chunk).map_err(|e| format!("{name}: {e}"))?;
         }
-        w.into_inner().map_err(|e| format!("{name}: {e}"))?.sync_all().map_err(|e| format!("{name}: {e}"))?;
+        w.into_inner()
+            .map_err(|e| format!("{name}: {e}"))?
+            .sync_all()
+            .map_err(|e| format!("{name}: {e}"))?;
         say!("{}  ./{name}", hex::encode(hasher.finish()));
     }
     say!("done");
@@ -142,7 +167,10 @@ fn progress(path: &std::path::Path, message: &str, fraction: f64) {
 /// Worker mode: say ready, then one job per stdin line, one reply per job.
 fn worker() -> ExitCode {
     use std::io::BufRead;
-    say!("worker {} starting", std::env::var("JOB_WORKER_SLOT").unwrap_or_default());
+    say!(
+        "worker {} starting",
+        std::env::var("JOB_WORKER_SLOT").unwrap_or_default()
+    );
     // Expensive setup (loading a model, say) would go here, once.
     println!("{}", serde_json::json!({ "ready": true }));
     for line in std::io::stdin().lock().lines() {
