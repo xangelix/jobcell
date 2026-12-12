@@ -323,7 +323,7 @@ const MAX_LINKS: usize = 40;
 const MAX_LOOKUPS: usize = 4096;
 
 /// Resolve `path` the way the kernel does, one component at a time from `/`
-/// (or the current directory): `.` is skipped, `..` goes to the parent of
+/// (a relative path after the current directory's components): `.` is skipped, `..` goes to the parent of
 /// the directory reached so far (which has no links left in it, so that is
 /// the physical parent), and a link splices its target in front of what is
 /// left (from `/` if absolute, else from the link's own directory). Returns
@@ -345,13 +345,22 @@ fn lookups(
     fn parts(p: &Path) -> VecDeque<Component<'_>> {
         p.components().collect()
     }
-    let mut dir = if path.is_absolute() {
-        PathBuf::from("/")
+    // A relative path is resolved from `/` too, with the current
+    // directory's components first, so the directories above the current
+    // one are looked up (and checked) as well.
+    let path = if path.is_absolute() {
+        path.to_path_buf()
     } else {
-        std::env::current_dir().map_err(|e| e.to_string())?
+        let cwd = std::env::current_dir()
+            .map_err(|e| format!("the current directory, to resolve a relative path: {e}"))?;
+        if !cwd.is_absolute() {
+            return Err("the current directory is not reachable from /".into());
+        }
+        cwd.join(path)
     };
+    let mut dir = PathBuf::from("/");
     // Owned, so link targets can be spliced in.
-    let mut left: VecDeque<std::ffi::OsString> = parts(path)
+    let mut left: VecDeque<std::ffi::OsString> = parts(&path)
         .into_iter()
         .filter(|c| !matches!(c, Component::RootDir | Component::Prefix(_)))
         .map(|c| c.as_os_str().to_os_string())
@@ -726,6 +735,74 @@ mod tests {
         let file = std::fs::File::open(real.join("key")).unwrap();
         let looped = check_private_file(&file, &t.0.join("loop-a/key"), job);
         assert!(looped.is_err(), "a loop: {looped:?}");
+    }
+
+    /// V4-1 (the review's R18): a relative key path is resolved from `/`, the
+    /// current directory's components first, so the directories above the
+    /// current one are checked too: a job that can write in one could move
+    /// the whole tree aside and plant its own key. The cwd is the whole
+    /// process's, so the check runs in a child test process started there.
+    #[test]
+    fn a_relative_key_path_has_the_current_directory_s_ancestors_checked() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        const INNER: &str = "JOBCELL_TEST_RELATIVE_KEY_AS";
+        if let Ok(ids) = std::env::var(INNER) {
+            // In the child, whose cwd is `open/app`.
+            let (uid, gid) = ids.split_once(':').unwrap();
+            let job = JobUser {
+                uid: uid.parse().unwrap(),
+                gid: gid.parse().unwrap(),
+            };
+            let key = Path::new("keys/key");
+            let got = check_private_file(&std::fs::File::open(key).unwrap(), key, job);
+            eprintln!("V4-1: relative keys/key: {got:?}");
+            assert!(
+                got.is_err(),
+                "the relative path skipped the cwd's ancestors"
+            );
+            return;
+        }
+        let chmod = |p: &Path, mode: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        let t = crate::testutil::TempDir::new();
+        chmod(&t.0, 0o755);
+        let open = t.0.join("open");
+        let app = open.join("app");
+        std::fs::create_dir_all(app.join("keys")).unwrap();
+        for (d, mode) in [(&open, 0o777), (&app, 0o755), (&app.join("keys"), 0o755)] {
+            chmod(d, mode);
+        }
+        let key = app.join("keys/key");
+        std::fs::write(&key, "k").unwrap();
+        chmod(&key, 0o400);
+        let m = std::fs::metadata(&key).unwrap();
+        let job = JobUser {
+            uid: m.uid() + 1,
+            gid: m.gid() + 1,
+        };
+        let absolute = check_private_file(&std::fs::File::open(&key).unwrap(), &key, job);
+        assert!(absolute.is_err(), "the absolute path: {absolute:?}");
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "isolation::tests::a_relative_key_path_has_the_current_directory_s_ancestors_checked",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(INNER, format!("{}:{}", job.uid, job.gid))
+            .current_dir(&app)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&child.stderr);
+        eprintln!(
+            "{}",
+            err.lines()
+                .filter(|l| l.starts_with("V4-1"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        assert!(child.status.success(), "the child check failed:\n{err}");
     }
 
     #[test]
