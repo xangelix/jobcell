@@ -759,3 +759,82 @@ async fn h2_job_user_jobs_can_be_stopped() {
     );
     assert!(shut_down, "the shutdown did not stop the job");
 }
+
+/// V2-1, with a real job user: a key file that a POSIX ACL lets the job user
+/// read (it really can), or that sits in a directory the job group can write
+/// (the job user really can swap it), is refused; a key only the server can
+/// read, in a directory only it can write, is accepted. Ignored by default;
+/// run like `h2_jobs_run_as_job_user`.
+#[test]
+#[ignore = "needs CAP_SETUID, CAP_SETGID and a second user: see h2_jobs_run_as_job_user"]
+fn v2_1_key_file_checks_hold_for_a_real_job_user() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+    let user = JobUser::parse(&std::env::var("JOBCELL_TEST_JOB_USER").unwrap()).unwrap();
+    let as_job = |sh: &str| {
+        std::process::Command::new("/bin/sh")
+            .args(["-c", sh])
+            .uid(user.uid)
+            .gid(user.gid)
+            .output()
+            .unwrap()
+    };
+    let chmod = |p: &std::path::Path, mode: u32| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    let dir = TempDir::new();
+    std::os::unix::fs::chown(&dir.0, None, Some(user.gid)).unwrap();
+    chmod(&dir.0, 0o750);
+    let key = dir.0.join("callback.key");
+    std::fs::write(&key, "jcfix-key-file-0123456789abcdef0123456789").unwrap();
+    chmod(&key, 0o400);
+    let path = key.to_str().unwrap().to_string();
+    let read = || crate::config::read_key_file("CALLBACK_KEY_FILE", &path, Some(user)).map(drop);
+    let readable = || as_job(&format!("cat {path}")).status.success();
+
+    assert!(!readable(), "the job user reads the clean key");
+    assert!(read().is_ok(), "the clean key: {:?}", read());
+
+    let acl = std::process::Command::new("setfacl")
+        .args(["-m", &format!("u:{}:r", user.uid), &path])
+        .status()
+        .unwrap();
+    assert!(acl.success());
+    let (acl_read, acl_check) = (readable(), read());
+    let _ = std::process::Command::new("setfacl")
+        .args(["-b", &path])
+        .status();
+
+    chmod(&dir.0, 0o770);
+    let swap = as_job(&format!(
+        "echo forged > {path}.new && mv -f {path}.new {path} && echo swapped"
+    ));
+    let swapped = String::from_utf8_lossy(&swap.stdout).contains("swapped");
+    // The swapped file is the job user's now: put the server's back.
+    std::fs::remove_file(&key).unwrap();
+    std::fs::write(&key, "jcfix-key-file-0123456789abcdef0123456789").unwrap();
+    chmod(&key, 0o400);
+    let dir_check = read();
+    chmod(&dir.0, 0o750);
+    eprintln!(
+        "V2-1: ACL u:{}:r: the job user reads it {acl_read}, check {acl_check:?}; \
+         group-writable dir: the job user swapped the key {swapped}, check {dir_check:?}",
+        user.uid
+    );
+    assert!(
+        acl_read,
+        "the ACL should really let the job user read the key"
+    );
+    assert!(
+        acl_check.is_err(),
+        "a key the job user can read through an ACL was accepted"
+    );
+    assert!(
+        swapped,
+        "the job user should really be able to swap the key"
+    );
+    assert!(
+        dir_check.is_err(),
+        "a key in a directory the job user can write was accepted"
+    );
+}

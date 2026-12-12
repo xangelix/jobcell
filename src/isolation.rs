@@ -258,27 +258,155 @@ const CAP_KILL: u32 = 5;
 const CAP_SETGID: u32 = 6;
 const CAP_SETUID: u32 = 7;
 
-/// Whether `user` could read a file with this owner, group and mode (it has
-/// no supplementary groups). Its owner could, whatever the mode: an owner can
-/// change it.
-pub fn readable_by(meta: &std::fs::Metadata, user: JobUser) -> bool {
+/// Check that `user` can't get at the open file `file` (at `path`), a key
+/// only the server may read: neither read it (its owner, group or mode bits,
+/// or a POSIX ACL) nor swap it before the next start (write in a directory on
+/// its path, as the path is given or once its links are resolved). The ACLs
+/// are read from the file and the directories themselves, and anything that
+/// can't be read is refused.
+pub fn check_private_file(file: &std::fs::File, path: &Path, user: JobUser) -> Result<(), String> {
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::MetadataExt;
-    let mode = meta.mode();
-    meta.uid() == user.uid || (meta.gid() == user.gid && mode & 0o040 != 0) || mode & 0o004 != 0
-}
-
-/// Check that `user` can't read the open file `file` (at `path`): a key only
-/// the server may read.
-pub fn check_private_file(file: &std::fs::File, _path: &Path, user: JobUser) -> Result<(), String> {
+    let JobUser { uid, gid } = user;
     let meta = file.metadata().map_err(|e| e.to_string())?;
-    if readable_by(&meta, user) {
+    let acl = access_acl(|name, buf, len| {
+        // SAFETY: an open descriptor, a valid C string, and a buffer of `len` bytes.
+        unsafe { libc::fgetxattr(file.as_raw_fd(), name, buf, len) }
+    })?;
+    if grants(&meta, acl.as_deref(), user, ACL_READ)? {
         return Err(format!(
-            "JOB_USER {}:{} could read it; make it the server's only (owned by the server's \
-             user, mode 0400)",
-            user.uid, user.gid
+            "JOB_USER {uid}:{gid} could read it (its owner, group or mode bits, or a POSIX ACL); \
+             make it the server's only: owned by the server's user, mode 0400, no ACL"
+        ));
+    }
+    let absolute = std::env::current_dir()
+        .map_err(|e| e.to_string())?
+        .join(path);
+    let canonical = std::fs::canonicalize(path).map_err(|e| e.to_string())?;
+    for (dir, entry) in steps(&absolute).into_iter().chain(steps(&canonical)) {
+        let shown = dir.display();
+        let dir_meta = std::fs::metadata(&dir).map_err(|e| format!("{shown}: {e}"))?;
+        let c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes())
+            .map_err(|_| format!("{shown}: a NUL in the path"))?;
+        let dir_acl = access_acl(|name, buf, len| {
+            // SAFETY: a valid C string, and a buffer of `len` bytes.
+            unsafe { libc::getxattr(c.as_ptr(), name, buf, len) }
+        })
+        .map_err(|e| format!("{shown}: {e}"))?;
+        if !grants(&dir_meta, dir_acl.as_deref(), user, ACL_WRITE)? {
+            continue;
+        }
+        // In a sticky directory (like /tmp) only an entry's owner (or the
+        // directory's) can rename or remove it.
+        let sticky = dir_meta.mode() & 0o1000 != 0;
+        let entry_owner = std::fs::symlink_metadata(dir.join(&entry))
+            .map_err(|e| format!("{shown}: {e}"))?
+            .uid();
+        if sticky && dir_meta.uid() != uid && entry_owner != uid {
+            continue;
+        }
+        return Err(format!(
+            "JOB_USER {uid}:{gid} can write in the directory {shown}, so a job could swap the key \
+             before the next start; keep it where only the server (or root) can write"
         ));
     }
     Ok(())
+}
+
+/// Each directory on `path` with the entry in it the path goes through:
+/// `/a/b/key` is (`/a/b`, `key`), (`/a`, `b`), (`/`, `a`).
+fn steps(path: &Path) -> Vec<(std::path::PathBuf, std::ffi::OsString)> {
+    let mut out = Vec::new();
+    let mut at = path;
+    while let (Some(parent), Some(name)) = (at.parent(), at.file_name()) {
+        out.push((parent.to_path_buf(), name.to_os_string()));
+        at = parent;
+    }
+    out
+}
+
+/// POSIX ACL entry tags and permission bits (`linux/posix_acl_xattr.h`).
+const ACL_USER: u16 = 0x02;
+const ACL_GROUP_OBJ: u16 = 0x04;
+const ACL_GROUP: u16 = 0x08;
+const ACL_MASK: u16 = 0x10;
+const ACL_OTHER: u16 = 0x20;
+const ACL_READ: u16 = 4;
+const ACL_WRITE: u16 = 2;
+
+/// The `system.posix_acl_access` xattr, through `get(name, buf, len)` (an
+/// `fgetxattr` or `getxattr`): `None` if there is none (or the file system
+/// has no ACLs, so none can grant anything); any other failure is an error.
+fn access_acl(
+    get: impl Fn(*const libc::c_char, *mut libc::c_void, usize) -> libc::ssize_t,
+) -> Result<Option<Vec<u8>>, String> {
+    let name = c"system.posix_acl_access".as_ptr();
+    let size = get(name, std::ptr::null_mut(), 0);
+    if size < 0 {
+        let e = io::Error::last_os_error();
+        return match e.raw_os_error() {
+            Some(libc::ENODATA) | Some(libc::EOPNOTSUPP) => Ok(None),
+            _ => Err(format!("reading its POSIX ACL: {e}")),
+        };
+    }
+    let mut buf = vec![0u8; size as usize];
+    let got = get(name, buf.as_mut_ptr().cast(), buf.len());
+    if got < 0 {
+        return Err(format!(
+            "reading its POSIX ACL: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    buf.truncate(got as usize);
+    Ok(Some(buf))
+}
+
+/// Whether `user` (whose only group is its gid) gets `want` on a file with
+/// this owner, group and mode, and this access ACL, if any. Leans to yes: the
+/// owner always does (it can change the mode or the ACL), and a group class
+/// that matches either way counts. An ACL that doesn't parse is an error.
+fn grants(
+    meta: &std::fs::Metadata,
+    acl: Option<&[u8]>,
+    user: JobUser,
+    want: u16,
+) -> Result<bool, String> {
+    use std::os::unix::fs::MetadataExt;
+    if meta.uid() == user.uid {
+        return Ok(true);
+    }
+    let mode = meta.mode() as u16;
+    let Some(raw) = acl else {
+        let group = meta.gid() == user.gid && (mode >> 3) & want != 0;
+        return Ok(group || mode & want != 0);
+    };
+    let bad = || "a POSIX ACL it can't parse".to_string();
+    let body = raw.strip_prefix(&2u32.to_le_bytes()[..]).ok_or_else(bad)?;
+    let (chunks, rest) = body.as_chunks::<8>();
+    if !rest.is_empty() {
+        return Err(bad());
+    }
+    let entries: Vec<(u16, u16, u32)> = chunks
+        .iter()
+        .map(|e| {
+            (
+                u16::from_le_bytes([e[0], e[1]]),
+                u16::from_le_bytes([e[2], e[3]]),
+                u32::from_le_bytes([e[4], e[5], e[6], e[7]]),
+            )
+        })
+        .collect();
+    let mask = entries.iter().find(|e| e.0 == ACL_MASK).map(|e| e.1);
+    Ok(entries.iter().any(|&(tag, perm, id)| {
+        let masked = mask.map_or(perm, |m| perm & m);
+        match tag {
+            ACL_USER => id == user.uid && masked & want != 0,
+            ACL_GROUP_OBJ => meta.gid() == user.gid && masked & want != 0,
+            ACL_GROUP => id == user.gid && masked & want != 0,
+            ACL_OTHER => perm & want != 0,
+            _ => false,
+        }
+    }))
 }
 
 /// This process's effective capabilities (`CapEff` in `/proc/self/status`).
@@ -430,8 +558,150 @@ mod tests {
         assert!(job_user_setting(Some("Server")).is_err());
     }
 
+    /// A POSIX access ACL, as the `system.posix_acl_access` xattr holds it:
+    /// (tag, perms, id) entries in the kernel's order.
+    fn set_acl(path: &Path, entries: &[(u16, u16, u32)]) -> bool {
+        let mut raw = 2u32.to_le_bytes().to_vec();
+        for &(tag, perm, id) in entries {
+            raw.extend(tag.to_le_bytes());
+            raw.extend(perm.to_le_bytes());
+            raw.extend(id.to_le_bytes());
+        }
+        let p = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: valid C strings and a live buffer of the given length.
+        let rc = unsafe {
+            libc::setxattr(
+                p.as_ptr(),
+                c"system.posix_acl_access".as_ptr(),
+                raw.as_ptr().cast(),
+                raw.len(),
+                0,
+            )
+        };
+        rc == 0
+    }
+
+    /// V2-1: a key file is refused when a POSIX ACL lets the job user (or its
+    /// group) read it, which its mode bits don't show, and when a directory on
+    /// its path lets the job user or group write (it could swap the key before
+    /// a restart). A sticky directory, like /tmp, is safe for entries the job
+    /// user doesn't own.
     #[test]
-    fn a_file_is_readable_by_its_owner_its_group_or_anyone() {
+    fn a_key_file_is_refused_if_an_acl_or_a_directory_lets_the_job_user_in() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        const USER_OBJ: u16 = 0x01;
+        const USER: u16 = 0x02;
+        const GROUP_OBJ: u16 = 0x04;
+        const GROUP: u16 = 0x08;
+        const MASK: u16 = 0x10;
+        const OTHER: u16 = 0x20;
+        let chmod = |p: &Path, mode: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        let dir = crate::testutil::TempDir::new();
+        chmod(&dir.0, 0o755);
+        let key = dir.0.join("callback.key");
+        std::fs::write(&key, "k").unwrap();
+        chmod(&key, 0o400);
+        let m = std::fs::metadata(&key).unwrap();
+        let (me, my_group) = (m.uid(), m.gid());
+        let job = JobUser {
+            uid: me + 1,
+            gid: my_group + 1,
+        };
+        let check = |user: JobUser| {
+            let file = std::fs::File::open(&key).unwrap();
+            check_private_file(&file, &key, user)
+        };
+        assert!(check(job).is_ok(), "{:?}", check(job));
+
+        // ACLs (skipped where the file system has none).
+        if set_acl(
+            &key,
+            &[
+                (USER_OBJ, 4, 0),
+                (USER, 4, job.uid),
+                (GROUP_OBJ, 0, 0),
+                (MASK, 4, 0),
+                (OTHER, 0, 0),
+            ],
+        ) {
+            assert!(check(job).is_err(), "an ACL entry for the job's uid");
+            set_acl(
+                &key,
+                &[
+                    (USER_OBJ, 4, 0),
+                    (GROUP_OBJ, 0, 0),
+                    (GROUP, 4, job.gid),
+                    (MASK, 4, 0),
+                    (OTHER, 0, 0),
+                ],
+            );
+            assert!(check(job).is_err(), "an ACL entry for the job's gid");
+            set_acl(
+                &key,
+                &[
+                    (USER_OBJ, 4, 0),
+                    (USER, 4, job.uid),
+                    (GROUP_OBJ, 0, 0),
+                    (MASK, 0, 0),
+                    (OTHER, 0, 0),
+                ],
+            );
+            assert!(check(job).is_ok(), "masked out: {:?}", check(job));
+            set_acl(
+                &key,
+                &[
+                    (USER_OBJ, 4, 0),
+                    (USER, 4, job.uid + 1),
+                    (GROUP_OBJ, 0, 0),
+                    (MASK, 4, 0),
+                    (OTHER, 0, 0),
+                ],
+            );
+            assert!(check(job).is_ok(), "another user's entry: {:?}", check(job));
+            set_acl(
+                &dir.0,
+                &[
+                    (USER_OBJ, 7, 0),
+                    (USER, 7, job.uid),
+                    (GROUP_OBJ, 5, 0),
+                    (MASK, 7, 0),
+                    (OTHER, 5, 0),
+                ],
+            );
+            assert!(
+                check(job).is_err(),
+                "an ACL on the directory lets the job's uid write"
+            );
+            set_acl(
+                &dir.0,
+                &[(USER_OBJ, 7, 0), (GROUP_OBJ, 5, 0), (OTHER, 5, 0)],
+            );
+        } else {
+            eprintln!("ACL cases skipped: no POSIX ACLs here");
+        }
+        chmod(&key, 0o400);
+        chmod(&dir.0, 0o755);
+        assert!(check(job).is_ok(), "{:?}", check(job));
+
+        // A directory on the path the job user's group, or anyone, can write.
+        let in_my_group = JobUser {
+            uid: me + 1,
+            gid: my_group,
+        };
+        chmod(&dir.0, 0o775);
+        assert!(check(in_my_group).is_err(), "group-writable directory");
+        chmod(&dir.0, 0o757);
+        assert!(check(job).is_err(), "world-writable directory");
+        // Sticky: the job user can't swap an entry it doesn't own.
+        chmod(&dir.0, 0o1777);
+        assert!(check(job).is_ok(), "sticky: {:?}", check(job));
+        chmod(&dir.0, 0o755);
+    }
+
+    #[test]
+    fn without_an_acl_the_owner_group_and_mode_bits_decide() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let dir = crate::testutil::TempDir::new();
         let path = dir.0.join("key");
@@ -454,12 +724,12 @@ mod tests {
             uid: me,
             gid: my_group + 1,
         };
-        assert!(!readable_by(&meta(0o400), other));
-        assert!(!readable_by(&meta(0o400), in_my_group));
-        assert!(readable_by(&meta(0o440), in_my_group));
-        assert!(!readable_by(&meta(0o440), other));
-        assert!(readable_by(&meta(0o404), other));
-        assert!(readable_by(&meta(0o000), owner));
+        assert!(!grants(&meta(0o400), None, other, ACL_READ).unwrap());
+        assert!(!grants(&meta(0o400), None, in_my_group, ACL_READ).unwrap());
+        assert!(grants(&meta(0o440), None, in_my_group, ACL_READ).unwrap());
+        assert!(!grants(&meta(0o440), None, other, ACL_READ).unwrap());
+        assert!(grants(&meta(0o404), None, other, ACL_READ).unwrap());
+        assert!(grants(&meta(0o000), None, owner, ACL_READ).unwrap());
     }
 
     #[test]
