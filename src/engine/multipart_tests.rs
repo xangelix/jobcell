@@ -1174,7 +1174,8 @@ async fn a_finished_job_s_manifest_keeps_only_its_outputs_names() {
             .submit(TENANT, sub, Some(format!("key-{parts}")))
             .await
     };
-    let names = serde_json::json!([{"name": "big.bin"}, {"name": "small.txt"}]);
+    let names =
+        serde_json::json!([{"name": "big.bin", "url": ""}, {"name": "small.txt", "url": ""}]);
 
     // Succeeded.
     let ok = submit(3, outputs(3)).await.unwrap().view;
@@ -1232,7 +1233,7 @@ fn a_job_given_up_at_recovery_drops_its_output_urls() {
         assert_eq!(m["state"], "failed", "{m}");
         assert_eq!(
             m["outputs"],
-            serde_json::json!([{"name": "big.bin"}]),
+            serde_json::json!([{"name": "big.bin", "url": ""}]),
             "{m}"
         );
         assert!(!m.to_string().contains(SIG));
@@ -1654,4 +1655,70 @@ async fn r3_a_trickling_store_does_not_keep_the_slot_past_the_deadline() {
         caller.aborted().len() == 1
     })
     .await;
+}
+
+#[path = "main_job_types.rs"]
+mod main_types;
+
+/// Review finding 6: a jobcell rolled back to `main` couldn't parse this
+/// branch's manifests (`main`'s `Output.url` is a `String`; a multipart
+/// output, and every output of a finished job, had none), took them for
+/// corrupt, and its janitor deleted the jobs. Every manifest this branch
+/// writes (a queued job's with a multipart output, a finished one's with
+/// its URLs dropped, one with delivered parts) loads with `main`'s types.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r6_main_loads_every_manifest_this_branch_writes() {
+    let (s3, caller, bin, scratch) = (
+        FakeS3::start(),
+        FakeS3::start(),
+        TempDir::new(),
+        TempDir::new(),
+    );
+    let engine = start_impatient(&s3, &scratch, &by_params(&bin), 1).await;
+    let hold = submit(&engine, TENANT, json!("sleep")).await;
+    let outputs = |key: &str| {
+        vec![
+            multipart_output("big.bin", caller_upload(&caller, key, PART, 3, true)),
+            Output {
+                name: "fine.txt".into(),
+                url: Some(format!("{}/caller/fine.txt", caller.endpoint())),
+                multipart: None,
+            },
+        ]
+    };
+    let sub = |params: &str, outputs| Submission {
+        params: json!(params),
+        outputs,
+        ..Submission::default()
+    };
+    // Queued behind `hold`, with a multipart output: stored with its URLs.
+    let queued = engine
+        .submit(TENANT, sub("big", outputs("q")), None)
+        .await
+        .unwrap()
+        .view;
+    let load = |id: &str| -> Result<main_types::Manifest, String> {
+        let bytes = s3
+            .object(&format!("jobs/test/{TENANT}/{id}/manifest.json"))
+            .ok_or("no manifest")?;
+        serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+    };
+    let m = load(&queued.id).expect("main parses a queued job with a multipart output");
+    assert_eq!(m.outputs.len(), 2);
+    engine.cancel(TENANT, &hold.id).await.unwrap();
+    // Finished: failed (big.bin is written, fine.txt isn't), its URLs dropped.
+    let v = finished(&engine, &queued.id).await;
+    assert_eq!(v.state, JobState::Failed);
+    let m = load(&queued.id).expect("main parses a finished job's manifest");
+    assert_eq!(m.state, main_types::JobState::Failed);
+    // Succeeded, with a delivered multipart output (its part count).
+    let ok = engine
+        .submit(TENANT, sub("big", vec![outputs("s").remove(0)]), None)
+        .await
+        .unwrap()
+        .view;
+    let v = finished(&engine, &ok.id).await;
+    assert_eq!(v.state, JobState::Succeeded, "{:?}", v.error);
+    let m = load(&ok.id).expect("main parses a succeeded job's manifest");
+    assert_eq!(m.delivered[0].name, "big.bin");
 }

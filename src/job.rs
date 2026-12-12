@@ -54,13 +54,30 @@ pub struct Input {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Output {
     pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Always written, `""` when there is none (a multipart output, a
+    /// finished job's): a jobcell rolled back to before multipart outputs
+    /// requires a `url` string, takes a manifest without one for corrupt,
+    /// and deletes the job. `""` is read back as none, and is no URL a
+    /// rolled-back jobcell could deliver to.
+    #[serde(
+        default,
+        serialize_with = "url_or_empty",
+        deserialize_with = "empty_is_none"
+    )]
     pub url: Option<String>,
     /// Shared: a copy of the manifest (the runner's, a webhook's) shares
     /// the part URLs rather than copying them, and only the runner reads
     /// them.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "shared")]
     pub multipart: Option<Arc<MultipartOutput>>,
+}
+
+fn url_or_empty<S: Serializer>(url: &Option<String>, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(url.as_deref().unwrap_or(""))
+}
+
+fn empty_is_none<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Option::<String>::deserialize(d).map(|url| url.filter(|u| !u.is_empty()))
 }
 
 /// An `Option<Arc<T>>` (de)serialized as the `Option<T>` it holds (serde's

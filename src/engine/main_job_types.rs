@@ -1,0 +1,159 @@
+//! `main`'s manifest types (`src/job.rs` at fee5dad849fe), verbatim to
+//! `impl Manifest`: what a jobcell rolled back to `main` would parse this
+//! branch's manifests with. Test only.
+#![allow(dead_code)]
+
+use serde::{Deserialize, Serialize};
+
+/// In the order a job moves through them (which is also the order webhook
+/// deliveries are made in).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum JobState {
+    Queued,
+    Running,
+    Uploading,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+impl JobState {
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            JobState::Succeeded | JobState::Failed | JobState::Cancelled
+        )
+    }
+
+    /// The state's name, as the API spells it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            JobState::Queued => "queued",
+            JobState::Running => "running",
+            JobState::Uploading => "uploading",
+            JobState::Succeeded => "succeeded",
+            JobState::Failed => "failed",
+            JobState::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// A file the job needs, fetched into `$JOB_INPUT_DIR/{name}` before it runs.
+/// The URL (often presigned) is kept in the manifest so a re-queued job can
+/// fetch again, but it is never returned by the API.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Input {
+    pub name: String,
+    pub url: String,
+}
+
+/// A result the caller wants somewhere else: when the job succeeds, the
+/// file `$JOB_OUTPUT_DIR/{name}` is uploaded with one `PUT` to `url`
+/// (typically presigned into the caller's own bucket) instead of being kept
+/// in the server's bucket. Like input URLs, it is never returned by the API.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Output {
+    pub name: String,
+    pub url: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct FileEntry {
+    pub name: String,
+    pub size: u64,
+}
+
+/// Persisted at `jobs/{tenant}/{id}/manifest.json`. This is the only job state
+/// that survives a restart.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Manifest {
+    pub id: String,
+    pub tenant: String,
+    pub state: JobState,
+    pub params: serde_json::Value,
+    #[serde(default)]
+    pub inputs: Vec<Input>,
+    #[serde(default)]
+    pub outputs: Vec<Output>,
+    /// Outputs uploaded to their URLs (filled in on success).
+    #[serde(default)]
+    pub delivered: Vec<FileEntry>,
+    /// SHA-256 (hex) of the `Idempotency-Key` it was submitted with, so
+    /// deleting the job can drop the key's mapping too.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+    pub attempts: u32,
+    pub created_at: u64,
+    #[serde(default)]
+    pub started_at: Option<u64>,
+    #[serde(default)]
+    pub finished_at: Option<u64>,
+    /// Set once terminal. After this the job and its files are deleted.
+    #[serde(default)]
+    pub expires_at: Option<u64>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub files: Vec<FileEntry>,
+    #[serde(default)]
+    pub has_log: bool,
+    /// The job's webhook (`callback_url` on submit) and its deliveries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callback: Option<Callback>,
+}
+
+/// A job's webhook: where to POST, on which states, and how each delivery is
+/// going. It holds no secret: every delivery derives the job's signing secret
+/// from the server key again (see `webhook.rs`).
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Callback {
+    /// Kept so deliveries survive a restart, but never returned by the API
+    /// and never logged (its path or query may hold a token).
+    pub url: String,
+    /// The states to notify on, in state order.
+    pub events: Vec<JobState>,
+    /// One per listed state the job has reached, in the order reached.
+    #[serde(default)]
+    pub deliveries: Vec<Delivery>,
+    /// The receiver answered `410 Gone`: nothing more is sent for this job.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
+    /// The id of the server key the job's secret comes from (not a secret;
+    /// see `webhook::ServerKey::id`). Absent for jobs submitted before ids
+    /// were kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryStatus {
+    Pending,
+    Delivered,
+    /// Given up: out of attempts or time, refused, or `410 Gone`.
+    Failed,
+}
+
+/// One webhook delivery: the notification that the job reached `event`.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Delivery {
+    pub event: JobState,
+    pub status: DeliveryStatus,
+    /// When the job reached the state (unix seconds). The payload is built
+    /// from it, so every attempt sends the same body.
+    pub at: u64,
+    pub attempts: u32,
+    /// While pending: when the next attempt is due (unix seconds).
+    #[serde(default)]
+    pub next_attempt_at: Option<u64>,
+    /// Why the last attempt failed. Never contains the URL.
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+impl Manifest {
+    pub fn is_expired(&self, now: u64) -> bool {
+        self.expires_at.is_some_and(|t| t <= now)
+    }
+}
