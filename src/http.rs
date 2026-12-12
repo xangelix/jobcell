@@ -14,9 +14,12 @@
 //! DELETE /jobs/{id}                    -> cancel if running, delete results if finished
 //! ```
 
+use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use ntex::http::StatusCode;
 use ntex::web::{self, HttpRequest, HttpResponse};
@@ -163,13 +166,75 @@ fn body_limit(cfg: &crate::config::Config) -> usize {
         + 512
 }
 
-/// The request's body, at most `limit` bytes (`413` past it). Read only once
-/// the caller is authenticated, so no one without a key makes the server
-/// hold a body.
+/// How long a submit's body may take to arrive, in all: a body at the
+/// default limit (8.6 MB) needs about 144 KB/s.
+const BODY_DEADLINE: Duration = Duration::from_secs(60);
+/// Submit bodies at the limit that may be read and handled at once, all
+/// tenants together; a tenant may have one.
+const BODIES_IN_FLIGHT: usize = 4;
+
+/// The bytes of submit bodies being read or handled (in KiB), bounded in
+/// all and per tenant: a tenant that opens many connections and sends most
+/// of a body on each holds at most one limit's worth, and all of them
+/// together `BODIES_IN_FLIGHT` limits' worth. A body that doesn't fit now is
+/// refused (`503`), not queued, so no one waits behind a slow body.
+struct BodyBudget {
+    all: Arc<Semaphore>,
+    tenants: Mutex<HashMap<String, Arc<Semaphore>>>,
+    per_tenant: usize,
+}
+
+static BODIES: OnceLock<BodyBudget> = OnceLock::new();
+
+fn kib(bytes: usize) -> usize {
+    bytes.div_ceil(1024).max(1)
+}
+
+impl BodyBudget {
+    fn new(limit: usize) -> Self {
+        BodyBudget {
+            all: Arc::new(Semaphore::new(kib(limit) * BODIES_IN_FLIGHT)),
+            tenants: Mutex::default(),
+            per_tenant: kib(limit),
+        }
+    }
+
+    /// Room for a body of `bytes` (at most the limit), if there is some now.
+    fn take(
+        &self,
+        tenant: &str,
+        bytes: usize,
+    ) -> Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)> {
+        let n = u32::try_from(kib(bytes)).unwrap_or(u32::MAX);
+        let mine = self
+            .tenants
+            .lock()
+            .unwrap()
+            .entry(tenant.to_string())
+            .or_insert_with(|| Arc::new(Semaphore::new(self.per_tenant)))
+            .clone();
+        let own = mine.try_acquire_many_owned(n).ok()?;
+        let all = self.all.clone().try_acquire_many_owned(n).ok()?;
+        Some((own, all))
+    }
+}
+
+/// The body's declared length, if it has one.
+fn declared_length(req: &HttpRequest) -> Option<usize> {
+    req.headers()
+        .get(ntex::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok())
+}
+
+/// The request's body, at most `limit` bytes (`413` past it), all of it
+/// within `deadline` (`408` past it). Read only once the caller is
+/// authenticated, so no one without a key makes the server hold a body.
 async fn read_body(
     req: &HttpRequest,
     mut payload: web::types::Payload,
     limit: usize,
+    deadline: Duration,
 ) -> Result<Vec<u8>, HttpResponse> {
     let too_large = || {
         err(
@@ -177,29 +242,48 @@ async fn read_body(
             &format!("the body is larger than {limit} bytes"),
         )
     };
-    let declared = req
-        .headers()
-        .get(ntex::http::header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<usize>().ok());
-    if declared.is_some_and(|n| n > limit) {
+    if declared_length(req).is_some_and(|n| n > limit) {
         return Err(too_large());
     }
-    let mut body = Vec::new();
-    while let Some(chunk) = payload.recv().await {
-        let chunk =
-            chunk.map_err(|e| err(StatusCode::BAD_REQUEST, &format!("reading the body: {e}")))?;
-        if body.len() + chunk.len() > limit {
-            return Err(too_large());
+    let read = async {
+        let mut body = Vec::new();
+        while let Some(chunk) = payload.recv().await {
+            let chunk = chunk
+                .map_err(|e| err(StatusCode::BAD_REQUEST, &format!("reading the body: {e}")))?;
+            if body.len() + chunk.len() > limit {
+                return Err(too_large());
+            }
+            body.extend_from_slice(&chunk);
         }
-        body.extend_from_slice(&chunk);
+        Ok(body)
+    };
+    match ntex::time::timeout(deadline, read).await {
+        Ok(body) => body,
+        Err(_) => Err(err(
+            StatusCode::REQUEST_TIMEOUT,
+            &format!("the body did not arrive within {}s", deadline.as_secs()),
+        )),
     }
-    Ok(body)
 }
 
 async fn submit(req: HttpRequest, payload: web::types::Payload) -> HttpResponse {
     let tenant = tri!(authenticate(&req));
-    let body = tri!(read_body(&req, payload, body_limit(&engine().cfg)).await);
+    let limit = body_limit(&engine().cfg);
+    let bodies = BODIES.get_or_init(|| BodyBudget::new(limit));
+    // Held until the submit is answered: the body, and what is parsed of it.
+    let bytes = declared_length(&req).unwrap_or(limit).min(limit);
+    let Some(_room) = bodies.take(&tenant, bytes) else {
+        let mut r = err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many submit bodies in flight, retry later",
+        );
+        r.headers_mut().insert(
+            ntex::http::header::RETRY_AFTER,
+            ntex::http::header::HeaderValue::from_static("5"),
+        );
+        return r;
+    };
+    let body = tri!(read_body(&req, payload, limit, BODY_DEADLINE).await);
     let parsed: SubmitBody = if body.iter().all(u8::is_ascii_whitespace) {
         SubmitBody::default()
     } else {
@@ -321,17 +405,78 @@ mod tests {
         (req, web::types::Payload(payload))
     }
 
-    #[tokio::test]
+    #[ntex::test]
     async fn a_body_is_read_up_to_its_limit() {
+        let minute = Duration::from_secs(60);
         let (req, payload) = parts(b"0123456789", None);
-        assert_eq!(read_body(&req, payload, 10).await.unwrap(), b"0123456789");
+        assert_eq!(
+            read_body(&req, payload, 10, minute).await.unwrap(),
+            b"0123456789"
+        );
         let (req, payload) = parts(b"0123456789", None);
-        let refused = read_body(&req, payload, 9).await.unwrap_err();
+        let refused = read_body(&req, payload, 9, minute).await.unwrap_err();
         assert_eq!(refused.status(), StatusCode::PAYLOAD_TOO_LARGE);
         // A declared length past the limit is refused before reading.
         let (req, payload) = parts(b"", Some("11"));
-        let refused = read_body(&req, payload, 10).await.unwrap_err();
+        let refused = read_body(&req, payload, 10, minute).await.unwrap_err();
         assert_eq!(refused.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    /// Review finding 4: a body that stopped coming was waited for forever;
+    /// 40 such held ~330 MB with all their connections open. It has a
+    /// deadline now. (Before: `while let Some(chunk) = payload.recv().await`
+    /// alone.)
+    #[ntex::test]
+    async fn r4_a_body_that_stops_coming_is_cut_off() {
+        use futures_util::StreamExt;
+        let first = futures_util::stream::once(async {
+            Ok::<_, ntex::http::error::PayloadError>(ntex::util::Bytes::from_static(b"{\"params\""))
+        });
+        let stalled: ntex::http::PayloadStream =
+            Box::pin(first.chain(futures_util::stream::pending()));
+        let (req, _, ()) = ntex::web::test::TestRequest::post().to_http_parts();
+        let payload = web::types::Payload(ntex::http::Payload::from(stalled));
+        let started = std::time::Instant::now();
+        let refused = read_body(&req, payload, 1 << 20, Duration::from_millis(500))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.status(), StatusCode::REQUEST_TIMEOUT);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Review finding 4: bodies in flight are bounded, per tenant (one at
+    /// the limit) and in all (`BODIES_IN_FLIGHT` at the limit); room comes
+    /// back when a submit is answered.
+    #[test]
+    fn r4_body_bytes_in_flight_are_bounded() {
+        let budget = BodyBudget::new(8 * 1024 * 1024);
+        let full = 8 * 1024 * 1024;
+        let a = budget.take("a", full).expect("a's first body");
+        assert!(
+            budget.take("a", full).is_none(),
+            "a second full body of one tenant"
+        );
+        assert!(budget.take("a", 1).is_none());
+        let held: Vec<_> = ["b", "c", "d"]
+            .iter()
+            .map(|t| budget.take(t, full).expect("another tenant's body"))
+            .collect();
+        assert!(
+            budget.take("e", full).is_none(),
+            "past BODIES_IN_FLIGHT in all"
+        );
+        assert!(budget.take("e", 1).is_none());
+        drop(a);
+        assert!(budget.take("e", full).is_some(), "room came back");
+        // Small bodies of one tenant share its room: sixteen of 1/16 each.
+        let small: Vec<_> = (0..16).map(|_| budget.take("f", full / 16)).collect();
+        assert!(small.iter().all(Option::is_some));
+        assert!(budget.take("f", full / 16).is_none());
+        drop(held);
     }
 
     /// The largest body the defaults allow fits the body limit: the most
