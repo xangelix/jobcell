@@ -13,10 +13,11 @@
 //!   left in its work dir (see `safefs`), so the job can't make the server
 //!   read a file for it.
 //! - **The server's files and process**, with `JOB_USER` ([`JobUser`]): jobs
-//!   run as another user, which the server shares only a group with. A job
-//!   can then read no file the server alone can (a key file of mode 0400),
-//!   and can't signal or trace the server. Without it, a job runs as the
-//!   server's own user, so it can read any file the server can read and
+//!   run as another user, which the server shares only a group with, and
+//!   with no capabilities at all. A job can then read no file the server
+//!   alone can (a key file of mode 0400), can't get back to the server's
+//!   user, and can't signal or trace the server. Without it, a job runs as
+//!   the server's own user, so it can read any file the server can read and
 //!   signal the server (README, "Security").
 //!
 //! Jobs share one user (the server's, or `JOB_USER`), so a job can reach
@@ -28,16 +29,26 @@ use std::path::Path;
 
 /// `JOB_USER=<uid>:<gid>`: the user and group jobs run as.
 ///
-/// The server needs `CAP_SETUID` and `CAP_SETGID` to start jobs as it, must
+/// The server needs `CAP_SETUID` and `CAP_SETGID` to start jobs as it and
+/// `CAP_KILL` to stop them (to cancel one, time it out, or shut down), must
 /// itself be in the group (or hold `CAP_DAC_OVERRIDE`) to read and remove
 /// what jobs write, and must own the scratch dir (or hold `CAP_CHOWN`, to
 /// take it over). Then:
 ///
+/// - the job holds no capabilities, whatever the server holds (ambient ones
+///   included, which `setuid` from a non-root user keeps): between `fork`
+///   and `exec`, after the uid and gid are set, every set is cleared (the
+///   bounding set where the server may) and `NO_NEW_PRIVS` set, so `exec`
+///   can't grant any either (file capabilities, set-user-ID programs). The
+///   child checks the sets read zero before it `exec`s, and the server
+///   checks the running job again ([`check_job_caps`]);
 /// - the scratch dir is the server's and the job group's, mode `2750`
 ///   (setgid), and every work dir in it `2770`, so the files in them are the
 ///   group's;
-/// - the server's umask, which jobs inherit, is `007`: what either side
-///   writes there, the other can read, and no one else;
+/// - the job's umask is `007`, and what the server creates there gets the
+///   same modes exactly (dirs `2770`, files `660`, whatever the server's own
+///   umask): what either side writes there, the other can read, and no one
+///   else. The server's own umask is left alone;
 /// - a job that takes the group's access to its own files away is cleaned
 ///   up as the job's user ([`remove_as`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,10 +84,11 @@ impl JobUser {
         }
         let caps = effective_caps()?;
         let has = |cap: u32| caps & (1 << cap) != 0;
-        if !has(CAP_SETUID) || !has(CAP_SETGID) {
+        if !has(CAP_SETUID) || !has(CAP_SETGID) || !has(CAP_KILL) {
             return Err(format!(
-                "JOB_USER is set, but the server lacks CAP_SETUID and CAP_SETGID \
-                 (effective capabilities {caps:#x}), so it can't start jobs as {}:{}",
+                "JOB_USER is set, but the server lacks CAP_SETUID, CAP_SETGID or CAP_KILL \
+                 (effective capabilities {caps:#x}): it needs the first two to start jobs as \
+                 {}:{} and CAP_KILL to stop them",
                 self.uid, self.gid
             ));
         }
@@ -91,13 +103,146 @@ impl JobUser {
     }
 
     /// Run `cmd` as this user and group, with no supplementary groups (the
-    /// standard library drops them when it sets the uid).
+    /// standard library drops them when it sets the uid), no capabilities and
+    /// umask `007` ([`contain`], run after the uid is set).
     pub fn apply(&self, cmd: &mut tokio::process::Command) {
         cmd.uid(self.uid).gid(self.gid);
+        // SAFETY: runs in the child between fork and exec; it makes only
+        // async-signal-safe system calls and allocates nothing.
+        unsafe { cmd.pre_exec(contain) };
+    }
+}
+
+/// `capget`/`capset`'s header and data (version 3: two data entries).
+#[repr(C)]
+struct CapHeader {
+    version: u32,
+    pid: libc::c_int,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CapData {
+    effective: u32,
+    permitted: u32,
+    inheritable: u32,
+}
+
+const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+/// Past the last capability any kernel has; `prctl` says `EINVAL` there.
+const CAP_LIMIT: libc::c_ulong = 64;
+
+/// In a job's child, between `fork` and `exec` and after the uid and gid are
+/// set: umask `007`; drop every capability (the bounding set as far as the
+/// server may, which needs CAP_SETPCAP; then ambient, inheritable, permitted
+/// and effective); set `NO_NEW_PRIVS`; and fail the spawn unless all of them
+/// read zero. Async-signal-safe: system calls only, no allocation.
+fn contain() -> io::Result<()> {
+    let fail = || Err(io::Error::last_os_error());
+    // SAFETY: plain umask/prctl/syscall calls on this (child) process, with
+    // pointers to live, correctly laid out structs.
+    unsafe {
+        libc::umask(0o007);
+        for cap in 0..CAP_LIMIT {
+            if libc::prctl(libc::PR_CAPBSET_DROP, cap, 0, 0, 0) != 0
+                && io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL)
+            {
+                break;
+            }
+        }
+        if libc::prctl(
+            libc::PR_CAP_AMBIENT,
+            libc::PR_CAP_AMBIENT_CLEAR_ALL,
+            0,
+            0,
+            0,
+        ) != 0
+        {
+            return fail();
+        }
+        let mut header = CapHeader {
+            version: LINUX_CAPABILITY_VERSION_3,
+            pid: 0,
+        };
+        let none = [CapData::default(); 2];
+        if libc::syscall(libc::SYS_capset, &mut header, none.as_ptr()) != 0 {
+            return fail();
+        }
+        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+            return fail();
+        }
+        // Read it all back: exec only with nothing left.
+        let mut now = [CapData::default(); 2];
+        if libc::syscall(libc::SYS_capget, &mut header, now.as_mut_ptr()) != 0 {
+            return fail();
+        }
+        let refused = Err(io::Error::from_raw_os_error(libc::EPERM));
+        if now
+            .iter()
+            .any(|d| d.effective != 0 || d.permitted != 0 || d.inheritable != 0)
+        {
+            return refused;
+        }
+        for cap in 0..CAP_LIMIT {
+            match libc::prctl(libc::PR_CAP_AMBIENT, libc::PR_CAP_AMBIENT_IS_SET, cap, 0, 0) {
+                0 => {}
+                1 => return refused,
+                _ => break,
+            }
+        }
+        if libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1 {
+            return refused;
+        }
+    }
+    Ok(())
+}
+
+/// The capabilities a running job holds (`CapInh`, `CapPrm`, `CapEff` and
+/// `CapAmb` of `/proc/<pid>/status`, or-ed), if it is still there to read.
+fn job_caps(pid: u32) -> Option<u64> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let mut caps = 0;
+    for line in status.lines() {
+        for set in ["CapInh:", "CapPrm:", "CapEff:", "CapAmb:"] {
+            if let Some(hex) = line.strip_prefix(set) {
+                caps |= u64::from_str_radix(hex.trim(), 16).ok()?;
+            }
+        }
+    }
+    Some(caps)
+}
+
+/// After a `JOB_USER` job (or worker) has started: it must hold no
+/// capabilities (see [`contain`], which already checked before `exec`).
+/// `Err` says the caller must stop it at once.
+pub fn check_job_caps(pid: u32) -> Result<(), String> {
+    match job_caps(pid) {
+        Some(caps) if caps != 0 => Err(format!(
+            "refused: the job started with capabilities {caps:#x} (JOB_USER jobs hold none)"
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Send `signal` to the process group `pgid` (a job's, or a worker's). A
+/// group that is gone already is no error; anything else is (with
+/// `JOB_USER`, signalling another user's process needs CAP_KILL), and the
+/// caller must treat the job as still running.
+pub fn kill_group(pgid: u32, signal: libc::c_int) -> io::Result<()> {
+    let pgid =
+        libc::pid_t::try_from(pgid).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    // SAFETY: kill has no memory arguments.
+    if unsafe { libc::kill(-pgid, signal) } == 0 {
+        return Ok(());
+    }
+    match io::Error::last_os_error() {
+        e if e.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+        e => Err(e),
     }
 }
 
 const CAP_DAC_OVERRIDE: u32 = 1;
+const CAP_KILL: u32 = 5;
 const CAP_SETGID: u32 = 6;
 const CAP_SETUID: u32 = 7;
 
@@ -123,15 +268,11 @@ fn groups() -> Result<Vec<u32>, String> {
 }
 
 /// Set up the scratch dir for `user`, before it is cleared: the server's
-/// and the job group's, setgid, mode 2750, and the server's umask 007 (see
-/// [`JobUser`]).
+/// and the job group's, setgid, mode 2750 (see [`JobUser`]).
 pub fn prepare_scratch(dir: &Path, user: JobUser) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
-    // SAFETY: umask can't fail; geteuid has no arguments.
-    let euid = unsafe {
-        libc::umask(0o007);
-        libc::geteuid()
-    };
+    // SAFETY: geteuid has no arguments.
+    let euid = unsafe { libc::geteuid() };
     let shown = dir.display();
     std::fs::create_dir_all(dir).map_err(|e| format!("creating the scratch dir {shown}: {e}"))?;
     std::os::unix::fs::chown(dir, Some(euid), Some(user.gid)).map_err(|e| {

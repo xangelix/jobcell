@@ -538,13 +538,15 @@ async fn h2_a_job_cannot_read_the_server_s_environment() {
     );
 }
 
-/// H2, `JOB_USER`: the server refuses to start when it can't run jobs as
-/// another user, rather than run them as itself.
+/// H2 and N2, `JOB_USER`: the server refuses to start when it can't run
+/// jobs as another user, or couldn't signal them (CAP_KILL: a job of another
+/// user could then never be cancelled, timed out or stopped), rather than
+/// run them anyway.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn h2_job_user_needs_setuid_and_setgid() {
+async fn h2_job_user_needs_setuid_setgid_and_kill() {
     let caps = crate::isolation::effective_caps().unwrap();
-    if caps & 0xc0 == 0xc0 {
-        eprintln!("skipped: this process holds CAP_SETUID and CAP_SETGID");
+    if caps & 0xe0 == 0xe0 {
+        eprintln!("skipped: this process holds CAP_SETUID, CAP_SETGID and CAP_KILL");
         return;
     }
     let (s3, scratch) = (FakeS3::start(), TempDir::new());
@@ -557,30 +559,40 @@ async fn h2_job_user_needs_setuid_and_setgid() {
         Ok(_) => panic!("started without the capabilities JOB_USER needs"),
         Err(e) => e,
     };
-    assert!(err.contains("CAP_SETUID"), "{err}");
+    assert!(
+        err.contains("CAP_SETUID") && err.contains("CAP_KILL"),
+        "{err}"
+    );
 }
 
-/// H2, `JOB_USER` (review answer 1): jobs run as another user, so a job
-/// can't read a file only the server can (a webhook key, mode 0400), can't
+/// H2 and N1, `JOB_USER` (review answer 1): jobs run as another user with
+/// no capabilities at all, so a job can't read a file only the server can (a
+/// webhook key, mode 0400), can't get back to the server's uid with the
+/// server's own CAP_SETUID (ambient capabilities are not passed on), can't
 /// signal the server, and still can't read its environment; its results and
 /// log still arrive, and its work dir is removed even after the job locked
 /// the server out of part of it.
 ///
-/// It needs CAP_SETUID and CAP_SETGID and two users, so it is ignored by
-/// default. Run it in a user namespace (the test binary and temp dir must be
-/// reachable by both users, hence the bind mount):
+/// It needs CAP_SETUID, CAP_SETGID, CAP_KILL and two users, so it is ignored
+/// by default. Run it in a user namespace, in both shapes of server: a
+/// non-root one with the capabilities ambient, and a uid 0 one with only
+/// them in its bounding set (the test binary and temp dir must be reachable
+/// by both users, hence the bind mount):
 ///
 /// ```text
 /// unshare --map-auto --map-root-user --mount -- sh -c 'mount --bind <dir> /mnt &&
-///   setpriv --reuid=1000 --regid=1000 --groups=2000 --inh-caps=+setuid,+setgid \
-///     --ambient-caps=+setuid,+setgid -- env TMPDIR=/mnt/tmp JOBCELL_TEST_JOB_USER=1001:2000 \
+///   setpriv --reuid=1000 --regid=1000 --groups=2000 --inh-caps=+setuid,+setgid,+kill \
+///     --ambient-caps=+setuid,+setgid,+kill -- env TMPDIR=/mnt/tmp JOBCELL_TEST_JOB_USER=1001:2000 \
 ///     /mnt/bin/<test binary> --ignored --exact engine::tests::h2_jobs_run_as_job_user'
+/// # or, as uid 0: setpriv --regid=2000 --clear-groups --bounding-set=-all,+setuid,+setgid,+chown,+kill
 /// ```
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs CAP_SETUID, CAP_SETGID and a second user: see its doc"]
 async fn h2_jobs_run_as_job_user() {
     use std::os::unix::fs::PermissionsExt;
     let user = JobUser::parse(&std::env::var("JOBCELL_TEST_JOB_USER").unwrap()).unwrap();
+    // SAFETY: getters with no arguments.
+    let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
     let (s3, bin, scratch, secrets) = (
         FakeS3::start(),
         TempDir::new(),
@@ -595,12 +607,15 @@ async fn h2_jobs_run_as_job_user() {
         "contained-job",
         &format!(
             "#!/bin/sh\nid -u > \"$JOB_OUTPUT_DIR/uid.txt\"\necho a log line\n\
-             cat {} > \"$JOB_OUTPUT_DIR/secret.txt\" 2>/dev/null || echo denied > \"$JOB_OUTPUT_DIR/secret.txt\"\n\
+             cat {secret} > \"$JOB_OUTPUT_DIR/secret.txt\" 2>/dev/null || echo denied > \"$JOB_OUTPUT_DIR/secret.txt\"\n\
              if kill -0 $PPID 2>/dev/null; then echo yes; else echo no; fi > \"$JOB_OUTPUT_DIR/signal.txt\"\n\
              tr '\\0' '\\n' < /proc/$PPID/environ > \"$JOB_OUTPUT_DIR/environ.txt\" 2>/dev/null\n\
              mkdir \"$JOB_WORK_DIR/locked\" && echo x > \"$JOB_WORK_DIR/locked/f\" && chmod 000 \"$JOB_WORK_DIR/locked\"\n\
+             grep -E '^(Cap(Inh|Prm|Eff|Bnd|Amb)|NoNewPrivs)' /proc/self/status > \"$JOB_OUTPUT_DIR/caps.txt\"\n\
+             setpriv --reuid={euid} --regid={egid} --clear-groups cat {secret} \
+             > \"$JOB_OUTPUT_DIR/escaped.txt\" 2>/dev/null || echo refused > \"$JOB_OUTPUT_DIR/escaped.txt\"\n\
              true\n",
-            secret.display()
+            secret = secret.display()
         ),
     );
     let mut cfg = testutil::config(&s3, &scratch.0, &cmd);
@@ -621,6 +636,25 @@ async fn h2_jobs_run_as_job_user() {
     assert_eq!(file("secret.txt"), "denied");
     assert_eq!(file("signal.txt"), "no");
     assert!(!file("environ.txt").contains("PATH="));
+    let caps = file("caps.txt");
+    eprintln!(
+        "H2: server euid {euid} CapEff {:#x}; the job's {}",
+        crate::isolation::effective_caps().unwrap_or(0),
+        caps.replace('\n', "; ")
+    );
+    for set in ["CapInh", "CapPrm", "CapEff", "CapAmb"] {
+        let line = caps
+            .lines()
+            .find(|l| l.starts_with(set))
+            .unwrap_or_default();
+        assert!(line.ends_with("0000000000000000"), "{line}");
+    }
+    assert!(caps.contains("NoNewPrivs:\t1"), "{caps}");
+    assert_eq!(
+        file("escaped.txt"),
+        "refused",
+        "the job got back to the server's uid"
+    );
     let log = s3
         .object(&format!("jobs/test/{TENANT}/{}/job.log", a.id))
         .unwrap_or_default();
@@ -631,4 +665,93 @@ async fn h2_jobs_run_as_job_user() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     eprintln!("H2: JOB_USER {}:{} contained the job", user.uid, user.gid);
+}
+
+/// N2, `JOB_USER`: a job of another user is still stopped by DELETE, by its
+/// timeout and by the server's shutdown. Signalling another user's process
+/// needs CAP_KILL; without it the job kept running and held its slot. Ignored
+/// by default; run like `h2_jobs_run_as_job_user`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs CAP_SETUID, CAP_SETGID, CAP_KILL and a second user: see h2_jobs_run_as_job_user"]
+async fn h2_job_user_jobs_can_be_stopped() {
+    let user = JobUser::parse(&std::env::var("JOBCELL_TEST_JOB_USER").unwrap()).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let (s3, bin, scratch, pids) = (
+        FakeS3::start(),
+        TempDir::new(),
+        TempDir::new(),
+        TempDir::new(),
+    );
+    // The job (another user) writes its pid here.
+    std::fs::set_permissions(&pids.0, std::fs::Permissions::from_mode(0o1777)).unwrap();
+    let cmd = script(
+        &bin,
+        "long-job",
+        &format!(
+            "#!/bin/sh\necho $$ > {}/\"$JOB_ID\"\nexec sleep 300\n",
+            pids.0.display()
+        ),
+    );
+    let alive = |pid: u32| {
+        std::fs::read_to_string(format!("/proc/{pid}/status")).is_ok_and(|s| {
+            !s.lines()
+                .any(|l| l.starts_with("State:") && l.contains('Z'))
+        })
+    };
+    let pid_of = async |id: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(p) = std::fs::read_to_string(pids.0.join(id))
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+            {
+                return p;
+            }
+            assert!(Instant::now() < deadline, "the job never started");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let gone_within = async |pid: u32, secs: u64| {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        while alive(pid) {
+            if Instant::now() > deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        true
+    };
+    let mut cfg = testutil::config(&s3, &scratch.0, &cmd);
+    cfg.job_user = Some(user);
+    cfg.job_timeout = Duration::from_secs(3);
+    let engine = Engine::start(cfg).await.expect("engine starts");
+
+    // Cancelled.
+    let a = submit(&engine, TENANT, json!({})).await;
+    let pid = pid_of(&a.id).await;
+    engine.cancel(TENANT, &a.id).await.unwrap();
+    let cancelled = gone_within(pid, 20).await;
+    // Timed out (JOB_TIMEOUT_SECS 3).
+    let b = submit(&engine, TENANT, json!({})).await;
+    let pid_b = pid_of(&b.id).await;
+    let timed_out = gone_within(pid_b, 25).await;
+    let v = until(&engine, TENANT, &b.id, 20, |v| v.state.is_terminal()).await;
+    // Stopped at shutdown.
+    let c = submit(&engine, TENANT, json!({})).await;
+    let pid_c = pid_of(&c.id).await;
+    engine.shutdown().await;
+    let shut_down = gone_within(pid_c, 10).await;
+    eprintln!(
+        "N2: server CapEff {:#x}; gone after cancel {cancelled}, after timeout {timed_out} \
+         ({:?}), after shutdown {shut_down}",
+        crate::isolation::effective_caps().unwrap_or(0),
+        v.as_ref().map(|v| v.error.clone()),
+    );
+    assert!(cancelled, "DELETE did not stop the job");
+    assert!(timed_out, "JOB_TIMEOUT_SECS did not stop the job");
+    assert!(
+        v.is_ok_and(|v| v.error.is_some_and(|e| e.contains("timed out"))),
+        "the timed-out job did not fail as timed out"
+    );
+    assert!(shut_down, "the shutdown did not stop the job");
 }

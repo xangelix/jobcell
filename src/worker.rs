@@ -97,6 +97,12 @@ impl Worker {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("starting {}: {e}", command.display()))?;
+        if user.is_some()
+            && let Err(e) = crate::isolation::check_job_caps(child.id().unwrap_or(0))
+        {
+            let _ = child.kill().await;
+            return Err(format!("worker {slot}: {e}"));
+        }
         let stdin = child.stdin.take().expect("piped");
         let stdout = BufReader::new(child.stdout.take().expect("piped")).lines();
         let stderr = BufReader::new(child.stderr.take().expect("piped")).lines();
@@ -177,19 +183,20 @@ impl Worker {
         }
     }
 
-    /// SIGTERM the worker's process group, SIGKILL after a grace period.
+    /// SIGTERM the worker's process group, SIGKILL after a grace period, and
+    /// wait until it has exited (a failed signal is logged; see
+    /// `engine::signal_job`).
     pub async fn kill(&mut self) {
         if let Some(pid) = self.child.id() {
-            let pgid = -(pid as i32);
-            unsafe { libc::kill(pgid, libc::SIGTERM) };
+            crate::engine::signal_job(pid, libc::SIGTERM);
             if tokio::time::timeout(Duration::from_secs(10), self.child.wait())
                 .await
                 .is_err()
             {
-                unsafe { libc::kill(pgid, libc::SIGKILL) };
+                crate::engine::signal_job(pid, libc::SIGKILL);
                 let _ = self.child.wait().await;
             } else {
-                unsafe { libc::kill(pgid, libc::SIGKILL) };
+                crate::engine::signal_job(pid, libc::SIGKILL);
             }
         }
         self.finish();

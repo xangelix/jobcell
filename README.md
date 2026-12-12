@@ -148,24 +148,25 @@ Tenants are API-key holders who may be hostile to each other. The job command is
 - **Make the server read or write a file for it.** The work dir is the job's to change, so the server walks every path below the scratch dir one component at a time with `O_NOFOLLOW` (the effect of `openat2`'s `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`) and reads only regular files, without blocking. A link, a FIFO or a device in place of `$JOB_PROGRESS`, `$JOB_ERROR_FILE` or a result is ignored. The log is uploaded from the server's own handle on it, never by path. What the server writes there (params, inputs, progress) it creates new, never through a link.
 - **Pass a result off as the server's state.** Result files are never taken for manifests (see [What counts as a manifest](#how-the-state-works-without-a-database)).
 
-**Jobs as another user (`JOB_USER`).** By default a job runs as the server's own user, so it can still read every file the server can read and send the server signals (`kill $PPID`). Set `JOB_USER=<uid>:<gid>` to run jobs, and workers, as another user instead; then a job can read no file only the server can (mode `0400`), and can't signal or trace the server. The server then needs:
+**Jobs as another user (`JOB_USER`).** By default a job runs as the server's own user, so it can still read every file the server can read and send the server signals (`kill $PPID`). Set `JOB_USER=<uid>:<gid>` to run jobs, and workers, as another user instead; then a job can read no file only the server can (mode `0400`), can't get back to the server's user, and can't signal or trace the server. The server then needs:
 
 - `CAP_SETUID` and `CAP_SETGID`, to start jobs as that user;
+- `CAP_KILL`, to stop them: a cancel, a timeout and a shutdown signal another user's processes;
 - to be in that group (or hold `CAP_DAC_OVERRIDE`), to read and remove what jobs write;
 - to own the scratch dir (or hold `CAP_CHOWN`, to take it over); it gives the dir to the job group, setgid, mode `2750`.
 
-It refuses to start without them. Its umask, which jobs inherit, becomes `007`, and each work dir is `2770`, so what either side writes the other can read, and no one else. If a job takes the group's access to its own files away, its work dir is still removed, as the job's user. A persistent worker's cwd (the scratch dir) is not writable by it: it should write in each job's `work_dir`. With the distroless image (whose user is `65532`), one way is to run the server as root without root's powers:
+It refuses to start without them. The job itself holds **no capabilities**, whatever the server holds (ambient ones included, which `setuid` from a non-root user would pass on): between `fork` and `exec`, after its uid and gid are set, every capability set is cleared (the bounding set too, where the server may) and `NO_NEW_PRIVS` is set, so no program the job runs can gain any (file capabilities, set-user-ID binaries). The child checks that every set reads zero before it `exec`s, and the server checks the running job again and stops it if not. If the server ever fails to signal a job, it logs that and counts the job as still running (it keeps its slot) rather than as stopped. The job's umask is `007`, and what the server creates for it (each work dir `2770`, the files in it `660`) gets exactly those modes whatever the server's own umask, so what either side writes the other can read, and no one else. If a job takes the group's access to its own files away, its work dir is still removed, as the job's user. A persistent worker's cwd (the scratch dir) is not writable by it: it should write in each job's `work_dir`. With the distroless image (whose user is `65532`), one way is to run the server as root without root's powers:
 
 ```yaml
   jobcell:
     user: "0:65533"          # the server: uid 0, in the job group
     cap_drop: [ALL]
-    cap_add: [SETUID, SETGID, CHOWN]
+    cap_add: [SETUID, SETGID, CHOWN, KILL]
     environment:
       JOB_USER: "65533:65533"
 ```
 
-Any other way to give the server those capabilities works too (file capabilities on the binary, a user namespace). When an existing deployment switches to `JOB_USER`, start it once on an empty scratch volume: the old work dirs belong to the old user.
+Any other way to give the server those capabilities works too (file capabilities on the binary, ambient capabilities, a user namespace): the job gets none of them. When an existing deployment switches to `JOB_USER`, start it once on an empty scratch volume: the old work dirs belong to the old user.
 
 **What a job can still do, with or without `JOB_USER`:**
 

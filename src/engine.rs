@@ -541,11 +541,11 @@ impl Engine {
             pgids.len()
         );
         for &p in &pgids {
-            unsafe { libc::kill(-(p as i32), libc::SIGTERM) };
+            signal_job(p, libc::SIGTERM);
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
         for &p in &pgids {
-            unsafe { libc::kill(-(p as i32), libc::SIGKILL) };
+            signal_job(p, libc::SIGKILL);
         }
     }
 
@@ -713,20 +713,27 @@ impl Engine {
         // The timeout covers fetching inputs as well as the command.
         let deadline = tokio::time::Instant::now() + self.cfg.job_timeout;
 
+        // With JOB_USER, the job group must reach what the server creates for
+        // the job, whatever the server's own umask: exact modes (see
+        // `isolation::JobUser`).
+        let (dirs, files) = match self.cfg.job_user {
+            Some(_) => (safefs::Perms::exact(0o2770), safefs::Perms::exact(0o660)),
+            None => (safefs::Perms::umask(0o777), safefs::Perms::umask(0o666)),
+        };
         let prepared = async {
             let _ = tokio::fs::remove_dir_all(workdir).await;
             let (root, dir) = (scratch.clone(), job.clone());
             safefs::blocking(move || {
-                safefs::create_dir(&root, &dir, 0o777)?;
-                safefs::create_dir(&root, &dir.join("in"), 0o777)?;
-                safefs::create_dir(&root, &dir.join("out"), 0o777)
+                safefs::create_dir(&root, &dir, dirs)?;
+                safefs::create_dir(&root, &dir.join("in"), dirs)?;
+                safefs::create_dir(&root, &dir.join("out"), dirs)
             })
             .await
             .map_err(|e| format!("preparing scratch: {e}"))?;
             fetch::fetch_all(
                 &self.http,
                 &m.inputs,
-                &scratch,
+                (&scratch, files),
                 &job.join("in"),
                 self.cfg.max_input_bytes,
                 &job.join("progress.json"),
@@ -743,8 +750,8 @@ impl Engine {
         let (root, dir) = (scratch.clone(), job.clone());
         let log = safefs::blocking(move || {
             use std::io::Write as _;
-            safefs::create_file(&root, &dir.join("params.json"), 0o666)?.write_all(&params)?;
-            safefs::create_file(&root, &dir.join("job.log"), 0o666)
+            safefs::create_file(&root, &dir.join("params.json"), files)?.write_all(&params)?;
+            safefs::create_file(&root, &dir.join("job.log"), files)
         })
         .await;
         let paths = JobPaths {
@@ -867,6 +874,14 @@ impl Engine {
         let pgid = self.active.lock().unwrap()[id].pgid.clone();
         pgid.store(pid, Ordering::SeqCst);
         tracing::info!("started (pid {pid})");
+        if self.cfg.job_user.is_some()
+            && let Err(e) = isolation::check_job_caps(pid)
+        {
+            tracing::error!("{e}");
+            kill_tree(&mut child).await;
+            pgid.store(0, Ordering::SeqCst);
+            return Err(Outcome::Failed(e));
+        }
 
         let status = tokio::select! {
             s = child.wait() => { pgid.store(0, Ordering::SeqCst); s }
@@ -1205,20 +1220,31 @@ async fn cancelled(rx: &mut watch::Receiver<bool>) {
     }
 }
 
-/// SIGTERM the job's process group, then SIGKILL after a grace period.
+/// Signal a job's process group. A failure is logged, never ignored: the
+/// job then keeps running (and holds its slot) until it ends by itself, and
+/// the caller waits for that rather than take it for stopped.
+pub(crate) fn signal_job(pgid: u32, signal: libc::c_int) {
+    if let Err(e) = isolation::kill_group(pgid, signal) {
+        tracing::error!(
+            "could not signal job process group {pgid} ({signal}): {e}; it keeps running"
+        );
+    }
+}
+
+/// SIGTERM the job's process group, then SIGKILL after a grace period, and
+/// wait until it has exited.
 async fn kill_tree(child: &mut tokio::process::Child) {
     let Some(pid) = child.id() else { return };
-    let pgid = -(pid as i32);
-    unsafe { libc::kill(pgid, libc::SIGTERM) };
+    signal_job(pid, libc::SIGTERM);
     if tokio::time::timeout(KILL_GRACE, child.wait())
         .await
         .is_err()
     {
-        unsafe { libc::kill(pgid, libc::SIGKILL) };
+        signal_job(pid, libc::SIGKILL);
         let _ = child.wait().await;
     } else {
         // Leader exited; make sure stragglers in the group are gone too.
-        unsafe { libc::kill(pgid, libc::SIGKILL) };
+        signal_job(pid, libc::SIGKILL);
     }
 }
 

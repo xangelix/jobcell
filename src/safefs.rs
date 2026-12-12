@@ -17,6 +17,33 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
+/// The permissions of a new file or directory: `mode` less the process's
+/// umask, or exactly `mode` (set again on the new descriptor, so no umask
+/// takes bits away, and a setgid bit stays).
+#[derive(Clone, Copy, Debug)]
+pub struct Perms {
+    pub mode: u32,
+    pub exact: bool,
+}
+
+impl Perms {
+    pub const fn umask(mode: u32) -> Perms {
+        Perms { mode, exact: false }
+    }
+
+    pub const fn exact(mode: u32) -> Perms {
+        Perms { mode, exact: true }
+    }
+
+    fn apply(self, fd: &impl AsRawFd) -> io::Result<()> {
+        if self.exact {
+            // SAFETY: fchmod on a descriptor this module owns.
+            cvt(unsafe { libc::fchmod(fd.as_raw_fd(), self.mode) })?;
+        }
+        Ok(())
+    }
+}
+
 fn invalid(msg: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
 }
@@ -117,18 +144,28 @@ pub fn read_capped(root: &Path, rel: &Path, max: u64) -> io::Result<Option<Vec<u
 
 /// Create the directory `root/rel`; its parent must exist. Fails if
 /// anything is already there.
-pub fn create_dir(root: &Path, rel: &Path, mode: u32) -> io::Result<()> {
+pub fn create_dir(root: &Path, rel: &Path, perms: Perms) -> io::Result<()> {
     let (dir, name) = parent(root, rel)?;
-    let name = cstr(name)?;
-    // SAFETY: `name` is a valid C string that outlives the call.
-    cvt(unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), mode) })?;
+    let c = cstr(name)?;
+    // SAFETY: `c` is a valid C string that outlives the call.
+    cvt(unsafe { libc::mkdirat(dir.as_raw_fd(), c.as_ptr(), perms.mode) })?;
+    if perms.exact {
+        let made = open_at(
+            dir.as_raw_fd(),
+            name,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+            0,
+        )?;
+        perms.apply(&made)?;
+    }
     Ok(())
 }
 
 /// A new file `name` in `dir`, for writing and reading back (the log is
 /// uploaded from the server's own handle). Whatever was at that name before
 /// (a file, a link; not a directory) is removed first, never followed.
-fn create_in(dir: &OwnedFd, name: &OsStr, mode: u32) -> io::Result<File> {
+fn create_in(dir: &OwnedFd, name: &OsStr, perms: Perms) -> io::Result<File> {
+    let mode = perms.mode;
     let flags = libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW;
     let fd = match open_at(dir.as_raw_fd(), name, flags, mode) {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -139,21 +176,22 @@ fn create_in(dir: &OwnedFd, name: &OsStr, mode: u32) -> io::Result<File> {
         }
         other => other?,
     };
+    perms.apply(&fd)?;
     Ok(File::from(fd))
 }
 
 /// Create the file `root/rel` for writing and reading (see [`create_in`]).
-pub fn create_file(root: &Path, rel: &Path, mode: u32) -> io::Result<File> {
+pub fn create_file(root: &Path, rel: &Path, perms: Perms) -> io::Result<File> {
     let (dir, name) = parent(root, rel)?;
-    create_in(&dir, name, mode)
+    create_in(&dir, name, perms)
 }
 
 /// Write `bytes` to `root/rel` atomically: a new temp file beside it
 /// (`name.tmp`), then a rename over it, so a reader never sees half a file.
-pub fn replace_file(root: &Path, rel: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+pub fn replace_file(root: &Path, rel: &Path, bytes: &[u8], perms: Perms) -> io::Result<()> {
     let (dir, name) = parent(root, rel)?;
     let tmp = Path::new(name).with_extension("tmp");
-    let mut file = create_in(&dir, tmp.as_os_str(), mode)?;
+    let mut file = create_in(&dir, tmp.as_os_str(), perms)?;
     file.write_all(bytes)?;
     drop(file);
     let (from, to) = (cstr(tmp.as_os_str())?, cstr(name)?);
@@ -246,12 +284,15 @@ mod tests {
     fn creates_only_new_files_and_never_through_links() {
         let (root, outside) = (TempDir::new(), TempDir::new());
         let r = &root.0;
-        create_dir(r, Path::new("job"), 0o755).unwrap();
-        assert!(create_dir(r, Path::new("job"), 0o755).is_err(), "exists");
+        create_dir(r, Path::new("job"), Perms::umask(0o755)).unwrap();
+        assert!(
+            create_dir(r, Path::new("job"), Perms::umask(0o755)).is_err(),
+            "exists"
+        );
         let target = outside.0.join("target");
         std::fs::write(&target, "untouched").unwrap();
         symlink(&target, r.join("job/params.json")).unwrap();
-        create_file(r, Path::new("job/params.json"), 0o644)
+        create_file(r, Path::new("job/params.json"), Perms::umask(0o644))
             .unwrap()
             .write_all(b"{}")
             .unwrap();
@@ -259,7 +300,13 @@ mod tests {
         assert_eq!(std::fs::read(r.join("job/params.json")).unwrap(), b"{}");
 
         symlink(&target, r.join("job/progress.tmp")).unwrap();
-        replace_file(r, Path::new("job/progress.json"), b"{\"a\":1}", 0o644).unwrap();
+        replace_file(
+            r,
+            Path::new("job/progress.json"),
+            b"{\"a\":1}",
+            Perms::umask(0o644),
+        )
+        .unwrap();
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
         assert_eq!(
             std::fs::read(r.join("job/progress.json")).unwrap(),
@@ -267,9 +314,26 @@ mod tests {
         );
 
         symlink(&outside.0, r.join("job/in")).unwrap();
-        assert!(create_file(r, Path::new("job/in/x"), 0o644).is_err());
-        assert!(create_dir(r, Path::new("job/in/x"), 0o755).is_err());
+        assert!(create_file(r, Path::new("job/in/x"), Perms::umask(0o644)).is_err());
+        assert!(create_dir(r, Path::new("job/in/x"), Perms::umask(0o755)).is_err());
         assert!(!outside.0.join("x").exists());
+    }
+
+    /// N6: exact permissions don't depend on the process's umask (which a
+    /// `JOB_USER` server no longer changes), and keep a setgid bit.
+    #[test]
+    fn exact_permissions_ignore_the_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = TempDir::new();
+        let r = &root.0;
+        create_dir(r, Path::new("job"), Perms::exact(0o2770)).unwrap();
+        create_file(r, Path::new("job/f"), Perms::exact(0o660)).unwrap();
+        replace_file(r, Path::new("job/p.json"), b"{}", Perms::exact(0o660)).unwrap();
+        let mode =
+            |rel: &str| std::fs::metadata(r.join(rel)).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode("job"), 0o2770);
+        assert_eq!(mode("job/f"), 0o660);
+        assert_eq!(mode("job/p.json"), 0o660);
     }
 
     #[test]

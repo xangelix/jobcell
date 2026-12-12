@@ -92,17 +92,17 @@ pub fn redact(url: &str) -> String {
 
 /// Download every input into `root/dir` (an existing directory), writing
 /// progress to `root/progress` (best effort). Both are paths below `root`,
-/// the scratch dir, created through `safefs`. `limit` caps the total bytes
-/// (0 = none).
+/// the scratch dir, created through `safefs` with `perms`. `limit` caps the
+/// total bytes (0 = none).
 pub async fn fetch_all(
     client: &reqwest::Client,
     inputs: &[Input],
-    root: &Path,
+    (root, perms): (&Path, safefs::Perms),
     dir: &Path,
     limit: u64,
     progress: &Path,
 ) -> Result<(), String> {
-    let progress = (root, progress);
+    let progress = (root, progress, perms);
     let mut total = 0u64;
     for (i, input) in inputs.iter().enumerate() {
         let label = format!("fetching input {}/{} ({})", i + 1, inputs.len(), input.name);
@@ -113,7 +113,7 @@ pub async fn fetch_all(
             match fetch_one(
                 client,
                 input,
-                (root, &dir.join(&input.name)),
+                (root, &dir.join(&input.name), perms),
                 limit,
                 total,
                 progress,
@@ -199,10 +199,10 @@ enum Failure {
 async fn fetch_one(
     client: &reqwest::Client,
     input: &Input,
-    (root, dest): (&Path, &Path),
+    (root, dest, perms): (&Path, &Path, safefs::Perms),
     limit: u64,
     already: u64,
-    progress: (&Path, &Path),
+    progress: (&Path, &Path, safefs::Perms),
     label: &str,
 ) -> Result<u64, Failure> {
     let what = format!("input {} ({})", input.name, redact(&input.url));
@@ -238,7 +238,7 @@ async fn fetch_one(
 
     let io = |e: std::io::Error| Failure::Transient(format!("writing {what}: {e}"));
     let (root_dir, dest_rel) = (root.to_path_buf(), dest.to_path_buf());
-    let mut file = safefs::blocking(move || safefs::create_file(&root_dir, &dest_rel, 0o666))
+    let mut file = safefs::blocking(move || safefs::create_file(&root_dir, &dest_rel, perms))
         .await
         .map(tokio::fs::File::from_std)
         .map_err(io)?;
@@ -287,12 +287,16 @@ async fn fetch_one(
 /// Write `{"message": ..., "fraction": ...}` to the job's progress file
 /// `root/rel`, atomically (temp file + rename) so a reader never sees half a
 /// file, and never through a link.
-async fn write_progress((root, rel): (&Path, &Path), message: &str, fraction: Option<f64>) {
+async fn write_progress(
+    (root, rel, perms): (&Path, &Path, safefs::Perms),
+    message: &str,
+    fraction: Option<f64>,
+) {
     let body = serde_json::json!({ "message": message, "fraction": fraction });
     let body = serde_json::to_vec(&body).expect("json");
     let (root, rel) = (root.to_path_buf(), rel.to_path_buf());
     let shown = rel.display().to_string();
-    let written = safefs::blocking(move || safefs::replace_file(&root, &rel, &body, 0o666)).await;
+    let written = safefs::blocking(move || safefs::replace_file(&root, &rel, &body, perms)).await;
     if let Err(e) = written {
         tracing::debug!("writing progress {shown}: {e}");
     }
