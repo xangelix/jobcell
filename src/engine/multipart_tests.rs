@@ -388,3 +388,463 @@ async fn cancelling_a_job_mid_upload_aborts_its_upload() {
         Err(EngineError::NotFound)
     ));
 }
+
+// ------------------------------------------- outputs in the caller's bucket
+
+/// A signature-looking canary in every presigned URL: it must never show up
+/// in a view, an error or a log.
+const SIG: &str = "jcmpsig";
+
+/// An engine whose outputs may go to loopback (the caller's fake store).
+async fn start_for_outputs(s3: &FakeS3, scratch: &TempDir, command: &str) -> Arc<Engine> {
+    let mut cfg = testutil::config(s3, &scratch.0, command, None);
+    cfg.input_allow_private = true;
+    Engine::start(cfg).await.expect("engine starts")
+}
+
+/// A caller's multipart upload of `key` on `caller`, with `parts` part URLs
+/// (presigned-looking; the fake checks no signature), and an abort URL if
+/// `abort`.
+fn caller_upload(
+    caller: &FakeS3,
+    key: &str,
+    part_size: u64,
+    parts: usize,
+    abort: bool,
+) -> crate::job::MultipartOutput {
+    let id = caller.create_upload(key);
+    let url = |q: &str| {
+        format!(
+            "{}/caller/{key}?{q}&X-Amz-Signature={SIG}",
+            caller.endpoint()
+        )
+    };
+    crate::job::MultipartOutput {
+        part_size,
+        part_urls: (1..=parts)
+            .map(|n| url(&format!("partNumber={n}&uploadId={id}")))
+            .collect(),
+        complete_url: url(&format!("uploadId={id}")),
+        abort_url: abort.then(|| url(&format!("uploadId={id}"))),
+    }
+}
+
+fn multipart_output(name: &str, mp: crate::job::MultipartOutput) -> Output {
+    Output {
+        name: name.into(),
+        url: None,
+        multipart: Some(mp),
+    }
+}
+
+async fn submit_outputs(
+    engine: &Arc<Engine>,
+    outputs: Vec<Output>,
+) -> Result<JobView, EngineError> {
+    let sub = Submission {
+        outputs,
+        ..Submission::default()
+    };
+    engine.submit(TENANT, sub, None).await.map(|s| s.view)
+}
+
+fn is_abort(req: &Request) -> bool {
+    req.method == "DELETE" && param(&req.query, "uploadId").is_some()
+}
+
+const PART: u64 = 5 * MIB as u64;
+
+/// A declared multipart output goes to the caller's upload: exactly
+/// ceil(size / part_size) uniform parts to the first part URLs, in order,
+/// then the completion with their ETags; `delivered` shows the part count.
+/// No URL is ever shown or logged, and the caller's store sees only the
+/// presigned requests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_multipart_output_goes_to_the_caller_s_upload() {
+    let logs_before = testutil::logs().len();
+    let (s3, caller, bin, scratch) = (
+        FakeS3::start(),
+        FakeS3::start(),
+        TempDir::new(),
+        TempDir::new(),
+    );
+    let engine = start_for_outputs(&s3, &scratch, &writer(&bin, &[("big.bin", 12 * MIB)])).await;
+    let mp = caller_upload(&caller, "out/big.bin", PART, 4, true);
+    let job = submit_outputs(&engine, vec![multipart_output("big.bin", mp)])
+        .await
+        .unwrap();
+    let v = until(&engine, TENANT, &job.id, 30, |v| v.state.is_terminal())
+        .await
+        .unwrap();
+    assert_eq!(v.state, JobState::Succeeded, "{:?}", v.error);
+    let shown = serde_json::to_string(&v).unwrap();
+    assert!(
+        shown.contains(r#""delivered":[{"name":"big.bin","size":12582912,"parts":3}]"#),
+        "{shown}"
+    );
+    assert!(v.files.is_empty() && !shown.contains(SIG));
+    assert!(caller.object("out/big.bin").unwrap() == copy_of(&bin, "big.bin"));
+    assert_eq!(
+        caller.completed(),
+        [(
+            "out/big.bin".to_string(),
+            vec![PART as usize, PART as usize, 2 * MIB]
+        )]
+    );
+    // The spare fourth URL is never used; nothing is aborted.
+    assert_eq!(count(&caller, |r| is_part(r, 4)), 0);
+    assert_eq!(count(&caller, is_abort), 0);
+    assert!(caller.uploads().is_empty());
+    assert!(
+        caller
+            .requests()
+            .iter()
+            .all(|r| r.header("authorization").is_none())
+    );
+    assert!(s3.keys().iter().all(|k| !k.contains("big.bin")));
+    let logs = testutil::logs();
+    assert!(
+        !logs[logs_before.min(logs.len())..].contains(SIG),
+        "a log line carries a URL's query"
+    );
+}
+
+/// A file that needs more parts than the caller gave URLs for fails the job
+/// before anything is sent, and the caller's upload is aborted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn too_few_part_urls_fail_the_job_before_anything_is_sent() {
+    let (s3, caller, bin, scratch) = (
+        FakeS3::start(),
+        FakeS3::start(),
+        TempDir::new(),
+        TempDir::new(),
+    );
+    let engine = start_for_outputs(&s3, &scratch, &writer(&bin, &[("big.bin", 12 * MIB)])).await;
+    let mp = caller_upload(&caller, "out/big.bin", PART, 2, true);
+    let job = submit_outputs(&engine, vec![multipart_output("big.bin", mp)])
+        .await
+        .unwrap();
+    let v = until(&engine, TENANT, &job.id, 30, |v| v.state.is_terminal())
+        .await
+        .unwrap();
+    assert_eq!(v.state, JobState::Failed);
+    let error = v.error.unwrap();
+    assert!(
+        error.contains("need 3 parts of 5242880 bytes, but 2 part URLs"),
+        "{error}"
+    );
+    assert!(!error.contains(SIG), "{error}");
+    eventually("the caller's upload to be aborted", || {
+        caller.aborted().len() == 1
+    })
+    .await;
+    assert_eq!(count(&caller, |r| r.method == "PUT"), 0);
+    assert_eq!(count(&caller, is_complete), 0);
+}
+
+/// A part or a completion the caller's store refuses fails the job and
+/// aborts the upload (a 200 with an error included); a 5xx is retried.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_part_or_completion_aborts_the_caller_s_upload() {
+    let (s3, caller, bin, scratch) = (
+        FakeS3::start(),
+        FakeS3::start(),
+        TempDir::new(),
+        TempDir::new(),
+    );
+    let engine = start_for_outputs(&s3, &scratch, &writer(&bin, &[("big.bin", 12 * MIB)])).await;
+    let run = async |key: &str| {
+        let mp = caller_upload(&caller, key, PART, 3, true);
+        let job = submit_outputs(&engine, vec![multipart_output("big.bin", mp)])
+            .await
+            .unwrap();
+        until(&engine, TENANT, &job.id, 30, |v| v.state.is_terminal())
+            .await
+            .unwrap()
+    };
+    fail(
+        &caller,
+        1,
+        |r| is_part(r, 2),
+        || s3_error(403, "AccessDenied"),
+    );
+    let v = run("out/a").await;
+    assert_eq!(v.state, JobState::Failed);
+    let error = v.error.unwrap();
+    assert!(
+        error.contains("part 2 of 3") && error.contains("HTTP 403 Forbidden (AccessDenied)"),
+        "{error}"
+    );
+    assert!(!error.contains(SIG), "{error}");
+    eventually("the first abort", || caller.aborted().len() == 1).await;
+
+    let error_200 = || Response::status(200).body("<Error><Code>InvalidPart</Code></Error>");
+    fail(&caller, 1, is_complete, error_200);
+    let v = run("out/b").await;
+    assert_eq!(v.state, JobState::Failed);
+    assert!(
+        v.error.as_deref().unwrap().contains("InvalidPart"),
+        "{:?}",
+        v.error
+    );
+    eventually("the second abort", || caller.aborted().len() == 2).await;
+
+    fail(&caller, 1, |r| is_part(r, 1), || s3_error(503, "SlowDown"));
+    fail(&caller, 1, is_complete, || Response::status(500));
+    let v = run("out/c").await;
+    assert_eq!(v.state, JobState::Succeeded, "{:?}", v.error);
+    assert!(caller.object("out/c").unwrap() == copy_of(&bin, "big.bin"));
+    let aborted: Vec<String> = caller.aborted().into_iter().map(|(k, _)| k).collect();
+    assert_eq!(aborted, ["out/a", "out/b"]);
+}
+
+/// A job that ends without succeeding aborts the multipart outputs it didn't
+/// complete, whenever it ends: failed before uploading, cancelled, or failed
+/// on another output after completing one (which stays). Without an
+/// `abort_url`, the upload is the caller's to clean up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_that_ends_without_succeeding_aborts_what_it_did_not_complete() {
+    let (s3, caller, bin, scratch) = (
+        FakeS3::start(),
+        FakeS3::start(),
+        TempDir::new(),
+        TempDir::new(),
+    );
+    let cmd = script(
+        &bin,
+        "job",
+        "#!/bin/sh\ncase \"$(cat \"$JOB_PARAMS\")\" in\n\
+         '\"fail\"') exit 1 ;;\n'\"wait\"') exec sleep 30 ;;\nesac\n\
+         head -c 6291456 /dev/urandom > \"$JOB_OUTPUT_DIR/a.bin\"\n\
+         head -c 6291456 /dev/urandom > \"$JOB_OUTPUT_DIR/b.bin\"\n",
+    );
+    let engine = start_for_outputs(&s3, &scratch, &cmd).await;
+    let submit = async |params: serde_json::Value, outputs: Vec<Output>| {
+        let sub = Submission {
+            params,
+            outputs,
+            ..Submission::default()
+        };
+        engine.submit(TENANT, sub, None).await.unwrap().view
+    };
+    let aborted = || -> Vec<String> {
+        let mut keys: Vec<String> = caller.aborted().into_iter().map(|(k, _)| k).collect();
+        keys.sort();
+        keys
+    };
+
+    // The command fails: nothing was uploaded, both are aborted, but the
+    // one without an abort URL is left alone.
+    let outputs = vec![
+        multipart_output("a.bin", caller_upload(&caller, "fail/a", PART, 2, true)),
+        multipart_output("b.bin", caller_upload(&caller, "fail/b", PART, 2, false)),
+    ];
+    let job = submit(json!("fail"), outputs).await;
+    until(&engine, TENANT, &job.id, 30, |v| {
+        v.state == JobState::Failed
+    })
+    .await
+    .unwrap();
+    eventually("the abort", || aborted() == ["fail/a"]).await;
+
+    // Cancelled while running.
+    let outputs = vec![multipart_output(
+        "a.bin",
+        caller_upload(&caller, "cancel/a", PART, 2, true),
+    )];
+    let job = submit(json!("wait"), outputs).await;
+    until(&engine, TENANT, &job.id, 30, |v| {
+        v.state == JobState::Running
+    })
+    .await
+    .unwrap();
+    engine.cancel(TENANT, &job.id).await.unwrap();
+    eventually("the abort", || aborted() == ["cancel/a", "fail/a"]).await;
+
+    // One output completes, the other is refused: only that one is aborted.
+    fail(
+        &caller,
+        usize::MAX,
+        |r| r.method == "PUT" && r.path.contains("/mixed/b"),
+        || s3_error(403, "AccessDenied"),
+    );
+    let outputs = vec![
+        multipart_output("a.bin", caller_upload(&caller, "mixed/a", PART, 2, true)),
+        multipart_output("b.bin", caller_upload(&caller, "mixed/b", PART, 2, true)),
+    ];
+    let job = submit(json!({}), outputs).await;
+    let v = until(&engine, TENANT, &job.id, 30, |v| v.state.is_terminal())
+        .await
+        .unwrap();
+    assert_eq!(v.state, JobState::Failed);
+    let completed: Vec<String> = caller.completed().into_iter().map(|(k, _)| k).collect();
+    let expected: Vec<String> = ["cancel/a", "fail/a", "mixed/a", "mixed/b"]
+        .into_iter()
+        .filter(|k| !completed.iter().any(|c| c == k))
+        .map(str::to_string)
+        .collect();
+    eventually("the aborts", || aborted() == expected).await;
+    assert!(completed.iter().all(|k| k == "mixed/a"), "{completed:?}");
+    // Nothing is left but the upload without an abort URL.
+    let left: Vec<String> = caller.uploads().into_iter().map(|(_, u)| u.key).collect();
+    assert_eq!(left, ["fail/b"]);
+}
+
+/// An empty output is one empty part.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_empty_multipart_output_is_one_empty_part() {
+    let (s3, caller, bin, scratch) = (
+        FakeS3::start(),
+        FakeS3::start(),
+        TempDir::new(),
+        TempDir::new(),
+    );
+    let engine = start_for_outputs(&s3, &scratch, &writer(&bin, &[("empty.bin", 0)])).await;
+    let mp = caller_upload(&caller, "out/empty.bin", PART, 1, true);
+    let job = submit_outputs(&engine, vec![multipart_output("empty.bin", mp)])
+        .await
+        .unwrap();
+    let v = until(&engine, TENANT, &job.id, 30, |v| v.state.is_terminal())
+        .await
+        .unwrap();
+    assert_eq!(v.state, JobState::Succeeded, "{:?}", v.error);
+    assert_eq!(v.delivered[0].parts, Some(1));
+    assert_eq!(caller.completed(), [("out/empty.bin".to_string(), vec![0])]);
+    assert_eq!(caller.object("out/empty.bin").unwrap(), b"");
+}
+
+/// What a submit refuses: a part size outside 5 MiB to 5 GiB, no part URLs,
+/// both or neither of `url` and `multipart`, any of its URLs that an
+/// output's `url` couldn't be, and more part URLs than MAX_OUTPUT_PARTS in
+/// all (16 in the tests). No error carries a URL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn submits_with_bad_multipart_outputs_are_refused() {
+    let (s3, scratch) = (FakeS3::start(), TempDir::new());
+    let engine = start(&s3, &scratch, "true").await;
+    let base = |part_size: u64, parts: usize| crate::job::MultipartOutput {
+        part_size,
+        part_urls: (1..=parts)
+            .map(|n| format!("https://store.example.com/b/k?partNumber={n}&X-Amz-Signature={SIG}"))
+            .collect(),
+        complete_url: format!("https://store.example.com/b/k?uploadId=u&X-Amz-Signature={SIG}"),
+        abort_url: Some(format!(
+            "https://store.example.com/b/k?uploadId=u&X-Amz-Signature={SIG}"
+        )),
+    };
+    let refused = async |outputs: Vec<Output>| match submit_outputs(&engine, outputs).await {
+        Err(EngineError::BadRequest(e)) => {
+            assert!(!e.contains(SIG) && !e.contains("store.example.com"), "{e}");
+            e
+        }
+        other => panic!("accepted: {other:?}"),
+    };
+    let accepted = async |outputs: Vec<Output>| {
+        let view = submit_outputs(&engine, outputs).await.expect("accepted");
+        engine.cancel(TENANT, &view.id).await.unwrap();
+    };
+    let one = |mp| vec![multipart_output("big.bin", mp)];
+
+    let e = refused(one(base(PART - 1, 1))).await;
+    assert!(
+        e.contains("output big.bin: part_size must be 5 MiB to 5 GiB"),
+        "{e}"
+    );
+    refused(one(base(5 * 1024 * MIB as u64 + 1, 1))).await;
+    accepted(one(base(PART, 1))).await;
+    accepted(one(base(5 * 1024 * MIB as u64, 1))).await;
+    let e = refused(one(base(PART, 0))).await;
+    assert!(
+        e.contains("part_urls must hold 1 to 10000 URLs, got 0"),
+        "{e}"
+    );
+
+    let mut bad = base(PART, 3);
+    bad.part_urls[1] = format!("ftp://store.example.com/b/k?X-Amz-Signature={SIG}");
+    let e = refused(one(bad)).await;
+    assert_eq!(
+        e,
+        "output big.bin: part_urls[1]: URL must be http(s) with a host"
+    );
+    let mut bad = base(PART, 1);
+    bad.complete_url = format!("http://169.254.169.254/latest?X-Amz-Signature={SIG}");
+    let e = refused(one(bad)).await;
+    assert_eq!(
+        e,
+        "output big.bin: complete_url: URL points at a non-public address"
+    );
+    let mut bad = base(PART, 1);
+    bad.abort_url = Some(format!("not a url {SIG}"));
+    let e = refused(one(bad)).await;
+    assert!(
+        e.starts_with("output big.bin: abort_url: invalid URL"),
+        "{e}"
+    );
+    let mut both = multipart_output("big.bin", base(PART, 1));
+    both.url = Some(format!(
+        "https://store.example.com/b/k?X-Amz-Signature={SIG}"
+    ));
+    let e = refused(vec![both]).await;
+    assert_eq!(e, "output big.bin: give url or multipart, not both");
+    let neither = Output {
+        name: "big.bin".into(),
+        url: None,
+        multipart: None,
+    };
+    assert_eq!(
+        refused(vec![neither]).await,
+        "output big.bin: needs a url or multipart"
+    );
+    let mut bad_name = multipart_output("../big.bin", base(PART, 1));
+    bad_name.name = "../big.bin".into();
+    assert!(
+        refused(vec![bad_name])
+            .await
+            .contains("must match [A-Za-z0-9._-]")
+    );
+
+    // MAX_OUTPUT_PARTS counts every output's part URLs.
+    let split = |a, b| {
+        vec![
+            multipart_output("a.bin", base(PART, a)),
+            multipart_output("b.bin", base(PART, b)),
+        ]
+    };
+    let e = refused(split(10, 7)).await;
+    assert!(e.contains("too many part URLs (17 > 16)"), "{e}");
+    accepted(split(10, 6)).await;
+}
+
+/// Idempotency compares output names only: a resubmit with fresh presigned
+/// URLs (even another part size) replays the job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resubmit_with_fresh_part_urls_replays_the_job() {
+    let (s3, caller, bin, scratch) = (
+        FakeS3::start(),
+        FakeS3::start(),
+        TempDir::new(),
+        TempDir::new(),
+    );
+    let cmd = script(&bin, "slow", "#!/bin/sh\nexec sleep 30\n");
+    let engine = start_for_outputs(&s3, &scratch, &cmd).await;
+    let submit = async |mp, name: &str| {
+        let sub = Submission {
+            outputs: vec![multipart_output(name, mp)],
+            ..Submission::default()
+        };
+        engine.submit(TENANT, sub, Some("same-key".into())).await
+    };
+    let first = submit(caller_upload(&caller, "k", PART, 2, true), "out.bin")
+        .await
+        .unwrap();
+    let again = submit(caller_upload(&caller, "k", 2 * PART, 5, false), "out.bin")
+        .await
+        .unwrap();
+    assert!(again.replayed && again.view.id == first.view.id);
+    let other = submit(caller_upload(&caller, "k", PART, 2, true), "other.bin").await;
+    assert!(
+        matches!(other, Err(EngineError::Conflict(_))),
+        "{:?}",
+        other.err()
+    );
+    engine.cancel(TENANT, &first.view.id).await.unwrap();
+}

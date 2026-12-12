@@ -8,6 +8,10 @@
 //! literals and redirects, and the connection goes to exactly the addresses
 //! that were checked: proxy settings are ignored. `INPUT_ALLOW_PRIVATE=true`
 //! lifts it, for local setups where inputs live on a private object store.
+//!
+//! Declared outputs go the other way, by the same rules: one `PUT` to a URL,
+//! or the parts of a multipart upload the caller started in its own bucket,
+//! each request presigned by the caller ([`deliver`]).
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
@@ -19,8 +23,8 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::{StatusCode, Url};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
-use crate::job::{Input, Output};
-use crate::safefs;
+use crate::job::{Input, MultipartOutput, Output};
+use crate::{multipart, safefs};
 
 /// Longest a download may go without receiving a byte.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -51,9 +55,57 @@ pub fn client(allow_private: bool) -> reqwest::Client {
         .expect("static reqwest config")
 }
 
-/// Check a submitted input or output: a safe file name and an http(s) URL.
-/// The error names the entry, for the caller to prefix ("input …").
+/// Check a submitted input: a safe file name and an http(s) URL. The error
+/// names the entry, for the caller to prefix ("input …").
 pub fn validate(name: &str, url: &str, allow_private: bool) -> Result<(), String> {
+    check_name(name)?;
+    check_url(name, url, allow_private)
+}
+
+/// Check a submitted output: a safe file name and either a `url` or a
+/// `multipart` upload, whose every URL is held to the rules of `url` (and of
+/// input URLs). Returns how many part URLs it gives. The error names the
+/// entry and the field, never the URL, for the caller to prefix ("output …").
+pub fn validate_output(output: &Output, allow_private: bool) -> Result<usize, String> {
+    let name = output.name.as_str();
+    check_name(name)?;
+    let mp = match (&output.url, &output.multipart) {
+        (Some(url), None) => return check_url(name, url, allow_private).map(|()| 0),
+        (None, Some(mp)) => mp,
+        (Some(_), Some(_)) => return Err(format!("{name}: give url or multipart, not both")),
+        (None, None) => return Err(format!("{name}: needs a url or multipart")),
+    };
+    if !(multipart::MIN_PART..=multipart::MAX_PART).contains(&mp.part_size) {
+        return Err(format!(
+            "{name}: part_size must be 5 MiB to 5 GiB ({} to {} bytes), got {}",
+            multipart::MIN_PART,
+            multipart::MAX_PART,
+            mp.part_size
+        ));
+    }
+    if mp.part_urls.is_empty() || mp.part_urls.len() as u64 > multipart::MAX_PARTS {
+        return Err(format!(
+            "{name}: part_urls must hold 1 to {} URLs, got {}",
+            multipart::MAX_PARTS,
+            mp.part_urls.len()
+        ));
+    }
+    for (i, url) in mp.part_urls.iter().enumerate() {
+        check_url(&format!("{name}: part_urls[{i}]"), url, allow_private)?;
+    }
+    check_url(
+        &format!("{name}: complete_url"),
+        &mp.complete_url,
+        allow_private,
+    )?;
+    if let Some(url) = &mp.abort_url {
+        check_url(&format!("{name}: abort_url"), url, allow_private)?;
+    }
+    Ok(mp.part_urls.len())
+}
+
+/// A file name of `[A-Za-z0-9._-]{1,128}`, not starting with a dot.
+fn check_name(name: &str) -> Result<(), String> {
     let name_ok = !name.is_empty()
         && name.len() <= 128
         && !name.starts_with('.')
@@ -65,12 +117,18 @@ pub fn validate(name: &str, url: &str, allow_private: bool) -> Result<(), String
             "name {name:?} must match [A-Za-z0-9._-]{{1,128}} and not start with '.'"
         ));
     }
-    let url = Url::parse(url).map_err(|e| format!("{name}: invalid URL: {e}"))?;
+    Ok(())
+}
+
+/// An http(s) URL with a host, not at a literal non-public address unless
+/// `allow_private`. Errors start with `label` and never carry the URL.
+fn check_url(label: &str, url: &str, allow_private: bool) -> Result<(), String> {
+    let url = Url::parse(url).map_err(|e| format!("{label}: invalid URL: {e}"))?;
     if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
-        return Err(format!("{name}: URL must be http(s) with a host"));
+        return Err(format!("{label}: URL must be http(s) with a host"));
     }
     if !allow_private && literal_non_public(&url) {
-        return Err(format!("{name}: URL points at a non-public address"));
+        return Err(format!("{label}: URL points at a non-public address"));
     }
     Ok(())
 }
@@ -142,14 +200,40 @@ pub async fn fetch_all(
     Ok(())
 }
 
-/// Upload a finished output, already open, to its URL: one `PUT`, at most
-/// 5 GiB, retried on network errors, `5xx` and `429`. Returns the size.
+/// A delivered output: its size, and the parts of a multipart one.
+pub struct Delivered {
+    pub size: u64,
+    pub parts: Option<u64>,
+}
+
+/// Upload a finished output, already open: one `PUT` to its `url` (at most
+/// 5 GiB), or its `multipart` upload's parts, `concurrency` at once, and the
+/// completion. Every request is retried on network errors, `5xx` and `429`.
+/// A failed multipart output is not aborted here: the job's end does that,
+/// for every multipart output it didn't complete.
 pub async fn deliver(
     client: &reqwest::Client,
     file: std::fs::File,
     output: &Output,
+    concurrency: usize,
+) -> Result<Delivered, String> {
+    match (&output.url, &output.multipart) {
+        (_, Some(mp)) => deliver_parts(client, file, &output.name, mp, concurrency).await,
+        (Some(url), None) => put_output(client, file, &output.name, url)
+            .await
+            .map(|size| Delivered { size, parts: None }),
+        (None, None) => Err(format!("output {} has no URL", output.name)),
+    }
+}
+
+/// One `PUT` of the whole file to `url`.
+async fn put_output(
+    client: &reqwest::Client,
+    file: std::fs::File,
+    name: &str,
+    url: &str,
 ) -> Result<u64, String> {
-    let what = format!("output {} ({})", output.name, redact(&output.url));
+    let what = format!("output {name} ({})", redact(url));
     let mut attempt = 0;
     loop {
         attempt += 1;
@@ -167,7 +251,7 @@ pub async fn deliver(
             return Err(format!("{what} is larger than a single PUT allows (5 GiB)"));
         }
         let sent = client
-            .put(&output.url)
+            .put(url)
             .header("content-length", len)
             .body(reqwest::Body::from(file))
             .send()
@@ -189,6 +273,153 @@ pub async fn deliver(
         }
         tracing::warn!("{failure} (attempt {attempt}, retrying)");
         tokio::time::sleep(Duration::from_secs(2u64.pow(attempt))).await;
+    }
+}
+
+/// The parts of `file` to a caller's multipart upload, then its completion.
+/// Fails before sending anything if the file needs more parts than `mp`
+/// has URLs for.
+async fn deliver_parts(
+    client: &reqwest::Client,
+    file: std::fs::File,
+    name: &str,
+    mp: &MultipartOutput,
+    concurrency: usize,
+) -> Result<Delivered, String> {
+    let what = format!("output {name} ({})", redact(&mp.complete_url));
+    let len = file.metadata().map_err(|e| format!("{what}: {e}"))?.len();
+    let count = multipart::part_count(len, mp.part_size);
+    if count > mp.part_urls.len() as u64 {
+        return Err(format!(
+            "{what}: {len} bytes need {count} parts of {} bytes, but {} part URLs were given",
+            mp.part_size,
+            mp.part_urls.len()
+        ));
+    }
+    let file = Arc::new(file);
+    let etags = multipart::each_part(count, concurrency, |n| {
+        let (offset, part_len) = multipart::part_range(n, mp.part_size, len);
+        let url = mp.part_urls[(n - 1) as usize].as_str();
+        let file = &file;
+        async move {
+            let part = format!("output {name}: part {n} of {count} ({})", redact(url));
+            multipart::retry(&part, Attempt::transient, || async {
+                let resp = client
+                    .put(url)
+                    .header("content-length", part_len)
+                    .body(multipart::body(file, offset, part_len))
+                    .send()
+                    .await
+                    .map_err(|e| Attempt::network(&part, e))?;
+                let resp = Attempt::check(&part, resp).await?;
+                resp.headers()
+                    .get(reqwest::header::ETAG)
+                    .and_then(|v| v.to_str().ok())
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string)
+                    .ok_or_else(|| Attempt::permanent(format!("{part}: no ETag in the answer")))
+            })
+            .await
+            .map_err(|a| a.0)
+        }
+    })
+    .await?;
+    let xml = multipart::complete_xml(&etags);
+    let completing = format!("completing {what}");
+    multipart::retry(&completing, Attempt::transient, || async {
+        let resp = client
+            .post(&mp.complete_url)
+            .header("content-type", "application/xml")
+            .body(xml.clone())
+            .send()
+            .await
+            .map_err(|e| Attempt::network(&completing, e))?;
+        let body = Attempt::check(&completing, resp)
+            .await?
+            .text()
+            .await
+            .map_err(|e| Attempt::network(&completing, e))?;
+        multipart::check_complete(&body)
+            .map_err(|f| Attempt(format!("{completing}: {}", f.detail), f.transient))
+    })
+    .await
+    .map_err(|a| a.0)?;
+    Ok(Delivered {
+        size: len,
+        parts: Some(count),
+    })
+}
+
+/// Abort a multipart output through its `abort_url`, if it has one (the job
+/// ended without completing it): best effort, retried, and logged. An upload
+/// that is already gone is fine.
+pub async fn abort(client: &reqwest::Client, output: &Output) {
+    let Some(url) = output
+        .multipart
+        .as_ref()
+        .and_then(|mp| mp.abort_url.as_deref())
+    else {
+        return;
+    };
+    let what = format!("aborting output {} ({})", output.name, redact(url));
+    let aborted = multipart::retry(&what, Attempt::transient, || async {
+        let resp = client
+            .delete(url)
+            .send()
+            .await
+            .map_err(|e| Attempt::network(&what, e))?;
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        Attempt::check(&what, resp).await.map(drop)
+    })
+    .await;
+    match aborted {
+        Ok(()) => tracing::info!("aborted output {}", output.name),
+        Err(a) => tracing::warn!("{}", a.0),
+    }
+}
+
+/// A failed request of a multipart output: what went wrong (no URL in it),
+/// and whether another attempt may help.
+struct Attempt(String, bool);
+
+impl std::fmt::Display for Attempt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Attempt {
+    fn transient(&self) -> bool {
+        self.1
+    }
+
+    fn permanent(msg: String) -> Self {
+        Attempt(msg, false)
+    }
+
+    fn network(what: &str, e: reqwest::Error) -> Self {
+        Attempt(format!("{what}: {}", error_chain(&e.without_url())), true)
+    }
+
+    /// The response if it is a `2xx`; otherwise its status, and the S3 error
+    /// code from its body if there is one (only the code: an error body can
+    /// echo the request, presigned query and all).
+    async fn check(what: &str, resp: reqwest::Response) -> Result<reqwest::Response, Attempt> {
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(resp);
+        }
+        let body = resp.text().await.unwrap_or_default();
+        let code = crate::s3::tag(&body, "Code")
+            .filter(|c| {
+                !c.is_empty() && c.len() <= 64 && c.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
+            .map(|c| format!(" ({c})"))
+            .unwrap_or_default();
+        let transient = status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS;
+        Err(Attempt(format!("{what}: HTTP {status}{code}"), transient))
     }
 }
 

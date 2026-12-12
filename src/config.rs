@@ -55,6 +55,8 @@ pub struct Config {
     /// addresses. Off by default: a tenant shouldn't be able to make the
     /// server fetch from its own network (cloud metadata endpoints, ...).
     pub input_allow_private: bool,
+    /// Part URLs one job's outputs may give, all of them together.
+    pub max_output_parts: usize,
 
     pub result_ttl: Duration,
     pub presign_ttl: Duration,
@@ -162,6 +164,15 @@ fn part_size_mib(mib: u64) -> Result<u64, String> {
         Err(format!(
             "S3_PART_SIZE_MIB must be 5 to 5120 (5 MiB to 5 GiB), got {mib}"
         ))
+    }
+}
+
+/// `MAX_OUTPUT_PARTS`: an upload has at most 10,000 parts.
+fn max_output_parts(n: usize) -> Result<usize, String> {
+    if (1..=crate::multipart::MAX_PARTS as usize).contains(&n) {
+        Ok(n)
+    } else {
+        Err(format!("MAX_OUTPUT_PARTS must be 1 to 10000, got {n}"))
     }
 }
 
@@ -335,6 +346,7 @@ impl Config {
             max_inputs: num("MAX_INPUTS", 16)?,
             max_input_bytes: num("MAX_INPUT_BYTES", 64 * 1024 * 1024 * 1024u64)?,
             input_allow_private: flag("INPUT_ALLOW_PRIVATE", false)?,
+            max_output_parts: max_output_parts(num("MAX_OUTPUT_PARTS", 1000)?)?,
 
             result_ttl,
             presign_ttl: Duration::from_secs(num("PRESIGN_TTL_SECS", 3600)?),
@@ -347,5 +359,23 @@ impl Config {
             return Err("PRESIGN_TTL_SECS cannot exceed 7 days (SigV4 limit)".into());
         }
         Ok(cfg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn part_settings_stay_within_s3_s_bounds() {
+        assert_eq!(part_size_mib(64), Ok(64 * 1024 * 1024));
+        assert_eq!(part_size_mib(5), Ok(5 * 1024 * 1024));
+        assert_eq!(part_size_mib(5120), Ok(5 * 1024 * 1024 * 1024));
+        assert!(
+            part_size_mib(4).is_err() && part_size_mib(5121).is_err() && part_size_mib(0).is_err()
+        );
+        assert_eq!(max_output_parts(1), Ok(1));
+        assert_eq!(max_output_parts(10_000), Ok(10_000));
+        assert!(max_output_parts(0).is_err() && max_output_parts(10_001).is_err());
     }
 }

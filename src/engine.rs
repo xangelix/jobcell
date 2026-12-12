@@ -86,6 +86,9 @@ struct JobCell {
     /// Set (under `persist`) once the job's objects are being deleted:
     /// nothing may write its manifest again.
     deleted: AtomicBool,
+    /// The outputs delivered so far in this run: a job that ends without
+    /// succeeding aborts the multipart ones it didn't complete.
+    delivered: Mutex<Vec<String>>,
 }
 
 impl JobCell {
@@ -96,6 +99,7 @@ impl JobCell {
             persist: tokio::sync::Mutex::new(()),
             wake: Notify::new(),
             deleted: AtomicBool::new(false),
+            delivered: Mutex::default(),
         })
     }
 
@@ -461,9 +465,9 @@ impl Engine {
                 )));
             }
         }
-        let mut names = std::collections::HashSet::new();
+        let (mut names, mut part_urls) = (std::collections::HashSet::new(), 0);
         for output in &outputs {
-            fetch::validate(&output.name, &output.url, self.cfg.input_allow_private)
+            part_urls += fetch::validate_output(output, self.cfg.input_allow_private)
                 .map_err(|e| EngineError::BadRequest(format!("output {e}")))?;
             if !names.insert(output.name.as_str()) {
                 return Err(EngineError::BadRequest(format!(
@@ -471,6 +475,13 @@ impl Engine {
                     output.name
                 )));
             }
+        }
+        if part_urls > self.cfg.max_output_parts {
+            return Err(EngineError::BadRequest(format!(
+                "too many part URLs ({part_urls} > {}): a job's outputs may have \
+                 MAX_OUTPUT_PARTS in all",
+                self.cfg.max_output_parts
+            )));
         }
 
         let Some(key) = idempotency_key else {
@@ -1097,12 +1108,23 @@ impl Engine {
                     .await
                     .map_err(|e| format!("reading result {name}: {e}"))?;
                 if let Some(output) = m.outputs.iter().find(|o| o.name == name) {
-                    let size = fetch::deliver(&self.http, file, output).await?;
+                    let concurrency = self.cfg.upload_concurrency;
+                    let done = fetch::deliver(&self.http, file, output, concurrency).await?;
+                    self.cell(id).delivered.lock().unwrap().push(name.clone());
+                    let parts = done
+                        .parts
+                        .map(|n| format!(", {n} parts"))
+                        .unwrap_or_default();
                     tracing::info!(
-                        "delivered {name} ({size} bytes) to {}",
-                        fetch::redact(&output.url)
+                        "delivered {name} ({} bytes{parts}) to {}",
+                        done.size,
+                        fetch::redact(output.target())
                     );
-                    delivered.push(FileEntry { name, size });
+                    delivered.push(FileEntry {
+                        name,
+                        size: done.size,
+                        parts: done.parts,
+                    });
                 } else {
                     let key = self.store.file_key(&m.tenant, &m.id, &name);
                     let size = self
@@ -1111,7 +1133,11 @@ impl Engine {
                         .await
                         .map_err(|e| format!("uploading {name}: {e}"))?;
                     tracing::info!("uploaded {name} ({size} bytes)");
-                    files.push(FileEntry { name, size });
+                    files.push(FileEntry {
+                        name,
+                        size,
+                        parts: None,
+                    });
                 }
             }
             if let Some(missing) = m
@@ -1343,6 +1369,24 @@ impl Engine {
         Some(String::from_utf8_lossy(&bytes).into_owned())
     }
 
+    /// The job ended without succeeding: abort its multipart outputs that it
+    /// didn't complete (`delivered`), through their `abort_url`s, in the
+    /// background. Not for a job interrupted by a shutdown: its re-run sends
+    /// the parts again, to the same uploads.
+    fn abort_outputs(&self, m: &Manifest, delivered: &[String]) {
+        for output in &m.outputs {
+            let abortable = output
+                .multipart
+                .as_ref()
+                .is_some_and(|mp| mp.abort_url.is_some());
+            if abortable && !delivered.contains(&output.name) {
+                let (client, output) = (self.http.clone(), output.clone());
+                let task = async move { fetch::abort(&client, &output).await };
+                tokio::spawn(task.instrument(tracing::Span::current()));
+            }
+        }
+    }
+
     /// Upload the job log (best effort) and record that it exists. From the
     /// server's own handle on it: never by path.
     async fn with_log(&self, id: &str, log: &std::fs::File, outcome: Outcome) -> Outcome {
@@ -1371,6 +1415,10 @@ impl Engine {
             return self.finish_cancelled(id, &cell).await;
         }
 
+        if let Outcome::Failed(_) = outcome {
+            let delivered = cell.delivered.lock().unwrap().clone();
+            self.abort_outputs(&cell.manifest.borrow(), &delivered);
+        }
         let finished = now();
         let expires = finished + self.cfg.result_ttl.as_secs();
         let (state, error, files) = match outcome {
@@ -1429,6 +1477,7 @@ impl Engine {
             m.expires_at = Some(t);
         });
         let m = cell.manifest.borrow().clone();
+        self.abort_outputs(&m, &cell.delivered.lock().unwrap());
         let delivering =
             self.deliverers.lock().unwrap().contains_key(id) && webhook::next_pending(&m).is_some();
         if delivering {
@@ -1493,6 +1542,7 @@ impl Engine {
                 m.expires_at = Some(t + self.cfg.result_ttl.as_secs());
                 set_state(&mut m, JobState::Failed, t);
                 self.store.put_manifest(&m).await?;
+                self.abort_outputs(&m, &[]);
                 if webhook::next_pending(&m).is_some() {
                     owed.push(m);
                 }

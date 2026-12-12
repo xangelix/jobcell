@@ -804,6 +804,7 @@ pub fn config_for(
         max_inputs: 4,
         max_input_bytes: 0,
         input_allow_private: false,
+        max_output_parts: 16,
         result_ttl: Duration::from_secs(3600),
         presign_ttl: Duration::from_secs(600),
         janitor_interval: Duration::from_secs(3600),

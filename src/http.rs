@@ -4,7 +4,9 @@
 //! ```text
 //! GET    /healthz                     no auth
 //! GET    /status                       -> capacity (slots, running, queued)
-//! POST   /jobs   {"params": <any json>, "inputs": [{"name", "url"}], "outputs": [{"name", "url"}],
+//! POST   /jobs   {"params": <any json>, "inputs": [{"name", "url"}],
+//!                 "outputs": [{"name", "url"} | {"name", "multipart": {"part_size", "part_urls",
+//!                 "complete_url", "abort_url"}}],
 //!                 "callback_url": "https://…", "callback_events": ["succeeded", …]}
 //!                [Idempotency-Key: <key>]  -> 202 job (200 if the key replayed a job)
 //! GET    /jobs                         -> [job]   (no download URLs)
@@ -147,10 +149,18 @@ macro_rules! tri {
 }
 
 /// The most a `POST /jobs` body may hold: params plus headroom for the
-/// envelope, the input and output URLs (presigned URLs run to a couple of
-/// KB) and the webhook fields.
+/// envelope, 8 KiB for each input and output URL (presigned URLs run to a
+/// couple of KB), as much for each of an output's part URLs and for the
+/// completion and abort URLs that stand in for its `url`, and the webhook
+/// fields. With the defaults, about 8.6 MB.
 fn body_limit(cfg: &crate::config::Config) -> usize {
-    cfg.max_params_bytes + 4096 + cfg.max_inputs * 2 * 8192 + crate::webhook::MAX_URL_BYTES + 512
+    const URL: usize = 8192;
+    cfg.max_params_bytes
+        + 4096
+        + cfg.max_inputs * 2 * URL
+        + (cfg.max_output_parts + cfg.max_inputs) * URL
+        + crate::webhook::MAX_URL_BYTES
+        + 512
 }
 
 /// The request's body, at most `limit` bytes (`413` past it). Read only once
@@ -322,6 +332,63 @@ mod tests {
         let (req, payload) = parts(b"", Some("11"));
         let refused = read_body(&req, payload, 10).await.unwrap_err();
         assert_eq!(refused.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    /// The largest body the defaults allow fits the body limit: the most
+    /// params, inputs and outputs, every URL 8,000 bytes, and the most part
+    /// URLs, with each multipart output's completion and abort URLs.
+    #[test]
+    fn the_body_limit_holds_the_largest_submit() {
+        let s3 = crate::testutil::FakeS3::start();
+        let mut cfg =
+            crate::testutil::config(&s3, std::path::Path::new("/nonexistent"), "true", None);
+        (cfg.max_params_bytes, cfg.max_inputs, cfg.max_output_parts) = (65_536, 16, 1000);
+        let url = |n: usize| format!("https://store.example.com/{n}/{}", "a".repeat(7960));
+        let params = serde_json::json!({ "p": "x".repeat(cfg.max_params_bytes - 8) });
+        assert_eq!(
+            serde_json::to_vec(&params).unwrap().len(),
+            cfg.max_params_bytes
+        );
+        let inputs: Vec<_> = (0..16)
+            .map(|n| serde_json::json!({"name": format!("input-{n}.bin"), "url": url(n)}))
+            .collect();
+        let outputs: Vec<_> = (0..16)
+            .map(|n| {
+                let part_urls: Vec<String> = (0..1000 / 16 + usize::from(n < 1000 % 16))
+                    .map(url)
+                    .collect();
+                serde_json::json!({"name": format!("output-{n}.bin"), "multipart": {
+                    "part_size": 5_368_709_120u64, "part_urls": part_urls,
+                    "complete_url": url(n), "abort_url": url(n)}})
+            })
+            .collect();
+        let body = serde_json::json!({
+            "params": params, "inputs": inputs, "outputs": outputs,
+            "callback_url": url(0)[..2048].to_string(),
+            "callback_events": ["queued", "running", "uploading", "succeeded", "failed", "cancelled"],
+        });
+        let body = serde_json::to_vec(&body).unwrap();
+        let limit = body_limit(&cfg);
+        eprintln!("the largest submit: {} bytes, limit {limit}", body.len());
+        assert!(body.len() <= limit, "{} > {limit}", body.len());
+        let parsed: SubmitBody = serde_json::from_slice(&body).unwrap();
+        let parts: usize = parsed
+            .outputs
+            .iter()
+            .map(|o| o.multipart.as_ref().unwrap().part_urls.len())
+            .sum();
+        assert_eq!(parts, 1000);
+    }
+
+    #[test]
+    fn a_misspelled_multipart_field_is_a_parse_error() {
+        let ok = r#"{"outputs": [{"name": "a", "multipart": {"part_size": 5242880,
+            "part_urls": ["https://s.example.com/1"], "complete_url": "https://s.example.com/c"}}]}"#;
+        assert!(parse(ok).unwrap().outputs[0].multipart.is_some());
+        let typo = ok.replace("complete_url\": \"https://s.example.com/c\"",
+            "complete_url\": \"https://s.example.com/c\", \"abort_urls\": \"https://s.example.com/x\"");
+        let e = parse(&typo).err().expect("an unknown field");
+        assert!(e.to_string().contains("unknown field `abort_urls`"), "{e}");
     }
 
     #[test]

@@ -44,19 +44,59 @@ pub struct Input {
 }
 
 /// A result the caller wants somewhere else: when the job succeeds, the
-/// file `$JOB_OUTPUT_DIR/{name}` is uploaded with one `PUT` to `url`
-/// (typically presigned into the caller's own bucket) instead of being kept
-/// in the server's bucket. Like input URLs, it is never returned by the API.
+/// file `$JOB_OUTPUT_DIR/{name}` is uploaded to the caller's storage instead
+/// of being kept in the server's bucket, either with one `PUT` to `url`
+/// (typically presigned, at most 5 GiB) or as the parts of a multipart
+/// upload the caller started (`multipart`, up to 5 TiB). Exactly one of the
+/// two. Like input URLs, none of its URLs is ever returned by the API.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Output {
     pub name: String,
-    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multipart: Option<MultipartOutput>,
+}
+
+impl Output {
+    /// Where the output goes (`url`, or the completion's URL), for logs and
+    /// errors, redacted (`fetch::redact`).
+    pub fn target(&self) -> &str {
+        match (&self.url, &self.multipart) {
+            (Some(url), _) => url,
+            (None, Some(mp)) => &mp.complete_url,
+            (None, None) => "",
+        }
+    }
+}
+
+/// A multipart upload the caller created in its own bucket
+/// (`CreateMultipartUpload`), with each request the server makes presigned.
+/// The server sends exactly `ceil(size / part_size)` parts (one for an empty
+/// file), every one `part_size` bytes but the last, to the first part URLs
+/// in order, then completes the upload; when the job ends without completing
+/// it (it fails, or is cancelled), it aborts it through `abort_url`.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct MultipartOutput {
+    /// Every part's size but the last one's: 5 MiB to 5 GiB.
+    pub part_size: u64,
+    /// Presigned `UploadPart` URLs (`PUT`), part 1 first.
+    pub part_urls: Vec<String>,
+    /// Presigned `CompleteMultipartUpload` (`POST`).
+    pub complete_url: String,
+    /// Presigned `AbortMultipartUpload` (`DELETE`), optional.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abort_url: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct FileEntry {
     pub name: String,
     pub size: u64,
+    /// A multipart output: how many parts it went up in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parts: Option<u64>,
 }
 
 /// Persisted at `jobs/{tenant}/{id}/manifest.json`. This is the only job state

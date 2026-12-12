@@ -1061,7 +1061,8 @@ async fn l1_a_cancelled_job_keeps_only_what_its_webhook_needs() {
     sub.params = serde_json::json!({"patient": "jcfix-param-canary"});
     sub.outputs = vec![crate::job::Output {
         name: "out.bin".into(),
-        url: "https://example.invalid/out.bin?X-Amz-Signature=jcfixsigcanary".into(),
+        url: Some("https://example.invalid/out.bin?X-Amz-Signature=jcfixsigcanary".into()),
+        multipart: None,
     }];
     let view = submit_and_cancel(&h.engine, TENANT, sub).await.unwrap();
     received(&rx, 1).await;
