@@ -2,6 +2,7 @@ mod config;
 mod engine;
 mod fetch;
 mod http;
+mod isolation;
 mod job;
 mod s3;
 mod safefs;

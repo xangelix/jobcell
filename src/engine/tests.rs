@@ -1,7 +1,8 @@
 //! Isolation, end to end on the fake S3 (`testutil.rs`): what a job leaves in
 //! the bucket or in its work dir is never taken for the server's own state,
-//! and never makes the server read anything else. Each test is a regression
-//! test for a finding of the security review; its doc says which.
+//! never makes the server read anything else, and the job can't read the
+//! server's secrets. Each test is a regression test for a finding of the
+//! security review; its doc says which.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -492,4 +493,47 @@ async fn h3_worker_mode_keeps_the_log_and_results() {
         .object(&format!("jobs/test/{TENANT}/{}/job.log", a.id))
         .unwrap_or_default();
     assert!(contains(&log, "working on it"), "{log:?}");
+}
+
+// ------------------------------------------------------------------ H2
+
+/// H2 (review test R5): the job command runs as the server's user, but it
+/// can't read the server's environment (S3 keys, API keys) through
+/// `/proc/$PPID/environ`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_a_job_cannot_read_the_server_s_environment() {
+    let (s3, bin, scratch) = (FakeS3::start(), TempDir::new(), TempDir::new());
+    let cmd = script(
+        &bin,
+        "curious-job",
+        "#!/bin/sh\ntr '\\0' '\\n' < /proc/$PPID/environ > \"$JOB_OUTPUT_DIR/parent-environ.txt\"\n\
+         echo \"$PPID\" > \"$JOB_OUTPUT_DIR/ppid.txt\"\ntrue\n",
+    );
+    let engine = start(&s3, &scratch, &cmd).await;
+    let a = submit(&engine, TENANT, json!({})).await;
+    let v = until(&engine, TENANT, &a.id, 20, |v| v.state.is_terminal())
+        .await
+        .expect("the job ends");
+    assert_eq!(v.state, JobState::Succeeded, "{:?}", v.error);
+    let file = |n: &str| {
+        s3.object(&format!("jobs/test/{TENANT}/{}/files/{n}", a.id))
+            .unwrap_or_default()
+    };
+    let ppid = String::from_utf8_lossy(&file("ppid.txt"))
+        .trim()
+        .to_string();
+    assert_eq!(
+        ppid,
+        std::process::id().to_string(),
+        "the job's parent is the server"
+    );
+    let environ = file("parent-environ.txt");
+    eprintln!(
+        "H2: the job read {} bytes of the server's environ",
+        environ.len()
+    );
+    assert!(
+        !contains(&environ, "PATH="),
+        "the job read the server's environment from /proc/$PPID/environ"
+    );
 }

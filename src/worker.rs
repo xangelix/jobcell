@@ -30,8 +30,6 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
-use crate::config::SECRET_ENV;
-
 /// Where a worker's log lines go while it runs a job.
 type LogSink = Arc<Mutex<Option<File>>>;
 
@@ -91,9 +89,7 @@ impl Worker {
             // Own process group, so killing it takes its children too.
             .process_group(0)
             .kill_on_drop(true);
-        for k in SECRET_ENV {
-            cmd.env_remove(k);
-        }
+        crate::isolation::scrub_env(&mut cmd);
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("starting {}: {e}", command.display()))?;

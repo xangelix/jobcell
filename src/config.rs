@@ -50,9 +50,6 @@ pub struct Config {
     pub max_wait: Duration,
 }
 
-/// Env vars a job command must never see (the server's own secrets).
-pub const SECRET_ENV: &[&str] = &["API_KEYS", "S3_ACCESS_KEY", "S3_SECRET_KEY"];
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JobMode {
     /// `JOB_COMMAND` runs once per job (the default).

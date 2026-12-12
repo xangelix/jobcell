@@ -15,8 +15,9 @@ use tokio::process::Command;
 use tokio::sync::{Semaphore, mpsc, watch};
 use tracing::Instrument as _;
 
-use crate::config::{Config, JobMode, SECRET_ENV};
+use crate::config::{Config, JobMode};
 use crate::fetch;
+use crate::isolation;
 use crate::job::{
     FileEntry, FileView, Input, JobState, JobView, Manifest, Output, StatusView, now,
 };
@@ -172,6 +173,9 @@ pub enum CancelResult {
 
 impl Engine {
     pub async fn start(cfg: Config) -> Result<Arc<Self>, String> {
+        // Before any job runs: jobs must not read this process's memory
+        // or environment.
+        isolation::protect_server()?;
         let store = Store::new(&cfg)?;
 
         // RustFS may still be starting; retry the first contact for a bit.
@@ -841,9 +845,7 @@ impl Engine {
                 // Own process group so we can kill the whole tree on cancel/timeout.
                 .process_group(0)
                 .kill_on_drop(true);
-            for k in SECRET_ENV {
-                cmd.env_remove(k);
-            }
+            isolation::scrub_env(&mut cmd);
             cmd.spawn()
         })();
         let mut child =
