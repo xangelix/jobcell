@@ -2146,3 +2146,46 @@ async fn n2_a_cancel_while_the_job_is_recorded_is_not_lost() {
         got.map(|v| v.state)
     );
 }
+
+/// Review N4: a failed job's view didn't say which of its uploads the
+/// server aborts, so a caller couldn't tell an upload left in its bucket
+/// (never begun in this run, an abort dropped from a full queue) from one
+/// being aborted. The view lists each multipart output it didn't complete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn n4_a_failed_job_says_what_became_of_each_upload() {
+    let (s3, caller, bin, scratch) = (
+        FakeS3::start(),
+        FakeS3::start(),
+        TempDir::new(),
+        TempDir::new(),
+    );
+    // a.bin is delivered first (outputs go in name order) and refused.
+    fail(
+        &caller,
+        usize::MAX,
+        |r| r.method == "PUT" && r.path.contains("/r4a"),
+        || s3_error(403, "AccessDenied"),
+    );
+    let cmd = writer(&bin, &[("a.bin", 1024), ("b.bin", 1024), ("c.bin", 1024)]);
+    let engine = start_for_outputs(&s3, &scratch, &cmd).await;
+    let mut no_abort = caller_upload(&caller, "r4c", PART, 1, true);
+    no_abort.abort_url = None;
+    let outputs = vec![
+        multipart_output("a.bin", caller_upload(&caller, "r4a", PART, 1, true)),
+        multipart_output("b.bin", caller_upload(&caller, "r4b", PART, 1, true)),
+        multipart_output("c.bin", no_abort),
+    ];
+    let job = submit_outputs(&engine, outputs).await.unwrap();
+    let v = finished(&engine, &job.id).await;
+    assert_eq!(v.state, JobState::Failed);
+    let shown = serde_json::to_value(&v).unwrap();
+    eprintln!("n4: a failed job's view: aborts {}", shown["aborts"]);
+    assert_eq!(
+        shown["aborts"],
+        json!([
+            {"name": "a.bin", "abort": "queued"},
+            {"name": "b.bin", "abort": "not_begun"},
+            {"name": "c.bin", "abort": "no_abort_url"},
+        ])
+    );
+}

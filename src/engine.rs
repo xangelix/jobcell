@@ -25,8 +25,8 @@ use crate::config::{Config, JobMode};
 use crate::fetch;
 use crate::isolation::{self, JobUser};
 use crate::job::{
-    Callback, DeliveryStatus, DeliveryView, FileEntry, FileView, Input, JobState, JobView,
-    Manifest, Output, StatusView, now,
+    AbortEntry, AbortStatus, Callback, DeliveryStatus, DeliveryView, FileEntry, FileView, Input,
+    JobState, JobView, Manifest, Output, StatusView, now,
 };
 use crate::safefs;
 use crate::store::{KeyRecord, S3Error, Store};
@@ -676,6 +676,7 @@ impl Engine {
             files: vec![],
             has_log: false,
             callback,
+            aborts: vec![],
         };
         let created_at = m.created_at;
         webhook::note(&mut m, JobState::Queued, created_at);
@@ -932,6 +933,11 @@ impl Engine {
             files: vec![],
             delivered: if m.state == JobState::Succeeded {
                 m.delivered.clone()
+            } else {
+                vec![]
+            },
+            aborts: if m.state == JobState::Failed {
+                m.aborts.clone()
             } else {
                 vec![]
             },
@@ -1471,30 +1477,41 @@ impl Engine {
     /// caller made it: a job that never ran, or failed or was cancelled before
     /// its upload phase, sends nothing to the URLs it was given. Not for a job
     /// interrupted by a shutdown: its re-run sends the parts again.
-    fn abort_outputs(&self, cell: &JobCell) {
+    fn abort_outputs(&self, cell: &JobCell) -> Vec<AbortEntry> {
         let (began, delivered) = (
             cell.began.lock().unwrap().clone(),
             cell.delivered.lock().unwrap().clone(),
         );
         let m = cell.manifest.borrow();
+        let mut out = Vec::new();
         for output in &m.outputs {
-            let url = output
-                .multipart
-                .as_ref()
-                .and_then(|mp| mp.abort_url.as_deref());
-            if let Some(url) = url
-                && began.contains(&output.name)
-                && !delivered.contains(&output.name)
-            {
-                self.queue_abort(&cell.tenant, &output.name, url);
+            let Some(mp) = &output.multipart else {
+                continue;
+            };
+            if delivered.contains(&output.name) {
+                continue;
             }
+            let abort = match mp.abort_url.as_deref() {
+                None => AbortStatus::NoAbortUrl,
+                Some(_) if !began.contains(&output.name) => AbortStatus::NotBegun,
+                Some(url) if self.queue_abort(&cell.tenant, &output.name, url) => {
+                    AbortStatus::Queued
+                }
+                Some(_) => AbortStatus::QueueFull,
+            };
+            out.push(AbortEntry {
+                name: output.name.clone(),
+                abort,
+            });
         }
+        out
     }
 
     /// Queue an abort on the tenant's queue (at most `ABORT_QUEUE` waiting,
     /// one going out at a time): a copy of its URL only. Past the bound it is
-    /// dropped, and logged: the upload is the caller's to abort.
-    fn queue_abort(&self, tenant: &str, name: &str, url: &str) {
+    /// dropped, and logged: the upload is the caller's to abort. Whether it
+    /// was queued.
+    fn queue_abort(&self, tenant: &str, name: &str, url: &str) -> bool {
         let mut queues = self.aborts.lock().unwrap();
         let queue = queues.entry(tenant.to_string()).or_insert_with(|| {
             let (tx, mut rx) = mpsc::channel::<PendingAbort>(ABORT_QUEUE);
@@ -1516,7 +1533,9 @@ impl Engine {
                 "{ABORT_QUEUE} aborts are waiting for this tenant already: not aborting output \
                  {name}; its upload is the caller's to abort"
             );
+            return false;
         }
+        true
     }
 
     /// How outputs go up (`UPLOAD_CONCURRENCY`, `UPLOAD_IDLE_TIMEOUT_SECS`).
@@ -1603,9 +1622,10 @@ impl Engine {
             return self.finish_cancelled(id, &cell).await;
         }
 
-        if let Outcome::Failed(_) = outcome {
-            self.abort_outputs(&cell);
-        }
+        let aborts = match outcome {
+            Outcome::Failed(_) => self.abort_outputs(&cell),
+            _ => vec![],
+        };
         let finished = now();
         let expires = finished + self.cfg.result_ttl.as_secs();
         let (state, error, files) = match outcome {
@@ -1621,6 +1641,7 @@ impl Engine {
                 .unwrap_or_default()
         );
         let apply = move |m: &mut Manifest| {
+            m.aborts = aborts;
             m.error = error;
             m.files = files;
             m.finished_at = Some(finished);
@@ -1732,7 +1753,20 @@ impl Engine {
                 m.expires_at = Some(t + self.cfg.result_ttl.as_secs());
                 set_state(&mut m, JobState::Failed, t);
                 // No delivery began in this process: its uploads are left as
-                // they are (see `abort_outputs`).
+                // they are (see `abort_outputs`), and the view says so.
+                m.aborts = m
+                    .outputs
+                    .iter()
+                    .filter_map(|o| o.multipart.as_ref().map(|mp| (o, mp)))
+                    .map(|(o, mp)| AbortEntry {
+                        name: o.name.clone(),
+                        abort: if mp.abort_url.is_some() {
+                            AbortStatus::NotBegun
+                        } else {
+                            AbortStatus::NoAbortUrl
+                        },
+                    })
+                    .collect();
                 m.forget_urls();
                 self.store.put_manifest(&m).await?;
                 if webhook::next_pending(&m).is_some() {

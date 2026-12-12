@@ -310,6 +310,7 @@ fn manifest(callback: Option<Callback>) -> Manifest {
         files: vec![],
         has_log: false,
         callback,
+        aborts: vec![],
     }
 }
 

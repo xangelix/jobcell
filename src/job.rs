@@ -131,6 +131,32 @@ pub struct MultipartOutput {
     pub abort_url: Option<String>,
 }
 
+/// What becomes of a multipart output's upload in the caller's bucket when
+/// its job fails without completing it.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AbortStatus {
+    /// Its abort is queued: it goes out with the tenant's others, one at a
+    /// time (and may still fail at the store).
+    Queued,
+    /// Not sent: the tenant's abort queue was full.
+    QueueFull,
+    /// Not sent: this run never began delivering it (the job failed before
+    /// its upload phase, or before this output, or was given up after
+    /// restarts; an earlier run may have sent parts).
+    NotBegun,
+    /// Not sent: it has no `abort_url`.
+    NoAbortUrl,
+}
+
+/// A multipart output a failed job didn't complete, and what becomes of
+/// its upload.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct AbortEntry {
+    pub name: String,
+    pub abort: AbortStatus,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct FileEntry {
     pub name: String,
@@ -177,6 +203,10 @@ pub struct Manifest {
     /// The job's webhook (`callback_url` on submit) and its deliveries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub callback: Option<Callback>,
+    /// A failed job: what becomes of each multipart output's upload it
+    /// didn't complete.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aborts: Vec<AbortEntry>,
 }
 
 /// A job's webhook: where to POST, on which states, and how each delivery is
@@ -273,6 +303,10 @@ pub struct JobView {
     /// Declared outputs uploaded to the caller's URLs (no download URL here).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub delivered: Vec<FileEntry>,
+    /// A failed job: each multipart output it didn't complete, and whether
+    /// the server aborts its upload.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub aborts: Vec<AbortEntry>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub log_url: Option<String>,
     /// When the presigned URLs above stop working. Poll again for fresh ones.
