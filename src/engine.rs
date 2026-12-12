@@ -42,12 +42,12 @@ const WEBHOOKS_NEED_A_JOB_USER: &str = "CALLBACK_KEY_FILE is set, but JOB_USER i
      any tenant's jobs. Set JOB_USER=<uid>:<gid> to run jobs as another user (see README, \
      Security), or JOB_USER=server to run them as the server's user anyway";
 
-/// Webhook requests in flight at once, across all jobs.
+/// Webhook requests in flight at once on the shared slots, across all jobs.
+/// Each tenant may hold at most its share of them (this divided by the
+/// tenants in API_KEYS), and has one slot of its own besides, so however
+/// many tenants' receivers are slow (or never answer), another tenant's
+/// webhook never waits behind them.
 const CALLBACK_CONCURRENCY: usize = 16;
-/// Webhook requests in flight at once for one tenant's jobs: a tenant whose
-/// receiver is slow (or never answers) holds at most this many of the
-/// slots above, so it can't make other tenants' webhooks wait behind it.
-const CALLBACK_CONCURRENCY_PER_TENANT: usize = 4;
 
 #[derive(Debug)]
 pub enum EngineError {
@@ -140,10 +140,19 @@ pub struct Engine {
     /// Sends webhooks (when `CALLBACK_KEY_FILE` is set).
     callbacks: Option<reqwest::Client>,
     callback_slots: Semaphore,
-    /// Each tenant's share of `callback_slots`, taken first.
-    tenant_callback_slots: Mutex<HashMap<String, Arc<Semaphore>>>,
+    /// Each tenant's own slot and its share of `callback_slots`.
+    tenant_callback_slots: Mutex<HashMap<String, Arc<TenantSlots>>>,
+    /// The size of each tenant's share of `callback_slots`.
+    callback_share: usize,
     /// Schedules webhook retries.
     clock: Clock,
+}
+
+/// One tenant's webhook slots: one reserved for it alone, and the permits
+/// for its share of the shared ones.
+struct TenantSlots {
+    reserved: Semaphore,
+    share: Semaphore,
 }
 
 /// A `POST /jobs` body.
@@ -339,18 +348,28 @@ impl Engine {
             .webhooks
             .as_ref()
             .map(|w| webhook::client(&w.targets, w.timeout));
+        // Fair shares are of the tenants API_KEYS names.
+        let tenants = cfg
+            .api_keys
+            .values()
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            .max(1);
         let pending_cap = {
             let wh = cfg.webhooks.as_ref();
             let all = wh
                 .and_then(|w| w.max_pending)
                 .unwrap_or(cfg.max_queued_jobs + cfg.max_concurrent_jobs)
                 .max(1);
+            // A tenant's fair share: no group of tenants smaller than all of
+            // them can take all the room.
             let per_tenant = wh
                 .and_then(|w| w.max_pending_per_tenant)
-                .unwrap_or(all / 2)
+                .unwrap_or(all / tenants)
                 .clamp(1, all);
             (all, per_tenant)
         };
+        let callback_share = (CALLBACK_CONCURRENCY / tenants).max(1);
         let engine = Arc::new(Engine {
             workers,
             http: fetch::client(cfg.input_allow_private),
@@ -366,6 +385,7 @@ impl Engine {
             callbacks,
             callback_slots: Semaphore::new(CALLBACK_CONCURRENCY),
             tenant_callback_slots: Mutex::new(HashMap::new()),
+            callback_share,
             clock,
         });
         engine
@@ -1614,12 +1634,21 @@ impl Engine {
                         .into(),
                 ),
                 (Ok(url), Some(secrets)) => {
-                    // The tenant's own share first, so the shared slots
-                    // (handed out first come, first served) only ever have
-                    // a few of one tenant's requests in line.
-                    let share = self.tenant_callback_share(&cell.tenant);
-                    let _share = share.acquire().await.expect("never closed");
-                    let _slot = self.callback_slots.acquire().await.expect("never closed");
+                    // The tenant's own slot if it is free; otherwise its
+                    // share of the shared slots, or its own slot, whichever
+                    // frees first. A tenant's requests in the shared line
+                    // are at most its share.
+                    let slots = self.tenant_callback_slots(&cell.tenant);
+                    let shared = async {
+                        let share = slots.share.acquire().await.expect("never closed");
+                        let slot = self.callback_slots.acquire().await.expect("never closed");
+                        (share, slot)
+                    };
+                    let _held = tokio::select! {
+                        biased;
+                        own = slots.reserved.acquire() => (Some(own.expect("never closed")), None),
+                        shared = shared => (None, Some(shared)),
+                    };
                     let msg_id = webhook::delivery_id(&m.id, d.event);
                     let body = webhook::payload(&m, &d);
                     webhook::post(client, url, &msg_id, &secrets, body, self.clock.now()).await
@@ -1663,14 +1692,19 @@ impl Engine {
         }
     }
 
-    /// The tenant's share of the webhook slots (see
-    /// `CALLBACK_CONCURRENCY_PER_TENANT`).
-    fn tenant_callback_share(&self, tenant: &str) -> Arc<Semaphore> {
+    /// The tenant's webhook slots (see `CALLBACK_CONCURRENCY`).
+    fn tenant_callback_slots(&self, tenant: &str) -> Arc<TenantSlots> {
+        let share = self.callback_share;
         self.tenant_callback_slots
             .lock()
             .unwrap()
             .entry(tenant.to_string())
-            .or_insert_with(|| Arc::new(Semaphore::new(CALLBACK_CONCURRENCY_PER_TENANT)))
+            .or_insert_with(|| {
+                Arc::new(TenantSlots {
+                    reserved: Semaphore::new(1),
+                    share: Semaphore::new(share),
+                })
+            })
             .clone()
     }
 

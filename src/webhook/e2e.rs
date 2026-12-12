@@ -950,7 +950,8 @@ async fn h4_jobs_waiting_for_webhooks_are_bounded() {
     let (s3, rx, bin) = (FakeS3::start(), Receiver::start(), TempDir::new());
     rx.answer(|_| Response::status(503));
     let mut wh = testutil::webhooks(LOOPBACK, true);
-    wh.max_pending = Some(6); // 3 per tenant
+    wh.max_pending = Some(6);
+    wh.max_pending_per_tenant = Some(3);
     let h = start(&s3, &slow_job(&bin), Some(wh), Clock::manual(now())).await;
     let mut accepted = 0;
     for _ in 0..10 {
@@ -1006,6 +1007,7 @@ fn h4_a_restart_resumes_within_the_bounds() {
         .unwrap();
     let mut wh = testutil::webhooks(LOOPBACK, true);
     wh.max_pending = Some(8);
+    wh.max_pending_per_tenant = Some(4);
     let cfg = testutil::config(&s3, &scratch.0, &cmd, Some(wh));
     let t0 = now();
     rt.block_on(async {
@@ -1028,6 +1030,7 @@ fn h4_a_restart_resumes_within_the_bounds() {
         .unwrap();
     let mut wh = testutil::webhooks(LOOPBACK, true);
     wh.max_pending = Some(2);
+    wh.max_pending_per_tenant = Some(1);
     let cfg = testutil::config(&s3, &scratch.0, &cmd, Some(wh));
     rt.block_on(async {
         let engine = Engine::start_with(cfg, Clock::manual(t0)).await.unwrap();
@@ -1108,15 +1111,19 @@ fn tarpit() -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
 }
 
 /// M1 (review test R4): one tenant's receiver that never answers holds at
-/// most its share of the delivery slots, so another tenant's webhook goes
-/// out at once instead of waiting a timeout per 16 of the first tenant's
-/// pending attempts.
+/// most its share of the delivery slots (with four tenants, 16 / 4) and its
+/// own slot, so another tenant's webhook goes out at once instead of
+/// waiting a timeout per 16 of the first tenant's pending attempts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn m1_one_tenant_s_slow_receiver_does_not_delay_another() {
     let (s3, fast, scratch) = (FakeS3::start(), Receiver::start(), TempDir::new());
     let (slow, accepted) = tarpit();
     let mut cfg = testutil::config(&s3, &scratch.0, "true", loopback());
     cfg.max_queued_jobs = 100;
+    let names: Vec<String> = [TENANT, OTHER, "tenant-c", "tenant-d"]
+        .map(String::from)
+        .into();
+    with_tenants(&mut cfg, &names);
     let engine = Engine::start_with(cfg, Clock::System).await.unwrap();
     let slow = format!("http://{slow}/hook");
     for _ in 0..32 {
@@ -1135,7 +1142,10 @@ async fn m1_one_tenant_s_slow_receiver_does_not_delay_another() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(held, 4, "requests in flight for the slow tenant");
+    assert_eq!(
+        held, 5,
+        "requests in flight for the slow tenant: its share and its own slot"
+    );
 }
 
 // ------------------------------------------------------- key rotation (I3)
@@ -1333,4 +1343,96 @@ async fn webhooks_need_a_job_user_or_an_explicit_choice() {
     assert!(Engine::start_with(plain, Clock::System).await.is_ok());
     cfg.jobs_as_server = true;
     assert!(Engine::start_with(cfg, Clock::System).await.is_ok());
+}
+
+// ------------------------------------------ fair shares (N3, N4)
+
+/// `API_KEYS` with these tenants (made-up keys).
+fn with_tenants(cfg: &mut crate::config::Config, names: &[String]) {
+    cfg.api_keys = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            (
+                crate::config::hash_key(&format!("test-key-{i}-0123456789")),
+                n.clone(),
+            )
+        })
+        .collect();
+}
+
+/// N3: each tenant's share of CALLBACK_MAX_PENDING defaults to the total
+/// divided by the tenants in API_KEYS. With half of it, two tenants whose
+/// receivers never answer took all the room, and every other tenant's
+/// webhook submits were refused for up to CALLBACK_MAX_AGE_SECS.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn n3_the_per_tenant_share_defaults_to_a_fair_share() {
+    let (s3, rx, bin, scratch) = (
+        FakeS3::start(),
+        Receiver::start(),
+        TempDir::new(),
+        TempDir::new(),
+    );
+    rx.answer(|_| Response::status(503));
+    let mut wh = testutil::webhooks(LOOPBACK, true);
+    wh.max_pending = Some(8);
+    let mut cfg = testutil::config(&s3, &scratch.0, &slow_job(&bin), Some(wh));
+    let names: Vec<String> = [TENANT, OTHER, "tenant-c", "tenant-d"]
+        .map(String::from)
+        .into();
+    with_tenants(&mut cfg, &names);
+    let engine = Engine::start_with(cfg, Clock::manual(now())).await.unwrap();
+    let mut accepted = [0, 0];
+    for (n, tenant) in [TENANT, OTHER].into_iter().enumerate() {
+        for _ in 0..6 {
+            let sub = with_callback(&rx.url("/x"), None);
+            accepted[n] += usize::from(submit_and_cancel(&engine, tenant, sub).await.is_some());
+        }
+    }
+    eprintln!("N3: accepted per tenant {accepted:?} of CALLBACK_MAX_PENDING 8, 4 tenants");
+    assert_eq!(accepted, [2, 2], "8 / 4 tenants each");
+    // Two tenants' broken receivers leave the others their room.
+    let sub = with_callback(&rx.url("/z"), None);
+    assert!(submit_and_cancel(&engine, "tenant-c", sub).await.is_some());
+}
+
+/// N4: sixteen tenants whose receivers never answer take every one of the
+/// 16 shared delivery slots, and a seventeenth tenant's webhook still goes
+/// out at once: each tenant has a slot of its own besides its share.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn n4_many_slow_tenants_do_not_delay_another() {
+    let (s3, fast, scratch) = (FakeS3::start(), Receiver::start(), TempDir::new());
+    let (slow, accepted) = tarpit();
+    let mut cfg = testutil::config(&s3, &scratch.0, "true", loopback());
+    cfg.max_queued_jobs = 100;
+    let names: Vec<String> = (0..16)
+        .map(|i| format!("slow-{i}"))
+        .chain(["fast".to_string()])
+        .collect();
+    with_tenants(&mut cfg, &names);
+    let engine = Engine::start_with(cfg, Clock::System).await.unwrap();
+    let slow = format!("http://{slow}/hook");
+    for name in &names[..16] {
+        for _ in 0..2 {
+            let sub = with_callback(&slow, Some(vec![JobState::Queued]));
+            engine.submit(name, sub, None).await.unwrap();
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let held = accepted.load(std::sync::atomic::Ordering::SeqCst);
+    let t0 = Instant::now();
+    let sub = with_callback(&fast.url("/fast"), Some(vec![JobState::Queued]));
+    engine.submit("fast", sub, None).await.unwrap();
+    while fast.requests().is_empty() && t0.elapsed() < Duration::from_secs(10) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let waited = t0.elapsed();
+    eprintln!(
+        "N4: the tarpit holds {held} connections; the other tenant's webhook went out after {waited:?}"
+    );
+    assert!(held >= 16, "the shared slots should all be taken: {held}");
+    assert!(
+        waited < Duration::from_secs(2),
+        "the other tenant's webhook waited {waited:?} behind sixteen slow tenants"
+    );
 }
