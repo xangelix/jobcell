@@ -130,6 +130,10 @@ pub struct Client {
     secret_key: String,
     parts: Parts,
     live: Mutex<Live>,
+    /// Tests only: called with the key between hashing a payload and
+    /// sending it, to change the file in that window.
+    #[cfg(test)]
+    after_hash: Mutex<Option<AfterHash>>,
 }
 
 impl Client {
@@ -169,6 +173,8 @@ impl Client {
             secret_key: secret_key.to_string(),
             parts,
             live: Mutex::default(),
+            #[cfg(test)]
+            after_hash: Mutex::default(),
         })
     }
 
@@ -205,6 +211,8 @@ impl Client {
         }
         let file = Arc::new(file);
         let hash = multipart::sha256(&file, 0, len).await?;
+        #[cfg(test)]
+        self.hashed(key);
         self.send(
             Method::PUT,
             key,
@@ -317,6 +325,8 @@ impl Client {
         (offset, len): (u64, u64),
     ) -> Result<String> {
         let hash = multipart::sha256(file, offset, len).await?;
+        #[cfg(test)]
+        self.hashed(key);
         let query = [
             ("partNumber", n.to_string()),
             ("uploadId", upload_id.to_string()),
@@ -643,8 +653,25 @@ impl Client {
     }
 }
 
+/// See `Client::after_hashing`.
+#[cfg(test)]
+type AfterHash = Arc<dyn Fn(&str) + Send + Sync>;
+
 #[cfg(test)]
 impl Client {
+    /// Call `f` with the key whenever a payload has been hashed and is
+    /// about to be sent.
+    pub fn after_hashing(&self, f: impl Fn(&str) + Send + Sync + 'static) {
+        *self.after_hash.lock().unwrap() = Some(Arc::new(f));
+    }
+
+    fn hashed(&self, key: &str) {
+        let hook = self.after_hash.lock().unwrap().clone();
+        if let Some(f) = hook {
+            f(key);
+        }
+    }
+
     /// `CreateMultipartUpload` as a caller makes it for an output (not one
     /// of this process's own uploads): the upload's id.
     pub async fn start_upload(&self, key: &str) -> Result<String> {

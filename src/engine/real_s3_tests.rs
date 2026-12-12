@@ -114,41 +114,24 @@ async fn real_s3_results_and_logs_go_up_in_parts() {
     );
 }
 
-/// The store checks each request's signed SHA-256: a result that a process
-/// the job left behind keeps rewriting (`len` bytes, 4 KiB blocks of its
-/// first `span` bytes, all over them: a sequential rewrite can trail behind
-/// the upload and never be caught) differs between hashing and sending, and
-/// the store refuses it; the job fails, and a multipart upload is aborted.
-async fn a_rewritten_result_is_refused(len: usize, span: usize) {
+/// The store checks each request's signed SHA-256: a result whose bytes
+/// change between hashing and sending (changed in exactly that window, by
+/// the test's hook: the earlier rewriting process was racy) is refused,
+/// the job fails, and a multipart upload is aborted.
+async fn a_rewritten_result_is_refused(len: usize) {
     let (store, bin, scratch) = (RealStore::from_env(), TempDir::new(), TempDir::new());
-    let pid_file = bin.0.join("rewriter.pid");
-    // The job ends once the rewriting has begun.
-    let rewrite = format!(
-        "( i=1; while :; do i=$(( (i * 1103515245 + 12345) % {blocks} )); \
-         dd if=/dev/urandom of=\"$JOB_OUTPUT_DIR/moving.bin\" bs=4096 count=1 seek=$i \
-         conv=notrunc status=none; touch {dir}/rewriting; done ) &\necho $! > {pid}\n\
-         while [ ! -e {dir}/rewriting ]; do sleep 0.01; done\n",
-        blocks = span / 4096,
-        dir = bin.0.display(),
-        pid = pid_file.display()
-    );
-    let cmd = writer(&bin, &[("moving.bin", len)], &rewrite);
+    let cmd = writer(&bin, &[("moving.bin", len)], "");
     let mut cfg = store.config(&scratch.0, &cmd);
     cfg.upload_concurrency = 1;
     let engine = start(cfg).await;
+    super::multipart_tests::rewrite_after_hashing(&engine.store, &scratch.0, "moving.bin");
     let job = submit(&engine, TENANT, json!({})).await;
-    let v = until(&engine, TENANT, &job.id, 60, |v| v.state.is_terminal()).await;
-    // Stopped by the PID the job recorded (it may have ended already: it
-    // stops at its first failed write once the work dir is removed).
-    let pid = std::fs::read_to_string(&pid_file).unwrap();
-    let _ = std::process::Command::new("kill")
-        .args(["-KILL", pid.trim()])
-        .stderr(std::process::Stdio::null())
-        .status();
-    let v = v.unwrap();
+    let v = until(&engine, TENANT, &job.id, 60, |v| v.state.is_terminal())
+        .await
+        .unwrap();
     let error = v.error.clone().unwrap_or_default();
     eprintln!(
-        "real S3: a rewritten {len}-byte result: {:?}: {error}",
+        "real S3: a {len}-byte result changed after hashing: {:?}: {error}",
         v.state
     );
     assert_eq!(v.state, JobState::Failed);
@@ -161,18 +144,18 @@ async fn a_rewritten_result_is_refused(len: usize, span: usize) {
     assert!(engine.store.object(&key).await.unwrap().is_none());
 }
 
-/// In parts: the first part is rewritten; that part is refused.
+/// In parts: the first part changes after it is hashed; it is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs a real S3 store: see the module's doc"]
 async fn real_s3_a_part_that_changed_is_refused_and_the_upload_aborted() {
-    a_rewritten_result_is_refused(20 * MIB, 5 * MIB).await;
+    a_rewritten_result_is_refused(20 * MIB).await;
 }
 
 /// Below the part size, in one PUT: refused just the same.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs a real S3 store: see the module's doc"]
 async fn real_s3_a_single_put_that_changed_is_refused() {
-    a_rewritten_result_is_refused(4 * MIB, 4 * MIB).await;
+    a_rewritten_result_is_refused(4 * MIB).await;
 }
 
 /// A job cancelled mid-upload has its upload aborted at once.

@@ -1788,3 +1788,78 @@ fn the_sweep_goes_on_past_a_failed_abort_and_decodes_numeric_references() {
         "the sweep stopped, or missed a key"
     );
 }
+
+/// Change `name`'s first bytes in its job's output dir whenever its upload
+/// has hashed a payload and is about to send it: the bytes sent are then
+/// never the bytes signed.
+pub(super) fn rewrite_after_hashing(store: &Store, scratch: &std::path::Path, name: &'static str) {
+    use std::os::unix::fs::FileExt;
+    let scratch = scratch.to_path_buf();
+    store.after_hashing(move |key| {
+        // jobs/{instance}/{tenant}/{id}/files/{name}
+        let parts: Vec<&str> = key.split('/').collect();
+        if parts.len() == 6 && parts[5] == name {
+            let path = scratch.join(parts[3]).join("out").join(name);
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+                .to_le_bytes();
+            let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.write_all_at(&stamp, 0).unwrap();
+        }
+    });
+}
+
+/// A result whose bytes change between hashing and sending is refused by
+/// the store's check of the signed hash, in one PUT or in parts (that
+/// upload aborted), every time: the change is made in exactly that window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_result_changed_after_hashing_is_refused() {
+    let (s3, bin, scratch) = (FakeS3::start(), TempDir::new(), TempDir::new());
+    let cmd = writer(
+        &bin,
+        &[("one-put.bin", 4 * MIB), ("in-parts.bin", 12 * MIB)],
+    );
+    let engine = start(&s3, &scratch, &cmd).await;
+    rewrite_after_hashing(&engine.store, &scratch.0, "one-put.bin");
+    let job = submit(&engine, TENANT, json!({})).await;
+    let first = job.id.clone();
+    let v = until(&engine, TENANT, &job.id, 30, |v| v.state.is_terminal())
+        .await
+        .unwrap();
+    assert_eq!(v.state, JobState::Failed);
+    assert!(
+        v.error
+            .as_deref()
+            .unwrap()
+            .contains("XAmzContentSHA256Mismatch"),
+        "{:?}",
+        v.error
+    );
+    rewrite_after_hashing(&engine.store, &scratch.0, "in-parts.bin");
+    let job = submit(&engine, TENANT, json!({})).await;
+    let v = until(&engine, TENANT, &job.id, 30, |v| v.state.is_terminal())
+        .await
+        .unwrap();
+    assert_eq!(v.state, JobState::Failed);
+    assert!(
+        v.error
+            .as_deref()
+            .unwrap()
+            .contains("XAmzContentSHA256Mismatch"),
+        "{:?}",
+        v.error
+    );
+    eventually("the upload in parts to be aborted", || {
+        s3.aborted().len() == 1
+    })
+    .await;
+    // Only the refused file is missing: the other one may have gone up
+    // before it.
+    let stored = s3.keys();
+    let one_put = format!("{first}/files/one-put.bin");
+    assert!(!stored.iter().any(|k| k.ends_with(&one_put)), "{stored:?}");
+    let second = format!("{}/files/in-parts.bin", job.id);
+    assert!(!stored.iter().any(|k| k.ends_with(&second)), "{stored:?}");
+}

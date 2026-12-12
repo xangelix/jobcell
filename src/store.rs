@@ -240,6 +240,11 @@ impl Store {
 
 #[cfg(test)]
 impl Store {
+    /// See [`crate::s3::Client::after_hashing`].
+    pub fn after_hashing(&self, f: impl Fn(&str) + Send + Sync + 'static) {
+        self.s3.after_hashing(f);
+    }
+
     /// The incomplete multipart uploads under `prefix`.
     pub async fn uploads(&self, prefix: &str) -> Result<Vec<crate::s3::Upload>> {
         self.s3.list_uploads(prefix, 1000).await
