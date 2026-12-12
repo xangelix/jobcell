@@ -186,6 +186,31 @@ fn canonical(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// Cloud metadata services inside the private ranges: Alibaba Cloud's in
+/// the shared address space, AWS's and Google Cloud's IPv6 ones in unique
+/// local space. (The rest, 169.254.169.254 among them, are link-local.)
+const METADATA: [IpAddr; 3] = [
+    IpAddr::V4(std::net::Ipv4Addr::new(100, 100, 100, 200)),
+    IpAddr::V6(std::net::Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)),
+    IpAddr::V6(std::net::Ipv6Addr::new(0xfd20, 0xce, 0, 0, 0, 0, 0, 0x254)),
+];
+
+/// What a host name in `CALLBACK_ALLOW` may resolve to besides public
+/// addresses: the private networks internal receivers live in (RFC 1918,
+/// the shared address space `100.64.0.0/10`, unique local `fc00::/7`), minus
+/// cloud metadata addresses. Never loopback or link-local, so a name whose
+/// DNS someone else controls, or a typo, can't open those to every tenant.
+fn private_network(ip: IpAddr) -> bool {
+    let private = match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_private() || (a == 100 && (64..128).contains(&b))
+        }
+        IpAddr::V6(v6) => v6.segments()[0] & 0xfe00 == 0xfc00,
+    };
+    private && !METADATA.contains(&ip)
+}
+
 impl Targets {
     /// `CALLBACK_ALLOW`: CIDRs (`10.0.0.0/8`, `fd00::/8`), single addresses
     /// and host names (`hooks.internal`, matched exactly), separated by
@@ -250,15 +275,18 @@ impl Targets {
     }
 
     /// Whether a callback may connect to `ip`: a public address, one in a
-    /// listed network, or any address of a host listed by name. Unspecified,
-    /// multicast and broadcast addresses never are.
+    /// listed network, or, for a host listed by name, a private one
+    /// ([`private_network`]). Loopback, link-local and cloud metadata
+    /// addresses need a listed network, whatever the name; unspecified,
+    /// multicast and broadcast addresses are never allowed.
     pub fn addr_allowed(&self, host_listed: bool, ip: IpAddr) -> bool {
         let ip = canonical(ip);
         let never = match ip {
             IpAddr::V4(v4) => v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast(),
             IpAddr::V6(v6) => v6.is_unspecified() || v6.is_multicast(),
         };
-        !never && (host_listed || self.net_listed(ip) || fetch::is_public(ip))
+        !never
+            && (self.net_listed(ip) || fetch::is_public(ip) || (host_listed && private_network(ip)))
     }
 
     /// Check a callback URL, at submit and before every attempt. Host names

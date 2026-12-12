@@ -762,12 +762,17 @@ async fn names_that_resolve_inward_are_refused() {
         e.to_string().contains("refused addresses") && !e.to_string().contains("localhost"),
         "{e}"
     );
-    let by_name: Vec<_> = guarded("localhost")
+    // A name in the allowlist opens private networks, never loopback: that
+    // takes a listed network (L3).
+    let by_name = guarded("localhost")
         .resolve(Name::from_str("localhost").unwrap())
         .await
-        .unwrap()
-        .collect();
-    assert!(!by_name.is_empty() && by_name.iter().all(|a| a.ip().is_loopback()));
+        .err()
+        .expect("loopback through a listed name is refused");
+    assert!(
+        by_name.to_string().contains("refused addresses"),
+        "{by_name}"
+    );
     let by_net: Vec<_> = guarded("127.0.0.0/8, ::1")
         .resolve(Name::from_str("localhost").unwrap())
         .await
@@ -854,4 +859,42 @@ fn callbacks_share_the_strict_address_check() {
         assert!(!fetch::is_public(ip), "{ip}");
     }
     assert!(t.addr_allowed(false, "::ffff:0:808:808".parse().unwrap()));
+}
+
+/// L3 (review test R9): a host name in `CALLBACK_ALLOW` reaches the private
+/// networks it resolves to, but not loopback, link-local or a cloud metadata
+/// address; those need a listed network (an address or CIDR).
+#[test]
+fn a_listed_name_reaches_private_networks_only() {
+    let t = Targets::parse("hooks.internal", false).unwrap();
+    for ip in [
+        "10.1.2.3",
+        "172.16.0.9",
+        "192.168.1.1",
+        "100.64.0.1",
+        "fd12:3456::1",
+        "::ffff:10.0.0.1",
+        "8.8.8.8",
+    ] {
+        assert!(t.addr_allowed(true, ip.parse().unwrap()), "{ip}");
+    }
+    for ip in [
+        "169.254.169.254",
+        "127.0.0.1",
+        "::1",
+        "fe80::1",
+        "fd00:ec2::254",
+        "fd20:ce::254",
+        "100.100.100.200",
+        "192.0.0.192",
+        "::ffff:127.0.0.1",
+    ] {
+        assert!(!t.addr_allowed(true, ip.parse().unwrap()), "{ip}");
+    }
+    // Listed by address, they are reachable (a receiver on the same host).
+    let by_net = Targets::parse("127.0.0.1/32, 169.254.0.0/16, hooks.internal", false).unwrap();
+    for ip in ["127.0.0.1", "169.254.169.254"] {
+        assert!(by_net.addr_allowed(true, ip.parse().unwrap()), "{ip}");
+        assert!(by_net.addr_allowed(false, ip.parse().unwrap()), "{ip}");
+    }
 }
