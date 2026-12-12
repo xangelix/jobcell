@@ -104,6 +104,15 @@ fn num<T: std::str::FromStr>(name: &str, default: T) -> Result<T, String> {
     }
 }
 
+/// Tenant names end up in object keys and paths: `[A-Za-z0-9_-]`, 1 to 64.
+pub fn valid_tenant(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 pub fn hash_key(key: &str) -> [u8; 32] {
     let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, key.as_bytes());
     digest.as_ref().try_into().expect("SHA-256 is 32 bytes")
@@ -123,12 +132,7 @@ fn parse_api_keys(raw: &str) -> Result<HashMap<[u8; 32], String>, String> {
             .split_once(':')
             .ok_or_else(|| format!("API_KEYS entry must be tenant:key, got {entry:?}"))?;
         let (tenant, key) = (tenant.trim(), key.trim());
-        if tenant.is_empty()
-            || tenant.len() > 64
-            || !tenant
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
+        if !valid_tenant(tenant) {
             return Err(format!(
                 "invalid tenant name {tenant:?} (use [A-Za-z0-9_-], max 64)"
             ));

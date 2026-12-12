@@ -311,7 +311,12 @@ impl Engine {
         };
 
         let _guard = self.keyed_submits.lock().await;
-        if let Some(record) = self.store.get_key_record(tenant, &key_hash).await? {
+        if let Some(record) = self
+            .store
+            .get_key_record(tenant, &key_hash)
+            .await?
+            .filter(|r| crate::job::is_id(&self.cfg.instance, &r.job_id))
+        {
             match self.get(tenant, &record.job_id, Duration::ZERO).await {
                 Ok(view) if !matches!(view.state, JobState::Failed | JobState::Cancelled) => {
                     if record.fingerprint != fingerprint {
@@ -459,10 +464,13 @@ impl Engine {
             .list(&format!("{}{tenant}/", self.store.jobs_root()))
             .await?
         {
-            if !obj.key.ends_with("/manifest.json") {
+            let Some((owner, id)) = self.store.manifest_key_parts(&obj.key) else {
+                continue;
+            };
+            if owner != tenant {
                 continue;
             }
-            let Some(m) = self.store.get_manifest_by_key(&obj.key).await? else {
+            let Some(m) = self.store.get_manifest(tenant, id).await? else {
                 continue;
             };
             // Prefer the live in-memory state over the (possibly stale) persisted one.
@@ -652,6 +660,14 @@ impl Engine {
             tracing::warn!("persisting running state failed: {e}");
         }
 
+        // Ids are checked where they come in (the API, recovery); this keeps
+        // anything else from ever naming a directory.
+        if !crate::job::is_id(&self.cfg.instance, &id) {
+            drop(permit);
+            return self
+                .finish(&id, Outcome::Failed("invalid job id".into()))
+                .await;
+        }
         let workdir = self.cfg.scratch_dir.join(&id);
         let outcome = self.execute(&id, &workdir, &mut cancel).await;
         if let Err(e) = tokio::fs::remove_dir_all(&workdir).await {
@@ -1030,14 +1046,17 @@ impl Engine {
         }
     }
 
-    /// Re-queue anything that was queued/running when the previous process died.
+    /// Re-queue anything that was queued/running when the previous process
+    /// died. Only manifests at their exact key count (a job's result file
+    /// named `manifest.json` is not one), and only if they name the tenant
+    /// and job their key does.
     async fn recover(self: &Arc<Self>) -> Result<(), S3Error> {
         let mut pending = Vec::new();
         for obj in self.store.list(&self.store.jobs_root()).await? {
-            if !obj.key.ends_with("/manifest.json") {
+            let Some((tenant, id)) = self.store.manifest_key_parts(&obj.key) else {
                 continue;
-            }
-            if let Some(m) = self.store.get_manifest_by_key(&obj.key).await?
+            };
+            if let Some(m) = self.store.get_manifest(tenant, id).await?
                 && !m.state.is_terminal()
             {
                 pending.push(m);
@@ -1083,16 +1102,13 @@ impl Engine {
         let root = self.store.jobs_root();
         let mut jobs: HashMap<String, bool> = HashMap::new();
         for obj in self.store.list(&root).await? {
-            let Some(rest) = obj.key.strip_prefix(&root) else {
-                continue;
-            };
-            let mut parts = rest.splitn(3, '/');
-            let (Some(tenant), Some(id), Some(_)) = (parts.next(), parts.next(), parts.next())
-            else {
+            // Keys the server never writes (an invalid tenant or job id) are
+            // left alone.
+            let Some((tenant, id, rest)) = self.store.job_key_parts(&obj.key) else {
                 continue;
             };
             let has_manifest = jobs.entry(format!("{tenant}/{id}")).or_default();
-            *has_manifest |= obj.key.ends_with("/manifest.json");
+            *has_manifest |= rest == "manifest.json";
         }
         let now = now();
         let mut deleted = 0;
@@ -1201,3 +1217,6 @@ async fn clear_dir(dir: &Path) -> std::io::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

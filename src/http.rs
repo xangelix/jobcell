@@ -89,13 +89,9 @@ fn authenticate(req: &HttpRequest) -> Result<String, HttpResponse> {
 /// Job IDs are `{instance}.{uuid}`. Enforcing that keeps arbitrary input out
 /// of object keys; another instance's job is simply not found here.
 fn job_id(req: &HttpRequest) -> Result<String, HttpResponse> {
-    let instance = &engine().cfg.instance;
     req.match_info()
         .get("id")
-        .and_then(|s| s.split_once('.'))
-        .filter(|(owner, _)| owner == instance)
-        .and_then(|(_, uuid)| uuid::Uuid::parse_str(uuid).ok())
-        .map(|u| format!("{instance}.{u}"))
+        .and_then(|raw| crate::job::parse_id(&engine().cfg.instance, raw))
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "job not found"))
 }
 

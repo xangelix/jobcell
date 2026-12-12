@@ -9,6 +9,13 @@
 //!
 //! Everything an instance owns sits under its own `{instance}` segment, so
 //! several instances can share a bucket without seeing each other's jobs.
+//!
+//! A job's result files sit under its own prefix, and their names are the
+//! job's to choose, so a key is a manifest only at exactly
+//! `jobs/{instance}/{tenant}/{job_id}/manifest.json`, with a valid tenant and
+//! job id ([`Store::manifest_key_parts`]), and a manifest is believed only if
+//! it names the tenant and job its key does. Callers build keys only from
+//! validated ids ([`crate::job::is_id`]).
 
 use std::path::Path;
 use std::sync::Arc;
@@ -75,6 +82,26 @@ impl Store {
         format!("keys/{}/{tenant}/{key_hash}.json", self.instance)
     }
 
+    /// The tenant and job id of a manifest key: `key` must be exactly
+    /// `jobs/{instance}/{tenant}/{id}/manifest.json`, with a valid tenant name
+    /// and a canonical job id of this instance. Anything else under the
+    /// prefix, such as a result file named `manifest.json`, is not a manifest.
+    pub fn manifest_key_parts<'k>(&self, key: &'k str) -> Option<(&'k str, &'k str)> {
+        self.job_key_parts(key)
+            .filter(|(_, _, rest)| *rest == "manifest.json")
+            .map(|(tenant, id, _)| (tenant, id))
+    }
+
+    /// `jobs/{instance}/{tenant}/{id}/{rest}` as (tenant, id, rest), for a
+    /// valid tenant and a canonical job id of this instance.
+    pub fn job_key_parts<'k>(&self, key: &'k str) -> Option<(&'k str, &'k str, &'k str)> {
+        let rest = key.strip_prefix(&self.jobs_root())?;
+        let mut parts = rest.splitn(3, '/');
+        let (tenant, id, rest) = (parts.next()?, parts.next()?, parts.next()?);
+        let valid = crate::config::valid_tenant(tenant) && crate::job::is_id(&self.instance, id);
+        valid.then_some((tenant, id, rest))
+    }
+
     /// Check the bucket is reachable, creating it if it doesn't exist.
     pub async fn ensure_bucket(&self) -> Result<()> {
         match self.s3.check_bucket().await {
@@ -94,17 +121,21 @@ impl Store {
             .await
     }
 
+    /// The job's manifest, if it has one that names this tenant and job.
     pub async fn get_manifest(&self, tenant: &str, id: &str) -> Result<Option<Manifest>> {
-        self.get_manifest_by_key(&self.manifest_key(tenant, id))
-            .await
-    }
-
-    pub async fn get_manifest_by_key(&self, key: &str) -> Result<Option<Manifest>> {
-        let Some(bytes) = self.s3.get(key).await? else {
+        if !crate::job::is_id(&self.instance, id) {
+            return Ok(None);
+        }
+        let key = self.manifest_key(tenant, id);
+        let Some(bytes) = self.s3.get(&key).await? else {
             return Ok(None);
         };
-        match serde_json::from_slice(&bytes) {
-            Ok(m) => Ok(Some(m)),
+        match serde_json::from_slice::<Manifest>(&bytes) {
+            Ok(m) if m.tenant == tenant && m.id == id => Ok(Some(m)),
+            Ok(_) => {
+                tracing::warn!(key, "manifest names another job; ignored");
+                Ok(None)
+            }
             Err(e) => {
                 tracing::warn!(key, "corrupt manifest: {e}");
                 Ok(None)

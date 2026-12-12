@@ -122,6 +122,24 @@ pub struct FileView {
     pub url: String,
 }
 
+/// A job id of `instance` in any form `uuid` parses (`{instance}.{uuid}`),
+/// as the canonical id. Ids name directories and object keys, so nothing
+/// else (another instance's id, a path) is an id here.
+pub fn parse_id(instance: &str, raw: &str) -> Option<String> {
+    let (owner, uuid) = raw.split_once('.')?;
+    let uuid = uuid::Uuid::parse_str(uuid)
+        .ok()
+        .filter(|_| owner == instance)?;
+    Some(format!("{instance}.{uuid}"))
+}
+
+/// Whether `id` is a canonical job id of `instance`, as the server creates
+/// them. Checked wherever an id comes from outside the process (the API, the
+/// bucket) before it names a directory or an object key.
+pub fn is_id(instance: &str, id: &str) -> bool {
+    parse_id(instance, id).is_some_and(|canonical| canonical == id)
+}
+
 pub fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

@@ -5,6 +5,8 @@ mod http;
 mod job;
 mod s3;
 mod store;
+#[cfg(test)]
+mod testutil;
 mod worker;
 
 use std::sync::Arc;
