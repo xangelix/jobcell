@@ -45,7 +45,7 @@ States: `queued → running → uploading → succeeded | failed`. A cancelled j
 
 Job ids are `{instance}.{uuid}`: any id says which instance owns it (see [Several instances](#several-instances)).
 
-**Inputs.** Each input is fetched (`GET`, following redirects) into `$JOB_INPUT_DIR/{name}` when the job starts, before the command runs, and fetched again if the job is re-run after a restart. Typically the URLs are presigned links into the caller's own bucket, so jobcell never holds the caller's credentials. Names match `[A-Za-z0-9._-]` and don't start with a dot. A `4xx` fails the job at once (an expired link, a missing object); network errors, `5xx` and `429` are retried. URLs are never returned by the API, and query strings (where presigned signatures live) are stripped from logs and errors. By default, URLs that are or resolve to loopback, private, link-local and other non-public addresses are refused, so a tenant can't make the server fetch from its own network; set `INPUT_ALLOW_PRIVATE=true` when inputs live on a private object store.
+**Inputs.** Each input is fetched (`GET`, following redirects) into `$JOB_INPUT_DIR/{name}` when the job starts, before the command runs, and fetched again if the job is re-run after a restart. Typically the URLs are presigned links into the caller's own bucket, so jobcell never holds the caller's credentials. Names match `[A-Za-z0-9._-]` and don't start with a dot. A `4xx` fails the job at once (an expired link, a missing object); network errors, `5xx` and `429` are retried. URLs are never returned by the API, and query strings (where presigned signatures live) are stripped from logs and errors. By default, URLs that are or resolve to loopback, private, link-local and other non-public addresses are refused, so a tenant can't make the server fetch from its own network; set `INPUT_ALLOW_PRIVATE=true` when inputs live on a private object store. "Public" means globally reachable in IANA's special-purpose registries: `192.0.0.0/24` (which holds a cloud metadata address) and the other special blocks are not, IPv6 forms that carry an IPv4 address (NAT64 `64:ff9b::/96`, 6to4 `2002::/16`, IPv4-mapped, -compatible and -translated) are judged by that address, and any other IPv6 address must be global unicast (`2000::/3`, minus Teredo, benchmarking and documentation). The check runs on the resolved addresses, and the connection goes to exactly those: `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` are ignored, since a proxy would connect past it.
 
 **Outputs.** By default every file the job writes is kept in the server's bucket and served through presigned `files[].url`. A declared output is delivered instead: when the job succeeds, `$JOB_OUTPUT_DIR/{name}` is uploaded with one `PUT` to its URL (typically presigned into the caller's bucket, at most 5 GiB) and listed under `delivered` (name and size) rather than `files`. A declared output the job didn't write fails the job. Output URLs follow the same rules as input URLs: same name charset, never returned by the API, non-public addresses refused unless `INPUT_ALLOW_PRIVATE=true`. So a job can read from and write to the caller's storage while the server never holds the caller's credentials.
 
@@ -63,12 +63,12 @@ Presigned URLs are minted on every `GET`. They last `PRESIGN_TTL_SECS`, never lo
 
 | | |
 |---|---|
-| cwd / `$JOB_WORK_DIR` | `/scratch/<job id>/` on the scratch volume. Deleted after the upload. |
+| cwd / `$JOB_WORK_DIR` | `/scratch/<job id>/` on the scratch volume. Deleted after the upload. The server never follows a link the job leaves in it (see [Security](#security)). |
 | `$JOB_PARAMS` | Path to `params.json` (the request's `params`). |
 | `$JOB_INPUT_DIR` | The request's `inputs`, already fetched, as `$JOB_INPUT_DIR/{name}`. |
-| `$JOB_OUTPUT_DIR` | Every regular file in here (recursively) is uploaded as a result. |
-| `$JOB_PROGRESS` | Optional: write JSON here (write a temp file, then rename over it) and `GET /jobs/{id}` shows it as `progress` while the job runs, e.g. `{"message": "transcribing", "fraction": 0.4}`. |
-| `$JOB_ERROR_FILE` | Optional: on failure, write a short reason here and it becomes the job's `error` (instead of just the exit status). |
+| `$JOB_OUTPUT_DIR` | Every regular file in here (recursively) is uploaded as a result. Links, FIFOs and devices are skipped, and a directory is entered only if it is one, not a link to one. |
+| `$JOB_PROGRESS` | Optional: write JSON here (write a temp file, then rename over it) and `GET /jobs/{id}` shows it as `progress` while the job runs, e.g. `{"message": "transcribing", "fraction": 0.4}`. A regular file of at most 16 KiB; anything else is ignored. |
+| `$JOB_ERROR_FILE` | Optional: on failure, write a short reason here and it becomes the job's `error` (instead of just the exit status). A regular file of at most 16 KiB, like `$JOB_PROGRESS`. |
 | `$JOB_ID`, `$JOB_TENANT`, `$JOB_ATTEMPT` | |
 | stdout + stderr | Captured to `job.log` and exposed as `log_url`. |
 | exit code | `0` = succeeded; anything else = failed. |
@@ -87,7 +87,7 @@ worker -> server  {"ok": true}  or  {"ok": false, "error": "why"}    after each 
 
 The request's paths mean what the per-job env vars mean. A worker gets `$JOB_WORKER_SLOT` (0, 1, …) instead of per-job env vars, runs one job at a time, and should exit when its stdin closes. Stdout lines that aren't protocol messages are logged rather than parsed, and stderr goes to the running job's `job.log` (or the server's log between jobs). Cancelling or timing out a job kills its worker; a worker that dies mid-job fails that job; either way a fresh worker replaces it (with backoff if it keeps failing to start). `GET /status` reports `idle_workers`, and `WORKER_READY_TIMEOUT_SECS` (default 1800) bounds how long a worker may take to say it's ready. [examples/example-job.rs](examples/example-job.rs) speaks both modes.
 
-The server's own secrets (`API_KEYS`, `S3_*_KEY`) are removed from the job's environment. A job can be re-run after a server restart, so jobs must be safe to repeat from scratch. [examples/example-job.rs](examples/example-job.rs) is a demo job (the default `JOB_COMMAND` in the image; `cargo build --example example-job`). It writes N random files and logs their SHA-256. Params: `size_mb`, `files`, `sleep`, `fail`.
+The job's environment is the server's minus `API_KEYS` and every `S3_*`, `CALLBACK_*` and `RUSTFS_*` variable, and the job can't read the server's own environment through `/proc` either; [Security](#security) says what a job can still reach. A job can be re-run after a server restart, so jobs must be safe to repeat from scratch. [examples/example-job.rs](examples/example-job.rs) is a demo job (the default `JOB_COMMAND` in the image; `cargo build --example example-job`). It writes N random files and logs their SHA-256. Params: `size_mb`, `files`, `sleep`, `fail`.
 
 **The runtime image is distroless** (`gcr.io/distroless/cc-debian13:nonroot`): glibc, libgcc and CA certs, with no shell, no package manager, and uid 65532. That has two consequences for your real job:
 
@@ -115,7 +115,7 @@ HEALTHCHECK CMD ["/usr/local/bin/jobcell", "healthcheck"]
 ENTRYPOINT ["/usr/local/bin/jobcell"]
 ```
 
-The jobcell binary needs only glibc and libgcc. The job command gets the server's environment minus its secrets, so job-specific settings (model paths, devices) are plain env vars on the container. `jobcell --version` makes a cheap smoke test.
+The jobcell binary needs only glibc and libgcc. The job command gets the server's environment minus its secrets (see [Security](#security)), so job-specific settings (model paths, devices) are plain env vars on the container. `jobcell --version` makes a cheap smoke test.
 
 ## How the state works without a database
 
@@ -130,12 +130,49 @@ jobcell bucket
 
 - **Auth.** `API_KEYS="tenant:key,…"` comes from the environment and is held in memory as `sha256(key) → tenant`. The object prefix uses the **tenant name, not the key**. Presigned URLs contain the object path, so putting the key in the path would hand it to anyone who receives a download link. Job IDs are random UUIDv4s.
 - **Queue.** The queue is a FIFO semaphore with `MAX_CONCURRENT_JOBS` slots, held in memory. A job's manifest is written *before* the `202` response, so accepted jobs survive a crash. At startup the server scans *its own instance's* manifests in `queued`/`running`/`uploading`, wipes `/scratch`, and re-queues those jobs (inputs are fetched again). After `MAX_ATTEMPTS` interrupted runs, a job is marked failed.
+- **What counts as a manifest.** Only `jobs/{instance}/{tenant}/{job id}/manifest.json` itself, with a valid tenant name and job id, and only if it names that tenant and job. A job's result files sit under its own prefix with names it chooses, so a result named `manifest.json` (or `x/manifest.json`) is just a file.
 - **Expiry.** Two layers:
   1. **Lazy:** a `GET` on an expired job returns `404` and deletes it. Expired results are never served, even if nothing else has run yet.
   2. **Janitor:** every `JANITOR_INTERVAL_SECS`, the server lists `jobs/{instance}/`, deletes expired jobs (and their idempotency keys), and deletes orphaned files with no manifest. Timing is to the second.
 
   As a safety net for an instance that never comes back, give the bucket a lifecycle rule when you provision it (expire objects a couple of days after `RESULT_TTL_SECS`).
 - **Bucket.** Created at startup if it doesn't exist. Result files are uploaded with a single PUT each, so one file can be at most 5 GiB (have a job split anything larger).
+
+## Security
+
+Tenants are API-key holders who may be hostile to each other. The job command is the operator's code, but it processes tenant input, so a crafted input can take it over. What follows is what such a job can and can't reach.
+
+**What a job can't do:**
+
+- **Read the server's environment** (the S3 keys, every tenant's API key). The job's environment is the server's minus `API_KEYS` and every `S3_*`, `CALLBACK_*` and `RUSTFS_*` variable. The server also makes itself non-dumpable at startup (`prctl(PR_SET_DUMPABLE, 0)`), so a process of its own user can't read `/proc/<server>/environ` or `/mem`, `ptrace` it, or get a core dump of it. `execve` resets the flag, so jobs themselves are unaffected.
+- **Make the server read or write a file for it.** The work dir is the job's to change, so the server walks every path below the scratch dir one component at a time with `O_NOFOLLOW` (the effect of `openat2`'s `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`) and reads only regular files, without blocking. A link, a FIFO or a device in place of `$JOB_PROGRESS`, `$JOB_ERROR_FILE` or a result is ignored. The log is uploaded from the server's own handle on it, never by path. What the server writes there (params, inputs, progress) it creates new, never through a link.
+- **Pass a result off as the server's state.** Result files are never taken for manifests (see [What counts as a manifest](#how-the-state-works-without-a-database)).
+
+**Jobs as another user (`JOB_USER`).** By default a job runs as the server's own user, so it can still read every file the server can read and send the server signals (`kill $PPID`). Set `JOB_USER=<uid>:<gid>` to run jobs, and workers, as another user instead; then a job can read no file only the server can (mode `0400`), and can't signal or trace the server. The server then needs:
+
+- `CAP_SETUID` and `CAP_SETGID`, to start jobs as that user;
+- to be in that group (or hold `CAP_DAC_OVERRIDE`), to read and remove what jobs write;
+- to own the scratch dir (or hold `CAP_CHOWN`, to take it over); it gives the dir to the job group, setgid, mode `2750`.
+
+It refuses to start without them. Its umask, which jobs inherit, becomes `007`, and each work dir is `2770`, so what either side writes the other can read, and no one else. If a job takes the group's access to its own files away, its work dir is still removed, as the job's user. A persistent worker's cwd (the scratch dir) is not writable by it: it should write in each job's `work_dir`. With the distroless image (whose user is `65532`), one way is to run the server as root without root's powers:
+
+```yaml
+  jobcell:
+    user: "0:65533"          # the server: uid 0, in the job group
+    cap_drop: [ALL]
+    cap_add: [SETUID, SETGID, CHOWN]
+    environment:
+      JOB_USER: "65533:65533"
+```
+
+Any other way to give the server those capabilities works too (file capabilities on the binary, a user namespace). When an existing deployment switches to `JOB_USER`, start it once on an empty scratch volume: the old work dirs belong to the old user.
+
+**What a job can still do, with or without `JOB_USER`:**
+
+- **Reach other jobs.** Jobs share one user (the server's, or `JOB_USER`), so a job can read and change the scratch dirs (params, inputs, results) of other jobs running at the same time, which may be other tenants'. Give tenants that must not see each other's data separate instances.
+- **Use the network.** The address guard covers only the server's own fetches and deliveries. A job connects wherever its container may: restrict that (and cloud metadata endpoints) with the container's network policy.
+- **Use up shared resources:** fill the scratch volume, or use CPU and memory up to the container's limits.
+- **Without `JOB_USER`,** read any file the server's user can read, and signal (stop) the server.
 
 ## Configuration (env)
 
@@ -151,6 +188,7 @@ jobcell bucket
 | `JOB_MODE` | `oneshot` | `oneshot`: one process per job. `worker`: persistent workers (see above). |
 | `WORKER_READY_TIMEOUT_SECS` | `1800` | Worker mode: how long a worker may take to report ready. |
 | `SCRATCH_DIR` | `/scratch` | Wiped at startup. |
+| `JOB_USER` | unset | `<uid>:<gid>`: run jobs (and workers) as this user and group instead of the server's own. See [Security](#security). |
 | `MAX_CONCURRENT_JOBS` | `2` | Also bounds scratch usage: a slot is held through the upload. In worker mode, the number of workers. |
 | `MAX_QUEUED_JOBS` | `100` | Beyond this, `POST` returns `503`. |
 | `MAX_ATTEMPTS` | `3` | Runs interrupted by restarts before giving up. |
