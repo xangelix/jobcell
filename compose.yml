@@ -55,8 +55,13 @@ services:
       JOB_TIMEOUT_SECS: ${JOB_TIMEOUT_SECS:-32400} # 9 hours
       # Allow input URLs on private networks (e.g. the rustfs service above).
       INPUT_ALLOW_PRIVATE: ${INPUT_ALLOW_PRIVATE:-false}
+      # Webhooks (`callback_url` on submit) need a signing key: create one with
+      # `openssl rand -hex 32 > callback.key`, mount it below, and uncomment.
+      # CALLBACK_KEY_FILE: /run/secrets/callback.key
+      # CALLBACK_ALLOW: ""   # internal receivers (CIDRs, host names), if any
     volumes:
       - scratch:/scratch
+      # - ./callback.key:/run/secrets/callback.key:ro
     ports:
       - "8080:8080"
     # Running jobs get SIGTERM, then are re-queued on the next start.

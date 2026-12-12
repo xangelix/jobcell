@@ -795,6 +795,31 @@ async fn names_that_resolve_inward_are_refused() {
 }
 
 #[test]
+fn the_readme_example_verifies() {
+    // README.md, "Webhooks": the worked example a receiver can check against.
+    let secret = ServerKey::new(crate::testutil::SERVER_KEY).job_secret(JOB_A);
+    assert_eq!(
+        secret.encoded(),
+        "whsec_SOSl5BoXQTAuIwavhDZE0EUFU05tOgrhp8XiIRPX+bk="
+    );
+    let mut m = manifest(Some(callback(&[JobState::Succeeded])));
+    m.created_at = 1_797_046_800;
+    note(&mut m, JobState::Succeeded, 1_797_046_900);
+    let d = &m.callback.as_ref().unwrap().deliveries[0];
+    let body = payload(&m, d);
+    let readme = include_str!("../../README.md");
+    assert!(
+        readme.contains(std::str::from_utf8(&body).unwrap()),
+        "the README shows the body as sent"
+    );
+    let id = delivery_id(&m.id, d.event);
+    assert!(readme.contains(&format!("webhook-id: {id}\n")));
+    let signature = secret.sign(&id, 1_797_046_900, &body);
+    assert_eq!(signature, "v1,ZYYR1niOt83WJp6s+YWFu50XiImg+5wzQKTzKvm7Xz0=");
+    assert!(readme.contains(&format!("webhook-signature: {signature}\n")));
+}
+
+#[test]
 fn the_job_id_can_be_read_back_from_the_delivery_id() {
     // README.md: `msg_` + the job id with its `.` turned into `_` + `_` + the state.
     for job in [JOB_A, "eu_west-2.0193f2a4-7c1e-7b3a-9e55-2f0d4c8b6a11"] {

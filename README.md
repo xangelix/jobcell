@@ -34,8 +34,8 @@ All endpoints except `/healthz` require `Authorization: Bearer <api key>`.
 
 | Method | Path | Description |
 |---|---|---|
-| `POST` | `/jobs` | Body `{"params": <any JSON>, "inputs": [{"name": "audio.flac", "url": "https://…"}], "outputs": [{"name": "clip.mp4", "url": "https://…"}]}`, all optional (params max `MAX_PARAMS_BYTES`, at most `MAX_INPUTS` inputs). Returns `202` with the job, or `503` + `Retry-After` when the queue is full. With an `Idempotency-Key` header, see [Idempotency](#idempotency). |
-| `GET` | `/jobs/{id}?wait=N` | Job status. If the job is still in progress, `wait` long-polls for up to N seconds (capped at `MAX_WAIT_SECS`) until the state changes. A running job shows its latest `progress`. Once `succeeded`, the response contains presigned `files[].url`. A `failed` job has `error`. Both have `log_url`. |
+| `POST` | `/jobs` | Body `{"params": <any JSON>, "inputs": [{"name": "audio.flac", "url": "https://…"}], "outputs": [{"name": "clip.mp4", "url": "https://…"}], "callback_url": "https://…", "callback_events": ["succeeded", "failed"]}`, all optional (params max `MAX_PARAMS_BYTES`, at most `MAX_INPUTS` inputs). Returns `202` with the job, or `503` + `Retry-After` when the queue is full. With an `Idempotency-Key` header, see [Idempotency](#idempotency). With a `callback_url`, see [Webhooks](#webhooks): the response carries the job's `callback_secret`. |
+| `GET` | `/jobs/{id}?wait=N` | Job status. If the job is still in progress, `wait` long-polls for up to N seconds (capped at `MAX_WAIT_SECS`) until the state changes. A running job shows its latest `progress`. Once `succeeded`, the response contains presigned `files[].url`. A `failed` job has `error`. Both have `log_url`. A job with a `callback_url` shows its `callback_events` and each webhook delivery's status under `deliveries`. |
 | `GET` | `/status` | This instance's capacity: `{"instance", "slots", "running", "queued", "max_queued"}`. For clients choosing between instances. |
 | `GET` | `/jobs` | The caller's unexpired jobs, newest first. No URLs. |
 | `DELETE` | `/jobs/{id}` | Queued or running: kills the job and deletes it (`202`). Finished: deletes its results now (`204`). |
@@ -51,11 +51,80 @@ Job ids are `{instance}.{uuid}`: any id says which instance owns it (see [Severa
 
 ### Idempotency
 
-Send `Idempotency-Key: <any string up to 255 chars>` with `POST /jobs` to make retries safe. If a job submitted with the same key is queued, running, or succeeded (and not expired), that job is returned with `200` and `Idempotent-Replayed: true` instead of starting another. If it failed or was cancelled, the key starts a new job. Reusing a key with different `params` or input or output *names* is a `409` (URLs may differ, since presigned links change on every request). Keys are per tenant and per instance.
+Send `Idempotency-Key: <any string up to 255 chars>` with `POST /jobs` to make retries safe. If a job submitted with the same key is queued, running, or succeeded (and not expired), that job is returned with `200` and `Idempotent-Replayed: true` instead of starting another. If it failed or was cancelled, the key starts a new job. Reusing a key with different `params`, input or output *names*, or `callback_events` is a `409` (URLs may differ, since presigned links change on every request). Keys are per tenant and per instance. A replayed job with a webhook carries its `callback_secret` again: a replay is the same submit.
 
 A typical client derives the key from what the job is for (`video:ABCD:asr:run-3`), so a client that crashes between submitting and recording the job id can simply submit again.
 
 Presigned URLs are minted on every `GET`. They last `PRESIGN_TTL_SECS`, never longer than the job's `expires_at`. If a URL goes stale, call `GET` again for a fresh one. Another tenant's job looks exactly like a missing one (`404`).
+
+### Webhooks
+
+Long-polling stays the source of truth (see [Push vs. pull](#push-vs-pull)), but a server-to-server caller can also be told when a job changes state. Webhooks are opt-in per job, and the server offers them only when it has a signing key (`CALLBACK_KEY_FILE`); without one, a `callback_url` is a `400`.
+
+```sh
+curl -s -H "Authorization: Bearer $KEY" localhost:8080/jobs \
+  -d '{"params": {}, "callback_url": "https://hooks.example.com/jobcell", "callback_events": ["running", "succeeded", "failed"]}'
+# {"id":"default.0193…","state":"queued",…,"callback_secret":"whsec_SOSl…","callback_events":["running","succeeded","failed"]}
+```
+
+- **`callback_url`**: where to `POST`. https only (see [Webhook targets](#webhook-targets)), at most 2048 bytes, no `user:password@`.
+- **`callback_events`**: the states to notify on, any of `queued`, `running`, `uploading`, `succeeded`, `failed` and `cancelled`. The default is the terminal ones, `["succeeded", "failed", "cancelled"]`. An unknown state is a `400`.
+- **`callback_secret`**, in the submit response only (and its idempotent replays): the job's signing secret, `whsec_<base64>`. Keep it; no later call shows it again.
+
+**The request** follows [Standard Webhooks](https://www.standardwebhooks.com/), so any of its libraries verifies it. A worked example, signed with the secret `whsec_SOSl5BoXQTAuIwavhDZE0EUFU05tOgrhp8XiIRPX+bk=` (the body is one line, as sent):
+
+```http
+POST /jobcell HTTP/1.1
+content-type: application/json
+webhook-id: msg_default_0193f2a4-7c1e-7b3a-9e55-2f0d4c8b6a11_succeeded
+webhook-timestamp: 1797046900
+webhook-signature: v1,ZYYR1niOt83WJp6s+YWFu50XiImg+5wzQKTzKvm7Xz0=
+
+{"type":"job.succeeded","timestamp":"2026-12-12T03:41:40Z","data":{"id":"default.0193f2a4-7c1e-7b3a-9e55-2f0d4c8b6a11","state":"succeeded","error":null,"created_at":1797046800,"updated_at":1797046900}}
+```
+
+The body is a thin envelope: `type` is `job.<state>`, `timestamp` (RFC 3339) is when the job reached the state, and `data` holds the job's `id`, `state`, `error` (set for `failed`), `created_at` and `updated_at` (unix seconds, like the rest of the API). It has no outputs and no URLs: call `GET /jobs/{id}` for those. `webhook-timestamp` is the time of the attempt, so a retry carries a new one; the body and the `webhook-id` stay the same.
+
+**Verifying a delivery** (any Standard Webhooks library does all of this):
+
+1. Decode the secret: base64-decode what follows `whsec_`.
+2. Compute `base64(HMAC-SHA256(secret, "{webhook-id}.{webhook-timestamp}.{raw body}"))` over the body exactly as received (before any JSON parsing).
+3. Accept if it equals the base64 after `v1,` in any space-separated entry of `webhook-signature`, compared in constant time, and `webhook-timestamp` is within about 5 minutes of your clock.
+4. Dedupe by `webhook-id`: delivery is at least once, so the same delivery can arrive twice (a retry after a lost response, or after a server restart).
+
+Each job has its own secret, so a receiver first picks the right one. The simplest way is to put your own reference in the job's `callback_url` (`https://hooks.example.com/jobcell/{your-ref}`) and store the secret under it when the submit returns. Otherwise take the job from `webhook-id`, which is signed: it is `msg_` + the job id with its `.` turned into `_` + `_` + the state, so `msg_default_0193…_succeeded` is job `default.0193…`. A webhook can arrive before the submit response does (a `queued` one, or a job that finishes at once): answer a non-2xx such as `503` while you don't know the secret yet, and the delivery is retried.
+
+**Delivery.**
+
+- The instance that owns the job delivers, one delivery at a time per job, in the order the states were reached: a later state waits until the earlier one is delivered or given up. Each state is notified at most once per job, even if a restart runs the job again.
+- A `2xx` is delivered. `410 Gone` stops the job's webhooks: that delivery and every later one fail, and nothing more is sent. Anything else (another status, a `3xx`, a timeout, a refused connection) is retried.
+- Retries back off exponentially: about 10 s, 20 s, 40 s and so on, doubling up to 2 h between attempts, each randomized to between half and all of that. A `Retry-After` in seconds (not an HTTP date) on a `429` or `503` lengthens the wait, up to the same 2 h. A delivery gives up after `CALLBACK_MAX_ATTEMPTS` attempts (25) or `CALLBACK_MAX_AGE_SECS` after the state was reached (24 h), whichever comes first.
+- Each request is bounded by `CALLBACK_TIMEOUT_SECS` (15 s), connect to last byte; the response body is read up to 64 KiB and thrown away.
+- Pending deliveries live in the job's manifest (the state, attempts, next attempt time and last error, never the URL in the error), so they resume after a restart. At most 16 requests are in flight at once per instance.
+- Delivery never changes the job's own outcome: a job succeeds or fails on its own, and a failing receiver only shows up under `deliveries`.
+- A cancelled job is gone at once (`404`), but its `job.cancelled` webhook, if listed (it is by default), is still delivered; its manifest is deleted when delivery ends. A job deleted after it finished stops its pending deliveries.
+
+`GET /jobs/{id}` shows each delivery: `{"id": "msg_…", "event": "succeeded", "status": "pending" | "delivered" | "failed", "attempts": 2, "next_attempt_at": 1765510930, "last_error": "HTTP 503 Service Unavailable"}`. `id` is the `webhook-id`. Errors never contain the URL.
+
+**Secrets.** A job's secret is derived, never stored: `HKDF-SHA256` with the server key as input, the fixed salt `jobcell webhook v1`, and the job id as `info`. Every delivery derives it again, so no secret is ever written to the bucket or logged, and deliveries survive restarts. Two consequences:
+
+- **Rotating `CALLBACK_KEY_FILE` changes every job's secret.** Deliveries still pending are then signed with the new secrets, so receivers that hold the old ones reject them until they give up. Rotate when nothing is pending (`deliveries` on recent jobs), or accept losing those deliveries.
+- A job's secret is as safe as the server key: anyone with the key can sign for any job. The key file is read once at startup, only HKDF's extracted key is kept in memory, and `CALLBACK_KEY_FILE` is removed from the job command's environment. The job command still runs as the same user, though, so it could read the file if it knew the path.
+
+#### Webhook targets
+
+Callback URLs come from tenants, so the server guards them more strictly than input URLs:
+
+- **https only**, with the system's CA certificates, and no `user:password@` in the URL.
+- **No redirects:** a `3xx` is a failed attempt (update the URL instead).
+- **No proxies:** `HTTPS_PROXY` and friends are ignored.
+- **Public addresses only:** a URL whose host is, or resolves to, a loopback, private, link-local, shared (CGNAT), metadata or other non-public address is refused. The check runs on the resolved addresses, and the connection is made to exactly those, so a DNS answer can't change between the check and the connection. Connections aren't reused.
+- **Checked twice:** at submit, and again before every attempt (so a changed allowlist applies to pending deliveries after a restart; a refused one fails without being sent).
+- **Never echoed:** the URL is never returned by the API, and no error or log line carries it (its path or query may hold a token).
+
+**Internal receivers** need an explicit allowlist, `CALLBACK_ALLOW`, separate from `INPUT_ALLOW_PRIVATE`: comma- or space-separated CIDRs (`10.0.0.0/8`, `fd00::/8`), single addresses (`192.168.1.5`) and host names (`hooks.internal`, matched exactly). A listed CIDR allows those addresses for any host name; a listed host name allows whatever that name resolves to, so list only names whose DNS you control. Listing `0.0.0.0/0` or `::/0` turns the guard off.
+
+**Plain http** goes only to allowlisted targets (a listed host name, or an address literal in a listed CIDR), and only with `CALLBACK_ALLOW_HTTP=true`. The tradeoff: the signature still stops forged or altered deliveries, but anyone on the network path can read them (job ids, states, error text, the URL's token) and replay one within the receiver's timestamp tolerance (dedupe by `webhook-id` defeats that). Use it only on a network you trust, such as the same host or a private overlay.
 
 ## The job contract
 
@@ -122,7 +191,7 @@ The jobcell binary needs only glibc and libgcc. The job command gets the server'
 ```
 jobcell bucket
 ├── jobs/{instance}/{tenant}/{job id}/
-│   ├── manifest.json     job state, rewritten on every transition
+│   ├── manifest.json     job state (webhook deliveries included), rewritten on every transition
 │   ├── job.log
 │   └── files/{name}      uploaded before the final manifest is written
 └── keys/{instance}/{tenant}/{sha256(key)}.json   Idempotency-Key -> job id
@@ -202,6 +271,12 @@ Any other way to give the server those capabilities works too (file capabilities
 | `MAX_INPUTS` | `16` | Inputs per job (and, separately, outputs). |
 | `MAX_INPUT_BYTES` | `68719476736` (64 GiB) | Total input bytes per job; `0` = no limit. Inputs live on the scratch volume while the job runs. |
 | `INPUT_ALLOW_PRIVATE` | `false` | Allow input URLs on loopback/private/link-local addresses. |
+| `CALLBACK_KEY_FILE` | unset | Path to the webhook signing key, at least 32 bytes of text (`openssl rand -hex 32 > key`; surrounding whitespace is ignored). Unset: webhooks are off and a `callback_url` is a `400`. See [Webhooks](#webhooks). |
+| `CALLBACK_ALLOW` | empty | Internal webhook receivers: CIDRs, addresses and host names. See [Webhook targets](#webhook-targets). |
+| `CALLBACK_ALLOW_HTTP` | `false` | Allow plain http to `CALLBACK_ALLOW` targets (never to anything else). |
+| `CALLBACK_MAX_ATTEMPTS` | `25` | Attempts per webhook delivery before it is given up. |
+| `CALLBACK_MAX_AGE_SECS` | `86400` (24h) | How long after the state was reached a delivery is still tried. |
+| `CALLBACK_TIMEOUT_SECS` | `15` | Bound on one webhook request, connect to last byte (1 to 300). |
 | `HTTP_WORKERS` | `2` | ntex worker threads. Request handling is light; all I/O runs on a separate runtime. |
 | `LISTEN_ADDR` | `0.0.0.0:8080` | |
 | `RUST_LOG` | `info` | |
@@ -216,17 +291,17 @@ WebSockets (ntex has them behind the `ws` feature) would be about 100 more lines
 - Every deploy or restart drops all connections at once.
 - A client that was disconnected when the job finished misses the event, so it needs a "catch-up" `GET` anyway. Pull is still required, and push only adds a second path.
 
-If you want real push, add a **webhook**: an optional `callback_url` on submit, POSTed with an HMAC signature when the job finishes. It holds no connections, survives restarts if you persist pending deliveries in the manifest, and suits server-to-server callers. Server-Sent Events are the middle option: one-way, plain HTTP, and `EventSource` reconnects automatically.
+For real push there are **[webhooks](#webhooks)**: an optional `callback_url` on submit, POSTed with a Standard Webhooks signature when the job reaches the states you ask for. They hold no connections, survive restarts (pending deliveries live in the manifest), and suit server-to-server callers. They complement polling rather than replace it: a delivery can be late, repeated or given up, so treat one as a cue to `GET /jobs/{id}`, which stays the source of truth. Server-Sent Events would be the middle option: one-way, plain HTTP, and `EventSource` reconnects automatically.
 
 ## Several instances
 
-Run one instance per machine (each with its own scratch volume and a unique `INSTANCE_ID`), against one shared bucket or one each. An instance only ever sees, recovers and cleans up its own `jobs/{instance}/` and `keys/{instance}/` prefixes, and a job runs on the instance that accepted it.
+Run one instance per machine (each with its own scratch volume and a unique `INSTANCE_ID`), against one shared bucket or one each. An instance only ever sees, recovers and cleans up its own `jobs/{instance}/` and `keys/{instance}/` prefixes, and a job runs on the instance that accepted it, which also delivers its webhooks. Give instances the same `CALLBACK_KEY_FILE` or different ones: each job's secret comes from the key of the instance that owns it.
 
 Clients route: keep the list of instance URLs, ask each `GET /status` for free capacity, submit to the least busy, move on to the next on a `503`, and remember which URL holds each job id (or read the instance from the id). If an instance is gone for good, its unfinished jobs stay unfinished: resubmit them elsewhere.
 
 ## Limitations / next steps
 
-- **No takeover of a dead instance's jobs.** The key layout is ready for it: an instance could write a heartbeat object, and a peer could adopt a stale instance's unfinished jobs by rewriting their manifests with a conditional PUT (`If-Match` on the ETag), which R2, S3 and RustFS (1.0.7, tested) all enforce atomically.
+- **No takeover of a dead instance's jobs** (or of their pending webhook deliveries). The key layout is ready for it: an instance could write a heartbeat object, and a peer could adopt a stale instance's unfinished jobs by rewriting their manifests with a conditional PUT (`If-Match` on the ETag), which R2, S3 and RustFS (1.0.7, tested) all enforce atomically.
 - `GET /jobs` and the janitor `GET` every manifest. That's fine up to thousands of jobs; past that, encode expiry into the key or keep an index.
 - No end-to-end checksum is stored with results. If you need one, have the job write a `SHA256SUMS` file (the example job logs checksums).
 - In production, give jobcell a RustFS IAM user limited to its bucket instead of the root credentials, and put TLS in front of both ports.
