@@ -36,6 +36,7 @@ const COMPLETE_BODY_MAX: usize = 1024 * 1024;
 const ATTEMPTS: u32 = 3;
 const MAX_REDIRECTS: usize = 10;
 
+/// The client for fetching inputs: redirects followed, each one checked.
 pub fn client(allow_private: bool) -> reqwest::Client {
     let redirects = reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= MAX_REDIRECTS {
@@ -53,6 +54,24 @@ pub fn client(allow_private: bool) -> reqwest::Client {
         .redirect(redirects)
         // A proxy would resolve and connect for us, past the guard above,
         // so `HTTP(S)_PROXY` and `ALL_PROXY` are ignored.
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(30))
+        .user_agent(concat!("jobcell/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .expect("static reqwest config")
+}
+
+/// The client for delivering outputs (`PUT`, `POST`, `DELETE` to a
+/// caller's store): the same address guard, and no redirects. A redirect is
+/// answered as it is, so it fails the request: reqwest would turn a `POST`
+/// into a `GET` on a 301, 302 or 303 and bring back what that `GET`
+/// answered, from wherever the store pointed it.
+pub fn output_client(allow_private: bool) -> reqwest::Client {
+    reqwest::Client::builder()
+        .dns_resolver(Arc::new(GuardedResolver::new(AddrPolicy::Inputs {
+            allow_private,
+        })))
+        .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .connect_timeout(Duration::from_secs(30))
         .user_agent(concat!("jobcell/", env!("CARGO_PKG_VERSION")))
@@ -444,10 +463,7 @@ impl Attempt {
             .flatten()
             .map(|b| String::from_utf8_lossy(&b).into_owned())
             .unwrap_or_default();
-        let code = crate::s3::tag(&body, "Code")
-            .filter(|c| {
-                !c.is_empty() && c.len() <= 64 && c.bytes().all(|b| b.is_ascii_alphanumeric())
-            })
+        let code = multipart::s3_code(&body)
             .map(|c| format!(" ({c})"))
             .unwrap_or_default();
         let transient = status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS;

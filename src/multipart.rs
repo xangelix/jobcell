@@ -242,24 +242,32 @@ pub fn complete_xml(etags: &[String]) -> String {
     xml
 }
 
+/// The S3 error code in an error body, if it looks like one (letters and
+/// digits, at most 64): nothing else of a store's error ever goes into an
+/// error or a log, since its `<Message>` (or any other part) is the store's
+/// to fill, of any length, with anything.
+pub fn s3_code(body: &str) -> Option<String> {
+    crate::s3::tag(body, "Code")
+        .filter(|c| !c.is_empty() && c.len() <= 64 && c.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
 /// What a `2xx` answer to `CompleteMultipartUpload` says. S3 can answer
 /// `200` and report an error in the body (it sends the status before it has
 /// assembled the object), so a success is a body that holds a
 /// `CompleteMultipartUploadResult`; an `<Error>` is a failure, worth a retry
-/// only for the codes S3 says are (`InternalError`, `SlowDown`).
+/// only for the codes S3 says are (`InternalError`, `SlowDown`). Its detail
+/// is the error's code only (see [`s3_code`]).
 pub fn check_complete(body: &str) -> Result<(), Failed> {
     if body.contains("<Error>") {
-        let code = crate::s3::tag(body, "Code").unwrap_or_default();
-        let message = crate::s3::tag(body, "Message").unwrap_or_default();
+        let code = s3_code(body);
         let transient = matches!(
-            code.as_str(),
-            "InternalError" | "SlowDown" | "ServiceUnavailable"
+            code.as_deref(),
+            Some("InternalError" | "SlowDown" | "ServiceUnavailable")
         );
-        let detail = if message.is_empty() {
-            code
-        } else {
-            format!("{code}: {message}")
-        };
+        let detail = code.map_or_else(
+            || "an error without a code".to_string(),
+            |c| format!("error {c}"),
+        );
         return Err(Failed { detail, transient });
     }
     if body.contains("<CompleteMultipartUploadResult") {
@@ -435,12 +443,22 @@ mod tests {
              <Message>We encountered an internal error. Please try again.</Message></Error>",
         )
         .unwrap_err();
+        // The code only, never the message.
         assert!(
-            err.transient && err.detail.starts_with("InternalError: We"),
+            err.transient && err.detail == "error InternalError",
             "{err:?}"
         );
         let err = check_complete("<Error><Code>InvalidPart</Code></Error>").unwrap_err();
-        assert!(!err.transient && err.detail == "InvalidPart", "{err:?}");
+        assert!(
+            !err.transient && err.detail == "error InvalidPart",
+            "{err:?}"
+        );
+        let err = check_complete("<Error><Code>Bad\nCode</Code><Message>x</Message></Error>")
+            .unwrap_err();
+        assert!(
+            !err.transient && err.detail == "an error without a code",
+            "{err:?}"
+        );
         // A body that says nothing (a proxy's page, a truncated answer) is
         // no success either.
         assert!(check_complete("").is_err());

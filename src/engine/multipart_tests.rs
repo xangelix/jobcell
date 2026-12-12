@@ -1242,3 +1242,91 @@ fn a_job_given_up_at_recovery_drops_its_output_urls() {
     });
     rt.shutdown_background();
 }
+
+// ------------------------------------------- review findings (Dec 12)
+
+/// Review finding 5: a `200` completion holding an `<Error>` put the
+/// store's whole `<Message>` (here 900 KB, with a newline and a fake log
+/// line) into the job's error. Only the filtered S3 code may show.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r5_a_completion_error_shows_only_its_code() {
+    let (s3, caller, bin, scratch) = (
+        FakeS3::start(),
+        FakeS3::start(),
+        TempDir::new(),
+        TempDir::new(),
+    );
+    let engine = start_for_outputs(&s3, &scratch, &writer(&bin, &[("out.bin", 1024)])).await;
+    let message = format!(
+        "{}\n2026-12-12T00:00:00Z  INFO jobcell: forged log line",
+        "M".repeat(900_000)
+    );
+    fail(&caller, 1, is_complete, move || {
+        Response::status(200).body(format!(
+            "<Error><Code>InternalErrorX</Code><Message>{message}</Message></Error>"
+        ))
+    });
+    let mp = caller_upload(&caller, "out/out.bin", PART, 1, true);
+    let job = submit_outputs(&engine, vec![multipart_output("out.bin", mp)])
+        .await
+        .unwrap();
+    let v = until(&engine, TENANT, &job.id, 30, |v| v.state.is_terminal())
+        .await
+        .unwrap();
+    let error = v.error.unwrap_or_default();
+    eprintln!("r5: the error is {} bytes", error.len());
+    assert_eq!(v.state, JobState::Failed);
+    assert!(
+        error.len() < 512 && !error.contains("MMM") && !error.contains('\n'),
+        "{}",
+        &error[..error.len().min(200)]
+    );
+    assert!(error.contains("InternalErrorX"), "{error}");
+}
+
+/// Review finding 5: on a 301/302/303 reqwest turned the completion POST
+/// into a GET and followed it, and what that GET answered came back in the
+/// job's error. No request to a caller's store follows a redirect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r5_a_caller_store_s_redirects_are_not_followed() {
+    let (s3, caller, bin, scratch) = (
+        FakeS3::start(),
+        FakeS3::start(),
+        TempDir::new(),
+        TempDir::new(),
+    );
+    let engine = start_for_outputs(&s3, &scratch, &writer(&bin, &[("out.bin", 1024)])).await;
+    let secret = format!("{}/caller/secret", caller.endpoint());
+    let to = secret.clone();
+    caller.inject(move |r| {
+        (is_complete(r) || is_abort(r)).then(|| Response::status(302).header("location", &to))
+    });
+    caller.inject(|r| {
+        r.path.ends_with("/secret").then(|| {
+            Response::status(200)
+                .body("<Error><Code>Leak</Code><Message>internal-canary-7f3a</Message></Error>")
+        })
+    });
+    let mp = caller_upload(&caller, "out/out.bin", PART, 1, true);
+    let job = submit_outputs(&engine, vec![multipart_output("out.bin", mp)])
+        .await
+        .unwrap();
+    let v = until(&engine, TENANT, &job.id, 30, |v| v.state.is_terminal())
+        .await
+        .unwrap();
+    let error = v.error.unwrap_or_default();
+    eprintln!("r5: a redirected completion: {error}");
+    assert_eq!(v.state, JobState::Failed);
+    assert!(
+        error.contains("HTTP 302") && !error.contains("canary"),
+        "{error}"
+    );
+    // The abort (it was touched: a part went) is redirected too, and not followed.
+    eventually("the abort to be sent", || count(&caller, is_abort) == 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        count(&caller, |r| r.path.ends_with("/secret")),
+        0,
+        "a redirect was followed"
+    );
+}

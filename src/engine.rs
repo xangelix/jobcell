@@ -130,6 +130,8 @@ pub struct Engine {
     shutting_down: AtomicBool,
     /// Fetches job inputs.
     http: reqwest::Client,
+    /// Delivers outputs to callers' stores (no redirects).
+    outputs_http: reqwest::Client,
     /// Serializes submits that carry an `Idempotency-Key`, so two racing
     /// submits with one key create one job.
     keyed_submits: tokio::sync::Mutex<()>,
@@ -385,6 +387,7 @@ impl Engine {
         let engine = Arc::new(Engine {
             workers,
             http: fetch::client(cfg.input_allow_private),
+            outputs_http: fetch::output_client(cfg.input_allow_private),
             keyed_submits: tokio::sync::Mutex::new(()),
             slots: Arc::new(Semaphore::new(cfg.max_concurrent_jobs)),
             cfg,
@@ -1108,7 +1111,8 @@ impl Engine {
                     .await
                     .map_err(|e| format!("reading result {name}: {e}"))?;
                 if let Some(output) = m.outputs.iter().find(|o| o.name == name) {
-                    let done = fetch::deliver(&self.http, file, output, self.pace()).await?;
+                    let done =
+                        fetch::deliver(&self.outputs_http, file, output, self.pace()).await?;
                     self.cell(id).delivered.lock().unwrap().push(name.clone());
                     let parts = done
                         .parts
@@ -1379,7 +1383,7 @@ impl Engine {
                 .as_ref()
                 .is_some_and(|mp| mp.abort_url.is_some());
             if abortable && !delivered.contains(&output.name) {
-                let (client, output) = (self.http.clone(), output.clone());
+                let (client, output) = (self.outputs_http.clone(), output.clone());
                 let idle = self.cfg.upload_idle_timeout;
                 let task = async move { fetch::abort(&client, &output, idle).await };
                 tokio::spawn(task.instrument(tracing::Span::current()));
