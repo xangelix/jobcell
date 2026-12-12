@@ -1087,3 +1087,53 @@ async fn l1_a_cancelled_job_keeps_only_what_its_webhook_needs() {
         !s3.keys().iter().any(|k| k.starts_with(&prefix))
     });
 }
+
+// --------------------------------------------------------- fairness (M1)
+
+/// Accepts connections and never answers: the slowest receiver there is.
+/// Returns its address and how many connections it has accepted.
+fn tarpit() -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = accepted.clone();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for s in l.incoming().flatten() {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            held.push(s);
+        }
+    });
+    (addr, accepted)
+}
+
+/// M1 (review test R4): one tenant's receiver that never answers holds at
+/// most its share of the delivery slots, so another tenant's webhook goes
+/// out at once instead of waiting a timeout per 16 of the first tenant's
+/// pending attempts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn m1_one_tenant_s_slow_receiver_does_not_delay_another() {
+    let (s3, fast, scratch) = (FakeS3::start(), Receiver::start(), TempDir::new());
+    let (slow, accepted) = tarpit();
+    let mut cfg = testutil::config(&s3, &scratch.0, "true", loopback());
+    cfg.max_queued_jobs = 100;
+    let engine = Engine::start_with(cfg, Clock::System).await.unwrap();
+    let slow = format!("http://{slow}/hook");
+    for _ in 0..32 {
+        let sub = with_callback(&slow, Some(vec![JobState::Queued]));
+        engine.submit(TENANT, sub, None).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let held = accepted.load(std::sync::atomic::Ordering::SeqCst);
+    let t0 = Instant::now();
+    let sub = with_callback(&fast.url("/fast"), Some(vec![JobState::Queued]));
+    engine.submit(OTHER, sub, None).await.unwrap();
+    while fast.requests().is_empty() {
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "the other tenant's webhook waited behind the tarpit"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(held, 4, "requests in flight for the slow tenant");
+}

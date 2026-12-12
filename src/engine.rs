@@ -38,6 +38,10 @@ const KILL_GRACE: Duration = Duration::from_secs(15);
 const SIDE_FILE_MAX: u64 = 16 * 1024;
 /// Webhook requests in flight at once, across all jobs.
 const CALLBACK_CONCURRENCY: usize = 16;
+/// Webhook requests in flight at once for one tenant's jobs: a tenant whose
+/// receiver is slow (or never answers) holds at most this many of the
+/// slots above, so it can't make other tenants' webhooks wait behind it.
+const CALLBACK_CONCURRENCY_PER_TENANT: usize = 4;
 
 #[derive(Debug)]
 pub enum EngineError {
@@ -130,6 +134,8 @@ pub struct Engine {
     /// Sends webhooks (when `CALLBACK_KEY_FILE` is set).
     callbacks: Option<reqwest::Client>,
     callback_slots: Semaphore,
+    /// Each tenant's share of `callback_slots`, taken first.
+    tenant_callback_slots: Mutex<HashMap<String, Arc<Semaphore>>>,
     /// Schedules webhook retries.
     clock: Clock,
 }
@@ -347,6 +353,7 @@ impl Engine {
             pending_cap,
             callbacks,
             callback_slots: Semaphore::new(CALLBACK_CONCURRENCY),
+            tenant_callback_slots: Mutex::new(HashMap::new()),
             clock,
         });
         engine
@@ -1582,6 +1589,11 @@ impl Engine {
                 // The allowlist may have changed since the submit.
                 Err(e) => Answer::Refused(format!("refused: {e}")),
                 Ok(url) => {
+                    // The tenant's own share first, so the shared slots
+                    // (handed out first come, first served) only ever have
+                    // a few of one tenant's requests in line.
+                    let share = self.tenant_callback_share(&cell.tenant);
+                    let _share = share.acquire().await.expect("never closed");
                     let _slot = self.callback_slots.acquire().await.expect("never closed");
                     let msg_id = webhook::delivery_id(&m.id, d.event);
                     let secret = wh.key.job_secret(&m.id);
@@ -1625,6 +1637,17 @@ impl Engine {
             // process dies first, the delivery is simply made again.
             tracing::warn!("persisting webhook delivery state: {e}");
         }
+    }
+
+    /// The tenant's share of the webhook slots (see
+    /// `CALLBACK_CONCURRENCY_PER_TENANT`).
+    fn tenant_callback_share(&self, tenant: &str) -> Arc<Semaphore> {
+        self.tenant_callback_slots
+            .lock()
+            .unwrap()
+            .entry(tenant.to_string())
+            .or_insert_with(|| Arc::new(Semaphore::new(CALLBACK_CONCURRENCY_PER_TENANT)))
+            .clone()
     }
 
     async fn janitor(self: Arc<Self>) {
