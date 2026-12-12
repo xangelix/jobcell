@@ -1863,3 +1863,143 @@ async fn a_result_changed_after_hashing_is_refused() {
     let second = format!("{}/files/in-parts.bin", job.id);
     assert!(!stored.iter().any(|k| k.ends_with(&second)), "{stored:?}");
 }
+
+// --------------------------------------------- re-review findings (Dec 12)
+
+/// Review N1: a URL's length was bounded only by the body limit, so one
+/// input URL (or abort URL) could take all ~8.6 MB of it, and live on in
+/// finished jobs and the abort queue. Every URL a submit gives (input,
+/// output, part, completion, abort) is capped at 8 KiB.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn n1_every_url_is_capped_at_submit() {
+    let (s3, caller, bin, scratch) = (
+        FakeS3::start(),
+        FakeS3::start(),
+        TempDir::new(),
+        TempDir::new(),
+    );
+    let engine = start_impatient(&s3, &scratch, &by_params(&bin), 1).await;
+    let hold = submit(&engine, TENANT, json!("sleep")).await;
+    // A URL of exactly `len` bytes.
+    let url = |len: usize| {
+        let head = format!("{}/caller/k?X-Amz-Signature=", caller.endpoint());
+        format!("{head}{}", "a".repeat(len - head.len()))
+    };
+    let mp = || caller_upload(&caller, "k", PART, 2, true);
+    // Each case makes a submit whose URL of that kind is `n` bytes.
+    type Case<'a> = (&'a str, Box<dyn Fn(usize) -> Submission + 'a>);
+    let cases: Vec<Case> = vec![
+        (
+            "input",
+            Box::new(|n| Submission {
+                inputs: vec![crate::job::Input {
+                    name: "in.bin".into(),
+                    url: url(n),
+                }],
+                ..Submission::default()
+            }),
+        ),
+        (
+            "output",
+            Box::new(|n| Submission {
+                outputs: vec![Output {
+                    name: "out.bin".into(),
+                    url: Some(url(n)),
+                    multipart: None,
+                }],
+                ..Submission::default()
+            }),
+        ),
+        (
+            "part",
+            Box::new(|n| {
+                let mut m = mp();
+                m.part_urls[1] = url(n);
+                Submission {
+                    outputs: vec![multipart_output("out.bin", m)],
+                    ..Submission::default()
+                }
+            }),
+        ),
+        (
+            "completion",
+            Box::new(|n| {
+                let mut m = mp();
+                m.complete_url = url(n);
+                Submission {
+                    outputs: vec![multipart_output("out.bin", m)],
+                    ..Submission::default()
+                }
+            }),
+        ),
+        (
+            "abort",
+            Box::new(|n| {
+                let mut m = mp();
+                m.abort_url = Some(url(n));
+                Submission {
+                    outputs: vec![multipart_output("out.bin", m)],
+                    ..Submission::default()
+                }
+            }),
+        ),
+    ];
+    for (what, sub) in &cases {
+        let accepted = engine
+            .submit(TENANT, sub(crate::fetch::MAX_URL_BYTES), None)
+            .await;
+        let v = accepted
+            .unwrap_or_else(|e| panic!("{what}: an 8 KiB URL refused: {e:?}"))
+            .view;
+        engine.cancel(TENANT, &v.id).await.unwrap();
+        match engine
+            .submit(TENANT, sub(crate::fetch::MAX_URL_BYTES + 1), None)
+            .await
+        {
+            Err(EngineError::BadRequest(e)) => {
+                assert!(
+                    e.contains("longer than 8192 bytes") && !e.contains("aaaa"),
+                    "{what}: {e}"
+                );
+            }
+            other => panic!(
+                "{what}: a URL over 8 KiB accepted: {:?}",
+                other.map(|s| s.view.id)
+            ),
+        }
+    }
+    engine.cancel(TENANT, &hold.id).await.unwrap();
+}
+
+/// Review N1: a finished job kept its input URLs (and params) in its
+/// manifest, which GET /jobs and GET /jobs/{id} read from the bucket for
+/// RESULT_TTL_SECS. A finished job's manifest keeps only names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn n1_a_finished_job_keeps_no_input_url_or_params() {
+    let (s3, caller, bin, scratch) = (
+        FakeS3::start(),
+        FakeS3::start(),
+        TempDir::new(),
+        TempDir::new(),
+    );
+    let engine = start_impatient(&s3, &scratch, &by_params(&bin), 1).await;
+    let sub = Submission {
+        params: json!({"secret-param": "jcn1-param-canary"}),
+        inputs: vec![crate::job::Input {
+            name: "in.bin".into(),
+            url: format!("{}/caller/missing?X-Amz-Signature={SIG}", caller.endpoint()),
+        }],
+        ..Submission::default()
+    };
+    let job = engine.submit(TENANT, sub, None).await.unwrap().view;
+    let v = finished(&engine, &job.id).await;
+    assert_eq!(v.state, JobState::Failed, "the input 404s");
+    let m = manifest(&s3, &job.id);
+    eprintln!(
+        "n1: a finished job's inputs: {}; params: {}",
+        m["inputs"], m["params"]
+    );
+    assert_eq!(m["inputs"], json!([{"name": "in.bin", "url": ""}]), "{m}");
+    assert!(m["params"].is_null(), "{m}");
+    assert!(!m.to_string().contains(SIG) && !m.to_string().contains("canary"));
+}

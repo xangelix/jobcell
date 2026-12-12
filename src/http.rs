@@ -151,23 +151,31 @@ macro_rules! tri {
     };
 }
 
-/// The most a `POST /jobs` body may hold: params plus headroom for the
-/// envelope, 8 KiB for each input and output URL (presigned URLs run to a
-/// couple of KB), as much for each of an output's part URLs and for the
-/// completion and abort URLs that stand in for its `url`, and the webhook
-/// fields. With the defaults, about 8.6 MB.
-fn body_limit(cfg: &crate::config::Config) -> usize {
-    const URL: usize = 8192;
+/// The most a `POST /jobs` body may hold, reckoned from what a submit may
+/// give: params, and the most inputs and outputs, each with a name and its
+/// URLs (an input's, an output's `url` or a multipart output's completion
+/// and abort URLs, and all part URLs together), every URL at most
+/// [`crate::fetch::MAX_URL_BYTES`] (checked at submit), and the webhook
+/// fields, with room for the JSON around them. With the defaults, about
+/// 8.7 MB.
+pub(crate) fn body_limit(cfg: &crate::config::Config) -> usize {
+    use crate::fetch::{MAX_NAME_BYTES, MAX_URL_BYTES};
+    // A URL with its quotes, a comma and its key; an entry's name, keys
+    // and braces; a multipart object's keys and part size.
+    const URL: usize = MAX_URL_BYTES + 32;
+    const ENTRY: usize = MAX_NAME_BYTES + 64;
+    const MULTIPART: usize = 128;
     cfg.max_params_bytes
         + 4096
-        + cfg.max_inputs * 2 * URL
-        + (cfg.max_output_parts + cfg.max_inputs) * URL
+        + cfg.max_inputs * (ENTRY + URL)
+        + cfg.max_inputs * (ENTRY + MULTIPART + 2 * URL)
+        + cfg.max_output_parts * URL
         + crate::webhook::MAX_URL_BYTES
         + 512
 }
 
 /// How long a submit's body may take to arrive, in all: a body at the
-/// default limit (8.6 MB) needs about 144 KB/s.
+/// default limit (8.7 MB) needs about 145 KB/s.
 const BODY_DEADLINE: Duration = Duration::from_secs(60);
 /// Submit bodies at the limit that may be read and handled at once, all
 /// tenants together; a tenant may have one.
@@ -480,29 +488,44 @@ mod tests {
     }
 
     /// The largest body the defaults allow fits the body limit: the most
-    /// params, inputs and outputs, every URL 8,000 bytes, and the most part
-    /// URLs, with each multipart output's completion and abort URLs.
+    /// params, inputs and outputs, every name and every URL as long as a
+    /// submit allows (`fetch::MAX_NAME_BYTES`, `fetch::MAX_URL_BYTES`: the
+    /// one source of both), and the most part URLs, with each multipart
+    /// output's completion and abort URLs.
     #[test]
     fn the_body_limit_holds_the_largest_submit() {
         let s3 = crate::testutil::FakeS3::start();
         let mut cfg =
             crate::testutil::config(&s3, std::path::Path::new("/nonexistent"), "true", None);
         (cfg.max_params_bytes, cfg.max_inputs, cfg.max_output_parts) = (65_536, 16, 1000);
-        let url = |n: usize| format!("https://store.example.com/{n}/{}", "a".repeat(7960));
+        let url = |n: usize| {
+            let head = format!("https://store.example.com/{n}/");
+            format!(
+                "{head}{}",
+                "a".repeat(crate::fetch::MAX_URL_BYTES - head.len())
+            )
+        };
+        let name = |kind: &str, n: usize| {
+            let head = format!("{kind}-{n}-");
+            format!(
+                "{head}{}",
+                "n".repeat(crate::fetch::MAX_NAME_BYTES - head.len())
+            )
+        };
         let params = serde_json::json!({ "p": "x".repeat(cfg.max_params_bytes - 8) });
         assert_eq!(
             serde_json::to_vec(&params).unwrap().len(),
             cfg.max_params_bytes
         );
         let inputs: Vec<_> = (0..16)
-            .map(|n| serde_json::json!({"name": format!("input-{n}.bin"), "url": url(n)}))
+            .map(|n| serde_json::json!({"name": name("input", n), "url": url(n)}))
             .collect();
         let outputs: Vec<_> = (0..16)
             .map(|n| {
                 let part_urls: Vec<String> = (0..1000 / 16 + usize::from(n < 1000 % 16))
                     .map(url)
                     .collect();
-                serde_json::json!({"name": format!("output-{n}.bin"), "multipart": {
+                serde_json::json!({"name": name("output", n), "multipart": {
                     "part_size": 5_368_709_120u64, "part_urls": part_urls,
                     "complete_url": url(n), "abort_url": url(n)}})
             })

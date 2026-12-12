@@ -128,10 +128,19 @@ pub fn validate_output(output: &Output, allow_private: bool) -> Result<usize, St
     Ok(mp.part_urls.len())
 }
 
+/// The longest URL a submit may give, any of them: input, output, part,
+/// completion, abort. Presigned URLs run to a couple of KB, with a session
+/// token. `POST /jobs`'s body limit is reckoned from it (`http::body_limit`).
+pub const MAX_URL_BYTES: usize = 8192;
+/// The longest input or output name.
+pub const MAX_NAME_BYTES: usize = 128;
+/// The most of a URL's path a log line or an error shows.
+const SHOWN_PATH_BYTES: usize = 200;
+
 /// A file name of `[A-Za-z0-9._-]{1,128}`, not starting with a dot.
 fn check_name(name: &str) -> Result<(), String> {
     let name_ok = !name.is_empty()
-        && name.len() <= 128
+        && name.len() <= MAX_NAME_BYTES
         && !name.starts_with('.')
         && name
             .bytes()
@@ -144,9 +153,13 @@ fn check_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// An http(s) URL with a host, not at a literal non-public address unless
-/// `allow_private`. Errors start with `label` and never carry the URL.
+/// An http(s) URL with a host, at most [`MAX_URL_BYTES`], not at a literal
+/// non-public address unless `allow_private`. Errors start with `label` and
+/// never carry the URL.
 fn check_url(label: &str, url: &str, allow_private: bool) -> Result<(), String> {
+    if url.len() > MAX_URL_BYTES {
+        return Err(format!("{label}: URL longer than {MAX_URL_BYTES} bytes"));
+    }
     let url = Url::parse(url).map_err(|e| format!("{label}: invalid URL: {e}"))?;
     if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
         return Err(format!("{label}: URL must be http(s) with a host"));
@@ -158,16 +171,26 @@ fn check_url(label: &str, url: &str, allow_private: bool) -> Result<(), String> 
 }
 
 /// The URL without its query string or credentials (presigned URLs carry
-/// their signature in the query), for logs and error messages.
+/// their signature in the query), and its path cut to its first 200 bytes,
+/// for logs and error messages.
 pub fn redact(url: &str) -> String {
     match Url::parse(url) {
         Ok(u) => {
             let port = u.port().map(|p| format!(":{p}")).unwrap_or_default();
+            let mut path = u.path();
+            let cut = path.len() > SHOWN_PATH_BYTES;
+            if cut {
+                let mut end = SHOWN_PATH_BYTES;
+                while !path.is_char_boundary(end) {
+                    end -= 1;
+                }
+                path = &path[..end];
+            }
             format!(
-                "{}://{}{port}{}",
+                "{}://{}{port}{path}{}",
                 u.scheme(),
                 u.host_str().unwrap_or("?"),
-                u.path()
+                if cut { "…" } else { "" }
             )
         }
         Err(_) => "<invalid url>".into(),
@@ -822,6 +845,26 @@ mod tests {
         assert!(validate("a", "file:///etc/passwd", false).is_err());
         assert!(validate("a", "http://169.254.169.254/latest", false).is_err());
         assert!(validate("a", "http://127.0.0.1:9000/b/k", true).is_ok());
+    }
+
+    /// Review N1: a redacted URL kept its whole path, up to 8 MB of it,
+    /// into every log line and job error that named it. The path is cut.
+    #[test]
+    fn n1_redaction_bounds_the_path() {
+        let long = format!(
+            "https://store.example.com/b/{}?X-Amz-Signature=s",
+            "a".repeat(8000)
+        );
+        let shown = redact(&long);
+        assert!(shown.len() <= 300, "{} bytes", shown.len());
+        assert!(
+            shown.starts_with("https://store.example.com/b/aaaa") && shown.ends_with('…'),
+            "{shown}"
+        );
+        assert_eq!(
+            redact("https://h.example.com/short"),
+            "https://h.example.com/short"
+        );
     }
 
     #[test]
