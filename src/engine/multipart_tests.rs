@@ -2189,3 +2189,39 @@ async fn n4_a_failed_job_says_what_became_of_each_upload() {
         ])
     );
 }
+
+/// Review N5: every manifest write (each state change, each webhook
+/// attempt) serialized the whole manifest, up to ~8.7 MB, and writes of
+/// different jobs overlapped without bound. They go at most four at a
+/// time now, so at most four such copies are made at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn n5_manifest_writes_go_four_at_a_time() {
+    let (s3, scratch) = (FakeS3::start(), TempDir::new());
+    let (now_in, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (n, m) = (now_in.clone(), most.clone());
+    s3.inject(move |r| {
+        if r.method == "PUT" && r.path.ends_with("/manifest.json") {
+            let at = n.fetch_add(1, Ordering::SeqCst) + 1;
+            m.fetch_max(at, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(300));
+            n.fetch_sub(1, Ordering::SeqCst);
+        }
+        None
+    });
+    let store = Store::new(&testutil::config(&s3, &scratch.0, "true", None)).unwrap();
+    let writes = (0..12).map(|i| {
+        let store = store.clone();
+        let m: Manifest = serde_json::from_value(json!({
+            "id": format!("test.01936f6e-0000-7000-8000-{i:012}"), "tenant": TENANT,
+            "state": "queued", "params": {}, "attempts": 0, "created_at": 0,
+        }))
+        .unwrap();
+        tokio::spawn(async move { store.put_manifest(&m).await })
+    });
+    for w in writes.collect::<Vec<_>>() {
+        w.await.unwrap().unwrap();
+    }
+    let most = most.load(Ordering::SeqCst);
+    eprintln!("n5: the most manifest writes at once, of 12: {most}");
+    assert_eq!(most, 4);
+}

@@ -131,17 +131,14 @@ impl JobCell {
             return Ok(false);
         }
         self.manifest.send_modify(f);
-        // Serialized from the manifest borrowed: never a copy of it.
-        let (id, body) = {
-            let m = self.manifest.borrow();
-            (
-                m.id.clone(),
-                serde_json::to_vec(&*m).expect("manifest serializes"),
-            )
-        };
         self.wake.notify_one();
+        // Serialized from the manifest borrowed, never a copy of it, once it
+        // is this write's turn.
+        let id = self.id();
+        let serialize =
+            || serde_json::to_vec(&*self.manifest.borrow()).expect("manifest serializes");
         store
-            .put_manifest_body(&self.tenant, &id, body)
+            .put_manifest_with(&self.tenant, &id, serialize)
             .await
             .map(|()| true)
     }

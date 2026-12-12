@@ -33,6 +33,11 @@ pub type Result<T> = std::result::Result<T, S3Error>;
 
 const OCTET: &str = "application/octet-stream";
 const JSON: &str = "application/json";
+/// Manifest writes in flight at once, across all jobs: each holds one
+/// serialized copy of its manifest (at most about the body limit) from
+/// before it is made until its PUT is done, so there are at most this many
+/// such copies at a time, whatever the jobs and webhooks are doing.
+const MANIFEST_WRITES: usize = 4;
 
 /// What an `Idempotency-Key` maps to (`keys/.../{hash}.json`).
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -47,6 +52,7 @@ pub struct KeyRecord {
 pub struct Store {
     s3: Arc<crate::s3::Client>,
     instance: String,
+    manifest_writes: Arc<tokio::sync::Semaphore>,
 }
 
 impl Store {
@@ -66,6 +72,7 @@ impl Store {
         Ok(Store {
             s3: Arc::new(s3),
             instance: cfg.instance.clone(),
+            manifest_writes: Arc::new(tokio::sync::Semaphore::new(MANIFEST_WRITES)),
         })
     }
 
@@ -122,12 +129,26 @@ impl Store {
     }
 
     pub async fn put_manifest(&self, m: &Manifest) -> Result<()> {
-        let body = serde_json::to_vec(m).expect("manifest serializes");
-        self.put_manifest_body(&m.tenant, &m.id, body).await
+        self.put_manifest_with(&m.tenant, &m.id, || {
+            serde_json::to_vec(m).expect("manifest serializes")
+        })
+        .await
     }
 
-    /// A manifest already serialized.
-    pub async fn put_manifest_body(&self, tenant: &str, id: &str, body: Vec<u8>) -> Result<()> {
+    /// Write a manifest that `serialize` makes once it is this write's turn
+    /// (`MANIFEST_WRITES` at a time).
+    pub async fn put_manifest_with(
+        &self,
+        tenant: &str,
+        id: &str,
+        serialize: impl FnOnce() -> Vec<u8>,
+    ) -> Result<()> {
+        let _turn = self
+            .manifest_writes
+            .acquire()
+            .await
+            .expect("the semaphore is never closed");
+        let body = serialize();
         self.s3
             .put_bytes(&self.manifest_key(tenant, id), body, JSON)
             .await
