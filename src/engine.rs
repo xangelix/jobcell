@@ -311,6 +311,14 @@ impl Engine {
             tracing::warn!("object store not ready ({e}), retrying");
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
+        // Before any job runs, so every incomplete upload of this instance
+        // is a previous process's: a job re-run after a restart starts its
+        // uploads over.
+        match store.abort_stale_uploads().await {
+            Ok(0) => {}
+            Ok(n) => tracing::info!("aborted {n} incomplete upload(s) of a previous run"),
+            Err(e) => tracing::warn!("aborting incomplete uploads: {e} (the janitor retries)"),
+        }
 
         if let Some(user) = cfg.job_user {
             isolation::prepare_scratch(&cfg.scratch_dir, user)?;
@@ -1716,6 +1724,13 @@ impl Engine {
                 Ok(n) => tracing::info!("janitor: deleted {n} expired job(s)"),
                 Err(e) => tracing::warn!("janitor: {e}"),
             }
+            // A crash's leftovers if startup couldn't abort them, and the
+            // uploads of jobs cancelled mid-upload if aborting failed then.
+            match self.store.abort_stale_uploads().await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!("janitor: aborted {n} incomplete upload(s)"),
+                Err(e) => tracing::warn!("janitor: aborting incomplete uploads: {e}"),
+            }
         }
     }
 
@@ -1847,5 +1862,7 @@ impl Engine {
     }
 }
 
+#[cfg(test)]
+mod multipart_tests;
 #[cfg(test)]
 mod tests;

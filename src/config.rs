@@ -22,6 +22,12 @@ pub struct Config {
     pub s3_bucket: String,
     pub s3_access_key: String,
     pub s3_secret_key: String,
+    /// `S3_PART_SIZE_MIB`, in bytes: results and logs larger than this go up
+    /// in parts of at least this size (more for files past 10,000 of them).
+    pub s3_part_size: u64,
+    /// Parts of one file uploaded at once, to the server's bucket or to an
+    /// output's presigned part URLs.
+    pub upload_concurrency: usize,
 
     pub scratch_dir: PathBuf,
     pub job_command: PathBuf,
@@ -146,6 +152,17 @@ pub fn valid_tenant(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// `S3_PART_SIZE_MIB` in bytes: S3's parts are 5 MiB to 5 GiB.
+fn part_size_mib(mib: u64) -> Result<u64, String> {
+    if (5..=5120).contains(&mib) {
+        Ok(mib * crate::multipart::MIB)
+    } else {
+        Err(format!(
+            "S3_PART_SIZE_MIB must be 5 to 5120 (5 MiB to 5 GiB), got {mib}"
+        ))
+    }
 }
 
 /// A number, if the variable is set.
@@ -292,6 +309,8 @@ impl Config {
             s3_bucket: var("S3_BUCKET").unwrap_or_else(|| "jobcell".into()),
             s3_access_key: req("S3_ACCESS_KEY")?,
             s3_secret_key: req("S3_SECRET_KEY")?,
+            s3_part_size: part_size_mib(num("S3_PART_SIZE_MIB", 64)?)?,
+            upload_concurrency: num("UPLOAD_CONCURRENCY", 4)?.max(1),
 
             scratch_dir: var("SCRATCH_DIR")
                 .unwrap_or_else(|| "/scratch".into())

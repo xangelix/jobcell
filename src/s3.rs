@@ -1,20 +1,33 @@
-//! The little S3 this server needs: put, get, delete and list objects, and
-//! presign downloads. Requests are signed with AWS Signature Version 4
-//! (aws-lc-rs for SHA-256 and HMAC) and sent path-style (`/{bucket}/{key}`),
-//! which RustFS, R2, MinIO and AWS all accept.
+//! The little S3 this server needs: put, get, delete and list objects,
+//! multipart uploads for large files, and presign downloads. Requests are
+//! signed with AWS Signature Version 4 (aws-lc-rs for SHA-256 and HMAC) and
+//! sent path-style (`/{bucket}/{key}`), which RustFS, R2, MinIO and AWS all
+//! accept.
+//!
+//! A file larger than the configured part size goes up as a multipart
+//! upload (see `multipart.rs`): every part signed with its SHA-256, which
+//! the store checks. The client keeps the uploads it has open, so a sweep
+//! ([`Client::abort_stale_uploads`]) aborts only the ones nothing here owns:
+//! a crash's leftovers, and uploads whose job was cancelled.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use aws_lc_rs::{digest, hmac};
 use reqwest::{Method, StatusCode, Url};
+
+use crate::multipart;
 
 /// SHA-256 of an empty body, the payload hash of every bodiless request.
 const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 /// Streamed file uploads are not hashed up front.
 const UNSIGNED_PAYLOAD: &str = "UNSIGNED-PAYLOAD";
 /// The largest object a single PUT may create.
-pub const MAX_PUT_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+pub const MAX_PUT_BYTES: u64 = multipart::MAX_PART;
+/// Uploads per ListMultipartUploads page (S3's own maximum).
+const LIST_PAGE: usize = 1000;
 
 #[derive(Debug)]
 pub enum Error {
@@ -25,6 +38,26 @@ pub enum Error {
     Io(std::io::Error),
     /// A response that isn't what S3 sends.
     Protocol(String),
+    /// A `2xx` whose body reports an error (`CompleteMultipartUpload` can
+    /// answer so), and whether S3 says a retry may help.
+    InBody(String, bool),
+    /// Refused before anything was sent (a file larger than S3 stores).
+    Local(String),
+}
+
+impl Error {
+    /// Worth another attempt: no answer, a `5xx`, a `429`, or an error in a
+    /// `2xx` body that S3 calls transient.
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Error::Transport(_) => true,
+            Error::Status(status, _) => {
+                status.is_server_error() || *status == StatusCode::TOO_MANY_REQUESTS
+            }
+            Error::InBody(_, transient) => *transient,
+            Error::Io(_) | Error::Protocol(_) | Error::Local(_) => false,
+        }
+    }
 }
 
 impl fmt::Display for Error {
@@ -34,6 +67,8 @@ impl fmt::Display for Error {
             Error::Transport(e) => write!(f, "request failed: {e}"),
             Error::Io(e) => write!(f, "{e}"),
             Error::Protocol(e) => write!(f, "unexpected response: {e}"),
+            Error::InBody(e, _) => write!(f, "the store answered with an error: {e}"),
+            Error::Local(e) => write!(f, "{e}"),
         }
     }
 }
@@ -53,6 +88,33 @@ pub struct Object {
     pub key: String,
 }
 
+/// An incomplete multipart upload, as ListMultipartUploads shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Upload {
+    pub key: String,
+    pub id: String,
+}
+
+/// How the server's own uploads are split.
+#[derive(Clone, Copy, Debug)]
+pub struct Parts {
+    /// `S3_PART_SIZE_MIB`, in bytes: a larger file goes up in parts of at
+    /// least this size (see [`multipart::part_size`]).
+    pub size: u64,
+    /// `UPLOAD_CONCURRENCY`: parts of one file in flight at once.
+    pub concurrency: usize,
+}
+
+/// The multipart uploads this process has open, which a sweep leaves alone.
+#[derive(Default)]
+struct Live {
+    /// Keys whose `CreateMultipartUpload` is in flight (no id known yet).
+    creating: HashMap<String, usize>,
+    /// (key, upload id) of each upload created and not yet completed or
+    /// aborted.
+    open: HashSet<(String, String)>,
+}
+
 pub struct Client {
     http: reqwest::Client,
     /// Where requests go (`http://rustfs:9000`).
@@ -63,6 +125,8 @@ pub struct Client {
     region: String,
     access_key: String,
     secret_key: String,
+    parts: Parts,
+    live: Mutex<Live>,
 }
 
 impl Client {
@@ -71,9 +135,12 @@ impl Client {
         public_endpoint: &str,
         bucket: &str,
         region: &str,
-        access_key: &str,
-        secret_key: &str,
+        (access_key, secret_key): (&str, &str),
+        parts: Parts,
     ) -> std::result::Result<Self, String> {
+        if !(multipart::MIN_PART..=multipart::MAX_PART).contains(&parts.size) {
+            return Err("the part size must be 5 MiB to 5 GiB".into());
+        }
         let parse = |name: &str, raw: &str| -> std::result::Result<Url, String> {
             let url = Url::parse(raw).map_err(|e| format!("{name} {raw:?}: {e}"))?;
             if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
@@ -97,6 +164,8 @@ impl Client {
             region: region.to_string(),
             access_key: access_key.to_string(),
             secret_key: secret_key.to_string(),
+            parts,
+            live: Mutex::default(),
         })
     }
 
@@ -108,42 +177,254 @@ impl Client {
             key,
             &[],
             &hash,
-            Some((reqwest::Body::from(body), len, content_type)),
+            &[("content-type", content_type)],
+            Some((reqwest::Body::from(body), len)),
         )
         .await
         .map(drop)
     }
 
-    /// Stream an open file, from its start, into `key`; returns its size.
-    /// At most [`MAX_PUT_BYTES`].
+    /// Upload an open file, from its start, into `key`; returns its size.
+    /// Up to the part size, one streamed PUT; larger, a multipart upload in
+    /// parts of [`multipart::part_size`], up to 5 TiB.
     pub async fn put_file(
-        &self,
+        self: &Arc<Self>,
         key: &str,
         file: std::fs::File,
         content_type: &str,
     ) -> Result<u64> {
+        let len = file.metadata()?.len();
+        if len > self.parts.size {
+            self.put_parts(key, file, len, content_type).await?;
+            return Ok(len);
+        }
         let mut file = tokio::fs::File::from_std(file);
         tokio::io::AsyncSeekExt::rewind(&mut file).await?;
-        let len = file.metadata().await?.len();
-        if len > MAX_PUT_BYTES {
-            return Err(Error::Protocol(format!(
-                "{key} is larger than a single PUT allows (5 GiB)"
-            )));
-        }
         self.send(
             Method::PUT,
             key,
             &[],
             UNSIGNED_PAYLOAD,
-            Some((reqwest::Body::from(file), len, content_type)),
+            &[("content-type", content_type)],
+            Some((reqwest::Body::from(file), len)),
         )
         .await?;
         Ok(len)
     }
 
+    /// The first `len` bytes of `file` into `key` as a multipart upload:
+    /// uniform parts (R2 requires it; the last may be shorter), a few at a
+    /// time, each retried; then the completion. Any failure aborts the
+    /// upload. Returns the number of parts.
+    async fn put_parts(
+        self: &Arc<Self>,
+        key: &str,
+        file: std::fs::File,
+        len: u64,
+        content_type: &str,
+    ) -> Result<u64> {
+        let size = multipart::part_size(len, self.parts.size)
+            .map_err(|e| Error::Local(format!("{key}: {e}")))?;
+        let count = multipart::part_count(len, size);
+        let upload = self.create_upload(key, content_type).await?;
+        let file = Arc::new(file);
+        let sent = async {
+            let etags = multipart::each_part(count, self.parts.concurrency, |n| {
+                let (offset, part_len) = multipart::part_range(n, size, len);
+                let (file, id) = (&file, upload.id.as_str());
+                async move {
+                    let what = format!("uploading part {n} of {count} of {key}");
+                    multipart::retry(&what, Error::is_transient, || {
+                        self.upload_part(key, id, n, file, (offset, part_len))
+                    })
+                    .await
+                }
+            })
+            .await?;
+            let what = format!("completing the upload of {key}");
+            multipart::retry(&what, Error::is_transient, || {
+                self.complete_upload(key, &upload.id, &etags)
+            })
+            .await
+        };
+        match sent.await {
+            Ok(()) => {
+                upload.close();
+                Ok(count)
+            }
+            Err(e) => {
+                upload.abort().await;
+                Err(e)
+            }
+        }
+    }
+
+    /// `CreateMultipartUpload`, the upload recorded as this process's own
+    /// from before the request is sent (by key, until its id is known), so a
+    /// sweep never takes it for a leftover.
+    async fn create_upload(self: &Arc<Self>, key: &str, content_type: &str) -> Result<OpenUpload> {
+        let _creating = Creating::new(self, key);
+        let query = [("uploads", String::new())];
+        let what = format!("starting the upload of {key}");
+        let xml = multipart::retry(&what, Error::is_transient, || async {
+            let resp = self
+                .send(
+                    Method::POST,
+                    key,
+                    &query,
+                    EMPTY_SHA256,
+                    &[("content-type", content_type)],
+                    None,
+                )
+                .await?;
+            text(resp).await
+        })
+        .await?;
+        let id = tag(&xml, "UploadId")
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| Error::Protocol("CreateMultipartUpload answered no UploadId".into()))?;
+        self.live
+            .lock()
+            .unwrap()
+            .open
+            .insert((key.to_string(), id.clone()));
+        Ok(OpenUpload {
+            client: self.clone(),
+            key: key.to_string(),
+            id,
+            closed: false,
+        })
+    }
+
+    /// `UploadPart`: `range` (offset, length) of `file` as part `n`, signed
+    /// with its SHA-256 (the store checks it, so a file that changed between
+    /// hashing and sending is refused). Returns the part's ETag.
+    async fn upload_part(
+        &self,
+        key: &str,
+        upload_id: &str,
+        n: u64,
+        file: &Arc<std::fs::File>,
+        (offset, len): (u64, u64),
+    ) -> Result<String> {
+        let hash = multipart::sha256(file, offset, len).await?;
+        let query = [
+            ("partNumber", n.to_string()),
+            ("uploadId", upload_id.to_string()),
+        ];
+        let body = multipart::body(file, offset, len);
+        let resp = self
+            .send(Method::PUT, key, &query, &hash, &[], Some((body, len)))
+            .await?;
+        etag(&resp)
+    }
+
+    /// `CompleteMultipartUpload`. A `200` whose body is an `<Error>` (or
+    /// isn't a result) is a failure.
+    async fn complete_upload(&self, key: &str, upload_id: &str, etags: &[String]) -> Result<()> {
+        let xml = multipart::complete_xml(etags);
+        let hash = hex(digest::digest(&digest::SHA256, xml.as_bytes()).as_ref());
+        let len = xml.len() as u64;
+        let query = [("uploadId", upload_id.to_string())];
+        let resp = self
+            .send(
+                Method::POST,
+                key,
+                &query,
+                &hash,
+                &[("content-type", "application/xml")],
+                Some((reqwest::Body::from(xml), len)),
+            )
+            .await?;
+        multipart::check_complete(&text(resp).await?)
+            .map_err(|f| Error::InBody(f.detail, f.transient))
+    }
+
+    /// `AbortMultipartUpload`, retried; an upload that is already gone (an
+    /// earlier abort, or one completed after all) is not an error.
+    pub async fn abort_upload(&self, key: &str, upload_id: &str) -> Result<()> {
+        let query = [("uploadId", upload_id.to_string())];
+        let what = format!("aborting the upload of {key}");
+        multipart::retry(&what, Error::is_transient, || async {
+            match self
+                .send(Method::DELETE, key, &query, EMPTY_SHA256, &[], None)
+                .await
+            {
+                Ok(_) | Err(Error::Status(StatusCode::NOT_FOUND, _)) => Ok(()),
+                Err(e) => Err(e),
+            }
+        })
+        .await
+    }
+
+    /// Every incomplete multipart upload under `prefix`
+    /// (ListMultipartUploads, all pages of `page` uploads).
+    pub async fn list_uploads(&self, prefix: &str, page: usize) -> Result<Vec<Upload>> {
+        let mut out = Vec::new();
+        let mut marker: Option<(String, Option<String>)> = None;
+        loop {
+            let mut query = vec![
+                ("uploads", String::new()),
+                ("prefix", prefix.to_string()),
+                ("max-uploads", page.to_string()),
+            ];
+            if let Some((key, id)) = &marker {
+                query.push(("key-marker", key.clone()));
+                if let Some(id) = id {
+                    query.push(("upload-id-marker", id.clone()));
+                }
+            }
+            let resp = self
+                .send(Method::GET, "", &query, EMPTY_SHA256, &[], None)
+                .await?;
+            let listed = parse_uploads(&text(resp).await?)?;
+            out.extend(listed.uploads);
+            match listed.next {
+                None => return Ok(out),
+                Some(next) if marker.as_ref() == Some(&next) => {
+                    return Err(Error::Protocol(
+                        "ListMultipartUploads: a truncated page that doesn't move on".into(),
+                    ));
+                }
+                Some(next) => marker = Some(next),
+            }
+        }
+    }
+
+    /// Abort every incomplete multipart upload under `prefix` whose key
+    /// `ours` accepts, except the ones this process has open (or is
+    /// opening): what a crash left behind, and the uploads of jobs cancelled
+    /// mid-upload. Returns how many it aborted.
+    pub async fn abort_stale_uploads(
+        &self,
+        prefix: &str,
+        ours: impl Fn(&str) -> bool,
+    ) -> Result<usize> {
+        let mut aborted = 0;
+        for upload in self.list_uploads(prefix, LIST_PAGE).await? {
+            if !upload.key.starts_with(prefix) || !ours(&upload.key) || self.is_live(&upload) {
+                continue;
+            }
+            tracing::info!("aborting an incomplete upload of {}", upload.key);
+            self.abort_upload(&upload.key, &upload.id).await?;
+            aborted += 1;
+        }
+        Ok(aborted)
+    }
+
+    /// Whether this process has the upload open, or is opening one of its key.
+    fn is_live(&self, upload: &Upload) -> bool {
+        let live = self.live.lock().unwrap();
+        live.creating.contains_key(&upload.key)
+            || live.open.contains(&(upload.key.clone(), upload.id.clone()))
+    }
+
     /// The object's bytes, or `None` if there is no such object.
     pub async fn get(&self, key: &str) -> Result<Option<Vec<u8>>> {
-        match self.send(Method::GET, key, &[], EMPTY_SHA256, None).await {
+        match self
+            .send(Method::GET, key, &[], EMPTY_SHA256, &[], None)
+            .await
+        {
             Ok(resp) => Ok(Some(
                 resp.bytes()
                     .await
@@ -158,7 +439,7 @@ impl Client {
     /// Delete `key`; deleting a missing object is not an error.
     pub async fn delete(&self, key: &str) -> Result<()> {
         match self
-            .send(Method::DELETE, key, &[], EMPTY_SHA256, None)
+            .send(Method::DELETE, key, &[], EMPTY_SHA256, &[], None)
             .await
         {
             Ok(_) | Err(Error::Status(StatusCode::NOT_FOUND, _)) => Ok(()),
@@ -179,13 +460,9 @@ impl Client {
                 query.push(("continuation-token", t.clone()));
             }
             let resp = self
-                .send(Method::GET, "", &query, EMPTY_SHA256, None)
+                .send(Method::GET, "", &query, EMPTY_SHA256, &[], None)
                 .await?;
-            let xml = resp
-                .text()
-                .await
-                .map_err(|e| Error::Transport(e.to_string()))?;
-            let page = parse_list(&xml)?;
+            let page = parse_list(&text(resp).await?)?;
             out.extend(page.objects);
             match page.next {
                 Some(next) => token = Some(next),
@@ -200,14 +477,14 @@ impl Client {
             ("list-type", "2".to_string()),
             ("max-keys", "1".to_string()),
         ];
-        self.send(Method::GET, "", &query, EMPTY_SHA256, None)
+        self.send(Method::GET, "", &query, EMPTY_SHA256, &[], None)
             .await
             .map(drop)
     }
 
     /// Create the bucket (in the endpoint's default region).
     pub async fn create_bucket(&self) -> Result<()> {
-        self.send(Method::PUT, "", &[], EMPTY_SHA256, None)
+        self.send(Method::PUT, "", &[], EMPTY_SHA256, &[], None)
             .await
             .map(drop)
     }
@@ -215,6 +492,20 @@ impl Client {
     /// A URL that lets anyone `GET` `key` for `expires_secs` (max 7 days),
     /// addressed to the public endpoint. Signing is local: no request is made.
     pub fn presign_get(&self, key: &str, expires_secs: u32) -> String {
+        self.presign(Method::GET, key, &[], expires_secs)
+    }
+
+    /// A URL that lets anyone send `method` to `key` with `query` for
+    /// `expires_secs` (max 7 days), as a caller presigns its own bucket's
+    /// multipart requests for an output (`UploadPart` with `partNumber` and
+    /// `uploadId`, say). The payload is unsigned.
+    pub fn presign(
+        &self,
+        method: Method,
+        key: &str,
+        query: &[(&str, String)],
+        expires_secs: u32,
+    ) -> String {
         let now = AmzTime::now();
         let host = host_header(&self.public_endpoint);
         let path = self.path(key);
@@ -223,13 +514,13 @@ impl Client {
             secret_key: &self.secret_key,
             region: &self.region,
         };
-        let query = presign_query(
-            &creds,
-            &now,
-            &host,
-            &path,
-            expires_secs.clamp(1, 7 * 24 * 3600),
-        );
+        let request = Presign {
+            method: method.as_str(),
+            host: &host,
+            path: &path,
+            query,
+        };
+        let query = presign_query(&creds, &now, &request, expires_secs.clamp(1, 7 * 24 * 3600));
         format!(
             "{}{}?{query}",
             self.public_endpoint.as_str().trim_end_matches('/'),
@@ -245,25 +536,28 @@ impl Client {
         }
     }
 
+    /// One signed request. `headers` are lowercase names, all signed.
     async fn send(
         &self,
         method: Method,
         key: &str,
         query: &[(&str, String)],
         payload_hash: &str,
-        body: Option<(reqwest::Body, u64, &str)>,
+        headers: &[(&str, &str)],
+        body: Option<(reqwest::Body, u64)>,
     ) -> Result<reqwest::Response> {
         let now = AmzTime::now();
         let path = self.path(key);
         let canonical_query = canonical_query(query.iter().map(|(k, v)| (*k, v.as_str())));
-        let mut headers = vec![
-            ("host".to_string(), host_header(&self.endpoint)),
-            ("x-amz-content-sha256".to_string(), payload_hash.to_string()),
-            ("x-amz-date".to_string(), now.stamp.clone()),
-        ];
-        if let Some((_, _, content_type)) = &body {
-            headers.push(("content-type".to_string(), content_type.to_string()));
-        }
+        let headers: Vec<(String, String)> = [
+            ("host", host_header(&self.endpoint).as_str()),
+            ("x-amz-content-sha256", payload_hash),
+            ("x-amz-date", now.stamp.as_str()),
+        ]
+        .iter()
+        .chain(headers)
+        .map(|(n, v)| (n.to_string(), v.to_string()))
+        .collect();
         let creds = Credentials {
             access_key: &self.access_key,
             secret_key: &self.secret_key,
@@ -290,7 +584,7 @@ impl Client {
         for (name, value) in headers.iter().filter(|(n, _)| n != "host") {
             req = req.header(name, value);
         }
-        if let Some((body, len, _)) = body {
+        if let Some((body, len)) = body {
             req = req.header("content-length", len).body(body);
         }
         let resp = req
@@ -312,10 +606,126 @@ impl Client {
     }
 }
 
+/// Marks a key as being opened (`CreateMultipartUpload` in flight) for as
+/// long as it lives.
+struct Creating<'a> {
+    client: &'a Client,
+    key: String,
+}
+
+impl<'a> Creating<'a> {
+    fn new(client: &'a Client, key: &str) -> Self {
+        *client
+            .live
+            .lock()
+            .unwrap()
+            .creating
+            .entry(key.to_string())
+            .or_default() += 1;
+        Creating {
+            client,
+            key: key.to_string(),
+        }
+    }
+}
+
+impl Drop for Creating<'_> {
+    fn drop(&mut self) {
+        let mut live = self.client.live.lock().unwrap();
+        if let Some(n) = live.creating.get_mut(&self.key) {
+            *n -= 1;
+            if *n == 0 {
+                live.creating.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// A multipart upload this process opened. It stays this process's own
+/// (a sweep leaves it alone) until it is dropped; dropped before it was
+/// completed or aborted (its job was cancelled mid-upload), it is aborted in
+/// the background.
+struct OpenUpload {
+    client: Arc<Client>,
+    key: String,
+    id: String,
+    /// Completed or aborted: nothing left to abort.
+    closed: bool,
+}
+
+impl OpenUpload {
+    /// Completed.
+    fn close(mut self) {
+        self.closed = true;
+    }
+
+    /// Failed: abort it now (a failure is logged; the next sweep retries).
+    async fn abort(mut self) {
+        if let Err(e) = self.client.abort_upload(&self.key, &self.id).await {
+            tracing::warn!(
+                "aborting the upload of {}: {e} (the janitor retries)",
+                self.key
+            );
+        }
+        self.closed = true;
+    }
+}
+
+impl Drop for OpenUpload {
+    fn drop(&mut self) {
+        let (key, id) = (std::mem::take(&mut self.key), std::mem::take(&mut self.id));
+        self.client
+            .live
+            .lock()
+            .unwrap()
+            .open
+            .remove(&(key.clone(), id.clone()));
+        if self.closed {
+            return;
+        }
+        // Without a runtime (none is shutting down here) the next sweep
+        // aborts it.
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let client = self.client.clone();
+            rt.spawn(async move {
+                if let Err(e) = client.abort_upload(&key, &id).await {
+                    tracing::warn!("aborting the upload of {key}: {e} (the janitor retries)");
+                }
+            });
+        }
+    }
+}
+
+/// A response's body as text.
+async fn text(resp: reqwest::Response) -> Result<String> {
+    resp.text()
+        .await
+        .map_err(|e| Error::Transport(e.without_url().to_string()))
+}
+
+/// The `ETag` an `UploadPart` answered with.
+fn etag(resp: &reqwest::Response) -> Result<String> {
+    resp.headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| Error::Protocol("UploadPart answered without an ETag".into()))
+}
+
 struct Credentials<'a> {
     access_key: &'a str,
     secret_key: &'a str,
     region: &'a str,
+}
+
+/// What a presigned URL is for.
+struct Presign<'a> {
+    method: &'a str,
+    host: &'a str,
+    path: &'a str,
+    /// The request's own query parameters (besides the `X-Amz-*` ones).
+    query: &'a [(&'a str, String)],
 }
 
 /// The request time in SigV4's two formats.
@@ -461,12 +871,11 @@ fn authorization(
     )
 }
 
-/// The query string of a presigned GET (signature last).
+/// The query string of a presigned request (signature last).
 fn presign_query(
     creds: &Credentials<'_>,
     time: &AmzTime,
-    host: &str,
-    path: &str,
+    request: &Presign<'_>,
     expires: u32,
 ) -> String {
     let credential = format!("{}/{}", creds.access_key, scope(creds, time));
@@ -479,10 +888,12 @@ fn presign_query(
             ("X-Amz-Expires", expires.as_str()),
             ("X-Amz-SignedHeaders", "host"),
         ]
-        .into_iter(),
+        .into_iter()
+        .chain(request.query.iter().map(|(k, v)| (*k, v.as_str()))),
     );
+    let (method, path, host) = (request.method, request.path, request.host);
     let canonical_request =
-        format!("GET\n{path}\n{query}\nhost:{host}\n\nhost\n{UNSIGNED_PAYLOAD}");
+        format!("{method}\n{path}\n{query}\nhost:{host}\n\nhost\n{UNSIGNED_PAYLOAD}");
     format!(
         "{query}&X-Amz-Signature={}",
         signature(creds, time, &canonical_request)
@@ -522,8 +933,46 @@ fn parse_list(xml: &str) -> Result<ListPage> {
     Ok(ListPage { objects, next })
 }
 
+struct UploadPage {
+    uploads: Vec<Upload>,
+    /// The key and upload-id markers of the next page, when truncated.
+    next: Option<(String, Option<String>)>,
+}
+
+/// The few fields of a ListMultipartUploads response we use.
+fn parse_uploads(xml: &str) -> Result<UploadPage> {
+    let mut uploads = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find("<Upload>") {
+        let after = &rest[start..];
+        let end = after
+            .find("</Upload>")
+            .ok_or_else(|| Error::Protocol("unterminated <Upload>".into()))?;
+        let entry = &after[..end];
+        let missing = |what: &str| Error::Protocol(format!("<Upload> without <{what}>"));
+        let key = tag(entry, "Key").ok_or_else(|| missing("Key"))?;
+        let id = tag(entry, "UploadId").ok_or_else(|| missing("UploadId"))?;
+        uploads.push(Upload { key, id });
+        rest = &after[end..];
+    }
+    let next = if tag(xml, "IsTruncated").as_deref() == Some("true") {
+        let key = tag(xml, "NextKeyMarker")
+            .filter(|k| !k.is_empty())
+            .ok_or_else(|| {
+                Error::Protocol("truncated upload listing without a NextKeyMarker".into())
+            })?;
+        Some((
+            key,
+            tag(xml, "NextUploadIdMarker").filter(|i| !i.is_empty()),
+        ))
+    } else {
+        None
+    };
+    Ok(UploadPage { uploads, next })
+}
+
 /// The unescaped text of the first `<name>…</name>` in `xml`.
-fn tag(xml: &str, name: &str) -> Option<String> {
+pub(crate) fn tag(xml: &str, name: &str) -> Option<String> {
     let open = format!("<{name}>");
     let start = xml.find(&open)? + open.len();
     let len = xml[start..].find(&format!("</{name}>"))?;
@@ -593,13 +1042,13 @@ mod tests {
 
     #[test]
     fn presigns_like_the_aws_example() {
-        let query = presign_query(
-            &CREDS,
-            &example_time(),
-            "examplebucket.s3.amazonaws.com",
-            "/test.txt",
-            86_400,
-        );
+        let request = Presign {
+            method: "GET",
+            host: "examplebucket.s3.amazonaws.com",
+            path: "/test.txt",
+            query: &[],
+        };
+        let query = presign_query(&CREDS, &example_time(), &request, 86_400);
         assert!(
             query.ends_with(
                 "&X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404"
@@ -636,4 +1085,65 @@ mod tests {
                 .unwrap();
         assert!(last.objects.is_empty() && last.next.is_none());
     }
+
+    #[test]
+    fn parses_an_upload_listing() {
+        let xml = "<ListMultipartUploadsResult><Bucket>b</Bucket><KeyMarker></KeyMarker>\
+            <UploadIdMarker></UploadIdMarker><NextKeyMarker>jobs/c</NextKeyMarker>\
+            <NextUploadIdMarker>id-3</NextUploadIdMarker><MaxUploads>2</MaxUploads>\
+            <IsTruncated>true</IsTruncated>\
+            <Upload><Key>jobs/a&amp;b</Key><UploadId>id-1</UploadId><Initiator><ID>x</ID>\
+            </Initiator><StorageClass>STANDARD</StorageClass></Upload>\
+            <Upload><Key>jobs/c</Key><UploadId>id-3</UploadId></Upload>\
+            </ListMultipartUploadsResult>";
+        let page = parse_uploads(xml).unwrap();
+        let got: Vec<(&str, &str)> = page
+            .uploads
+            .iter()
+            .map(|u| (u.key.as_str(), u.id.as_str()))
+            .collect();
+        assert_eq!(got, [("jobs/a&b", "id-1"), ("jobs/c", "id-3")]);
+        assert_eq!(page.next, Some(("jobs/c".into(), Some("id-3".into()))));
+        let last = parse_uploads(
+            "<ListMultipartUploadsResult><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>",
+        )
+        .unwrap();
+        assert!(last.uploads.is_empty() && last.next.is_none());
+        assert!(
+            parse_uploads("<ListMultipartUploadsResult><IsTruncated>true</IsTruncated></ListMultipartUploadsResult>")
+                .is_err()
+        );
+    }
+
+    /// A presigned `UploadPart` signs its own query parameters too, sorted
+    /// in with the `X-Amz-*` ones (checked against an independent SigV4
+    /// implementation: Python's hmac and hashlib, by the steps of AWS's
+    /// docs).
+    #[test]
+    fn presigns_an_upload_part() {
+        let query = [
+            ("partNumber", "7".to_string()),
+            ("uploadId", "VXBsb2FkIElE".to_string()),
+        ];
+        let request = Presign {
+            method: "PUT",
+            host: "examplebucket.s3.amazonaws.com",
+            path: "/big%20file.bin",
+            query: &query,
+        };
+        let got = presign_query(&CREDS, &example_time(), &request, 3600);
+        assert!(
+            got.starts_with(
+                "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524\
+                 %2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20130524T000000Z&X-Amz-Expires=3600\
+                 &X-Amz-SignedHeaders=host&partNumber=7&uploadId=VXBsb2FkIElE&X-Amz-Signature="
+            ),
+            "{got}"
+        );
+        assert!(got.ends_with(PRESIGNED_UPLOAD_PART_SIGNATURE), "{got}");
+    }
+
+    /// Computed outside this crate; see `presigns_an_upload_part`.
+    const PRESIGNED_UPLOAD_PART_SIGNATURE: &str =
+        "bda084ef47a1ac9edcbb2454f63d387ebbc5f39506add1b9a583d059e63c3ccc";
 }

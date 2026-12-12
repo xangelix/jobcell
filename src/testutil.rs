@@ -207,33 +207,126 @@ type Objects = Arc<Mutex<BTreeMap<String, Vec<u8>>>>;
 /// Every PUT: (key, body).
 type Writes = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
 
-/// The S3 subset `s3.rs` uses. Remembers every object ever written.
+/// An incomplete multipart upload: its key, and its parts by number (ETag,
+/// bytes).
+#[derive(Clone, Debug)]
+pub struct FakeUpload {
+    pub key: String,
+    pub parts: BTreeMap<u32, (String, Vec<u8>)>,
+}
+
+/// What the fake's multipart uploads went through.
+#[derive(Default)]
+struct Multipart {
+    /// Open uploads by id (ids sort in creation order).
+    uploads: BTreeMap<String, FakeUpload>,
+    created: usize,
+    /// Completed uploads: key and part sizes, in order.
+    completed: Vec<(String, Vec<usize>)>,
+    /// Aborted uploads: key and id.
+    aborted: Vec<(String, String)>,
+    /// ListMultipartUploads' largest page (S3's 1000 by default).
+    page: usize,
+}
+
+type Inject = Arc<dyn Fn(&Request) -> Option<Response> + Send + Sync>;
+
+/// The S3 subset `s3.rs` uses, with multipart uploads under S3's rules
+/// (and R2's, which are stricter), so a wrong upload fails the tests:
+///
+/// - part numbers 1 to 10,000; `x-amz-content-sha256` checked when it is a
+///   hash, and required to be one on parts the server's own client signs
+///   (an `Authorization` header);
+/// - each part answered with an ETag, which the completion must repeat;
+/// - a completion lists parts 1..N in order, at most 10,000, every one but
+///   the last at least 5 MiB, all but the last the same size and the last no
+///   larger (R2);
+/// - aborting removes the upload; an unknown upload is `404 NoSuchUpload`.
+///
+/// No auth. Remembers every object ever written. A test can answer any
+/// request itself ([`FakeS3::inject`]).
 #[derive(Clone)]
 pub struct FakeS3 {
     server: Arc<Server>,
     objects: Objects,
     written: Writes,
+    multipart: Arc<Mutex<Multipart>>,
+    injected: Arc<Mutex<Vec<Inject>>>,
+    log: Arc<Mutex<Vec<Request>>>,
+}
+
+fn s3_error(status: u16, code: &str) -> Response {
+    Response::status(status).body(format!(
+        "<Error><Code>{code}</Code><Message>{code}</Message></Error>"
+    ))
+}
+
+/// A query parameter, decoded (`Some("")` for a bare `uploads`).
+pub fn param(query: &str, name: &str) -> Option<String> {
+    query.split('&').find_map(|kv| {
+        let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+        (percent_decode(k) == name).then(|| percent_decode(v))
+    })
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes))
+}
+
+/// The unescaped text of each `<name>…</name>` in `xml`.
+fn tags(xml: &str, name: &str) -> Vec<String> {
+    let (open, close) = (format!("<{name}>"), format!("</{name}>"));
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find(&open) {
+        let after = &rest[start + open.len()..];
+        let Some(end) = after.find(&close) else { break };
+        out.push(
+            after[..end]
+                .replace("&quot;", "\"")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&amp;", "&"),
+        );
+        rest = &after[end..];
+    }
+    out
 }
 
 impl FakeS3 {
     pub fn start() -> FakeS3 {
         let objects: Objects = Arc::default();
         let written: Writes = Arc::default();
-        let (objs, writes) = (objects.clone(), written.clone());
+        let multipart = Arc::new(Mutex::new(Multipart {
+            page: 1000,
+            ..Multipart::default()
+        }));
+        let injected: Arc<Mutex<Vec<Inject>>> = Arc::default();
+        let log: Arc<Mutex<Vec<Request>>> = Arc::default();
+        let (objs, writes, mp, inject, seen) = (
+            objects.clone(),
+            written.clone(),
+            multipart.clone(),
+            injected.clone(),
+            log.clone(),
+        );
         let handler: Handler = Arc::new(move |req: &Request| {
+            seen.lock().unwrap().push(req.clone());
+            // Not under the lock: an injection may hold a request a while.
+            let injections = inject.lock().unwrap().clone();
+            if let Some(answer) = injections.iter().find_map(|f| f(req)) {
+                return answer;
+            }
             let path = percent_decode(req.path.trim_start_matches('/'));
             let key = path
                 .split_once('/')
                 .map(|(_, k)| k.to_string())
                 .unwrap_or_default();
+            let q = |name: &str| param(&req.query, name);
             match (req.method.as_str(), key.is_empty()) {
+                ("GET", true) if q("uploads").is_some() => list_uploads(&mp.lock().unwrap(), req),
                 ("GET", true) => {
-                    let prefix = req
-                        .query
-                        .split('&')
-                        .find_map(|kv| kv.strip_prefix("prefix="))
-                        .map(percent_decode)
-                        .unwrap_or_default();
+                    let prefix = q("prefix").unwrap_or_default();
                     let mut xml =
                         String::from("<ListBucketResult><IsTruncated>false</IsTruncated>");
                     for k in objs
@@ -252,6 +345,53 @@ impl FakeS3 {
                     Response::status(200).body(xml)
                 }
                 ("PUT", true) => Response::status(200),
+                ("POST", false) if q("uploads").is_some() => {
+                    let mut mp = mp.lock().unwrap();
+                    mp.created += 1;
+                    let id = format!("upload-{:06}", mp.created);
+                    mp.uploads.insert(
+                        id.clone(),
+                        FakeUpload {
+                            key: key.clone(),
+                            parts: BTreeMap::new(),
+                        },
+                    );
+                    Response::status(200).body(format!(
+                        "<InitiateMultipartUploadResult><Bucket>b</Bucket><Key>{key}</Key>\
+                         <UploadId>{id}</UploadId></InitiateMultipartUploadResult>"
+                    ))
+                }
+                ("PUT", false) if q("uploadId").is_some() => {
+                    let mut mp = mp.lock().unwrap();
+                    upload_part(&mut mp, req, &key)
+                }
+                ("POST", false) if q("uploadId").is_some() => {
+                    let mut mp = mp.lock().unwrap();
+                    match complete(&mut mp, req, &key) {
+                        Ok(body) => {
+                            writes.lock().unwrap().push((key.clone(), body.clone()));
+                            objs.lock().unwrap().insert(key.clone(), body);
+                            Response::status(200).body(format!(
+                                "<CompleteMultipartUploadResult><Bucket>b</Bucket>\
+                                 <Key>{key}</Key><ETag>\"done\"</ETag>\
+                                 </CompleteMultipartUploadResult>"
+                            ))
+                        }
+                        Err(answer) => answer,
+                    }
+                }
+                ("DELETE", false) if q("uploadId").is_some() => {
+                    let mut mp = mp.lock().unwrap();
+                    let id = q("uploadId").unwrap_or_default();
+                    match mp.uploads.get(&id) {
+                        Some(u) if u.key == key => {
+                            mp.uploads.remove(&id);
+                            mp.aborted.push((key, id));
+                            Response::status(204)
+                        }
+                        _ => s3_error(404, "NoSuchUpload"),
+                    }
+                }
                 ("PUT", false) => {
                     writes.lock().unwrap().push((key.clone(), req.body.clone()));
                     objs.lock().unwrap().insert(key, req.body.clone());
@@ -274,6 +414,9 @@ impl FakeS3 {
             server: Arc::new(Server::start(handler)),
             objects,
             written,
+            multipart,
+            injected,
+            log,
         }
     }
 
@@ -289,10 +432,177 @@ impl FakeS3 {
         self.objects.lock().unwrap().get(key).cloned()
     }
 
-    /// Every PUT so far, in order: (key, body).
+    /// Every PUT so far, in order: (key, body). A completed multipart
+    /// upload counts as one, of the whole object.
     pub fn written(&self) -> Vec<(String, Vec<u8>)> {
         self.written.lock().unwrap().clone()
     }
+
+    /// Answer requests with `f` first: whatever it returns `Some` for is
+    /// answered so, and everything else as usual. Injections are asked in
+    /// the order they were added.
+    pub fn inject(&self, f: impl Fn(&Request) -> Option<Response> + Send + Sync + 'static) {
+        self.injected.lock().unwrap().push(Arc::new(f));
+    }
+
+    /// Every request so far, in order.
+    pub fn requests(&self) -> Vec<Request> {
+        self.log.lock().unwrap().clone()
+    }
+
+    /// Open an upload of `key` directly (as a caller, or a crashed server,
+    /// did); its id.
+    pub fn create_upload(&self, key: &str) -> String {
+        let mut mp = self.multipart.lock().unwrap();
+        mp.created += 1;
+        let id = format!("upload-{:06}", mp.created);
+        mp.uploads.insert(
+            id.clone(),
+            FakeUpload {
+                key: key.into(),
+                parts: BTreeMap::new(),
+            },
+        );
+        id
+    }
+
+    /// The open (incomplete) uploads: id and upload.
+    pub fn uploads(&self) -> Vec<(String, FakeUpload)> {
+        let mp = self.multipart.lock().unwrap();
+        mp.uploads
+            .iter()
+            .map(|(id, u)| (id.clone(), u.clone()))
+            .collect()
+    }
+
+    /// Completed uploads: key and part sizes.
+    pub fn completed(&self) -> Vec<(String, Vec<usize>)> {
+        self.multipart.lock().unwrap().completed.clone()
+    }
+
+    /// Aborted uploads: key and id.
+    pub fn aborted(&self) -> Vec<(String, String)> {
+        self.multipart.lock().unwrap().aborted.clone()
+    }
+
+    /// List at most `page` uploads per ListMultipartUploads answer.
+    pub fn set_upload_page(&self, page: usize) {
+        self.multipart.lock().unwrap().page = page;
+    }
+}
+
+fn upload_part(mp: &mut Multipart, req: &Request, key: &str) -> Response {
+    let id = param(&req.query, "uploadId").unwrap_or_default();
+    let Some(n) = param(&req.query, "partNumber").and_then(|n| n.parse::<u32>().ok()) else {
+        return s3_error(400, "InvalidArgument");
+    };
+    if !(1..=10_000).contains(&n) {
+        return s3_error(400, "InvalidArgument");
+    }
+    let hash = req.header("x-amz-content-sha256");
+    match hash {
+        Some("UNSIGNED-PAYLOAD") | None if req.header("authorization").is_some() => {
+            // The server's own client signs every part's hash.
+            return s3_error(400, "UnsignedPartFromTheServer");
+        }
+        Some(h) if h != "UNSIGNED-PAYLOAD" && h != sha256_hex(&req.body) => {
+            return s3_error(400, "XAmzContentSHA256Mismatch");
+        }
+        _ => {}
+    }
+    let Some(upload) = mp.uploads.get_mut(&id).filter(|u| u.key == key) else {
+        return s3_error(404, "NoSuchUpload");
+    };
+    let etag = format!("\"{}\"", &sha256_hex(&req.body)[..32]);
+    upload.parts.insert(n, (etag.clone(), req.body.clone()));
+    Response::status(200).header("ETag", &etag)
+}
+
+/// A completion: the object's bytes, or the error answer.
+fn complete(mp: &mut Multipart, req: &Request, key: &str) -> Result<Vec<u8>, Response> {
+    let id = param(&req.query, "uploadId").unwrap_or_default();
+    let Some(upload) = mp.uploads.get(&id).filter(|u| u.key == key) else {
+        return Err(s3_error(404, "NoSuchUpload"));
+    };
+    let xml = String::from_utf8_lossy(&req.body);
+    let numbers = tags(&xml, "PartNumber");
+    let etags = tags(&xml, "ETag");
+    if numbers.is_empty() || numbers.len() != etags.len() || numbers.len() > 10_000 {
+        return Err(s3_error(400, "MalformedXML"));
+    }
+    let mut sizes = Vec::new();
+    let mut body = Vec::new();
+    for (i, (n, etag)) in numbers.iter().zip(&etags).enumerate() {
+        // In order and without gaps: jobcell's parts are 1..N.
+        if n.parse::<usize>().ok() != Some(i + 1) {
+            return Err(s3_error(400, "InvalidPartOrder"));
+        }
+        match upload.parts.get(&(i as u32 + 1)) {
+            Some((tag, bytes)) if tag == etag => {
+                sizes.push(bytes.len());
+                body.extend_from_slice(bytes);
+            }
+            _ => return Err(s3_error(400, "InvalidPart")),
+        }
+    }
+    let (last, rest) = sizes.split_last().expect("at least one part");
+    if rest
+        .iter()
+        .any(|&s| s < crate::multipart::MIN_PART as usize)
+    {
+        return Err(s3_error(400, "EntityTooSmall"));
+    }
+    // R2: every part but the last the same size, the last no larger.
+    if let Some(&first) = rest.first()
+        && (rest.iter().any(|&s| s != first) || *last > first)
+    {
+        return Err(s3_error(400, "InvalidPart"));
+    }
+    mp.uploads.remove(&id);
+    mp.completed.push((key.to_string(), sizes));
+    Ok(body)
+}
+
+/// ListMultipartUploads: by key, then id; `key-marker`, `upload-id-marker`
+/// and `max-uploads` as S3 has them, and pages of at most `mp.page`.
+fn list_uploads(mp: &Multipart, req: &Request) -> Response {
+    let q = |name: &str| param(&req.query, name);
+    let prefix = q("prefix").unwrap_or_default();
+    let key_marker = q("key-marker").unwrap_or_default();
+    let id_marker = q("upload-id-marker");
+    let max = q("max-uploads")
+        .and_then(|m| m.parse::<usize>().ok())
+        .unwrap_or(1000)
+        .min(mp.page);
+    let mut all: Vec<(&String, &String)> = mp
+        .uploads
+        .iter()
+        .map(|(id, u)| (&u.key, id))
+        .filter(|(k, _)| k.starts_with(&prefix))
+        .filter(|(k, id)| match &id_marker {
+            Some(m) if !key_marker.is_empty() => **k > key_marker || (**k == key_marker && *id > m),
+            _ => key_marker.is_empty() || **k > key_marker,
+        })
+        .collect();
+    all.sort();
+    let truncated = all.len() > max;
+    all.truncate(max);
+    let mut xml = format!(
+        "<ListMultipartUploadsResult><Bucket>b</Bucket><Prefix>{prefix}</Prefix>\
+         <IsTruncated>{truncated}</IsTruncated>"
+    );
+    if let (true, Some((k, id))) = (truncated, all.last()) {
+        xml.push_str(&format!(
+            "<NextKeyMarker>{k}</NextKeyMarker><NextUploadIdMarker>{id}</NextUploadIdMarker>"
+        ));
+    }
+    for (k, id) in all {
+        xml.push_str(&format!(
+            "<Upload><Key>{k}</Key><UploadId>{id}</UploadId></Upload>"
+        ));
+    }
+    xml.push_str("</ListMultipartUploadsResult>");
+    Response::status(200).body(xml)
 }
 
 // ----------------------------------------------------------------- receiver
@@ -428,6 +738,8 @@ pub fn config(s3: &FakeS3, scratch: &Path, command: &str, webhooks: Option<Webho
         s3_bucket: "jobcell".into(),
         s3_access_key: "test-access".into(),
         s3_secret_key: "test-secret".into(),
+        s3_part_size: crate::multipart::MIN_PART,
+        upload_concurrency: 2,
         scratch_dir: scratch.to_path_buf(),
         job_command: command.into(),
         job_mode: JobMode::Oneshot,

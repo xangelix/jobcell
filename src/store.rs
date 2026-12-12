@@ -7,6 +7,10 @@
 //! keys/{instance}/{tenant}/{sha256(key)}.json        Idempotency-Key -> job id
 //! ```
 //!
+//! A result or log larger than the part size goes up as a multipart upload;
+//! an incomplete one under `jobs/{instance}/` that this process doesn't own
+//! (a crash's, or a cancelled job's) is aborted by [`Store::abort_stale_uploads`].
+//!
 //! Everything an instance owns sits under its own `{instance}` segment, so
 //! several instances can share a bucket without seeing each other's jobs.
 //!
@@ -52,8 +56,11 @@ impl Store {
             &cfg.s3_public_endpoint,
             &cfg.s3_bucket,
             &cfg.s3_region,
-            &cfg.s3_access_key,
-            &cfg.s3_secret_key,
+            (&cfg.s3_access_key, &cfg.s3_secret_key),
+            crate::s3::Parts {
+                size: cfg.s3_part_size,
+                concurrency: cfg.upload_concurrency,
+            },
         )?;
         Ok(Store {
             s3: Arc::new(s3),
@@ -209,8 +216,18 @@ impl Store {
         self.s3.presign_get(key, secs)
     }
 
-    /// Upload an open local file, from its start (one PUT, at most 5 GiB).
+    /// Upload an open local file, from its start: one PUT up to the part
+    /// size, a multipart upload above it (at most 5 TiB).
     pub async fn upload_file(&self, file: std::fs::File, key: &str) -> Result<u64> {
         self.s3.put_file(key, file, OCTET).await
+    }
+
+    /// Abort this instance's incomplete multipart uploads that no upload in
+    /// this process owns (all of them at startup): only at keys the server
+    /// writes, under its own `jobs/{instance}/`. Returns how many.
+    pub async fn abort_stale_uploads(&self) -> Result<usize> {
+        self.s3
+            .abort_stale_uploads(&self.jobs_root(), |key| self.job_key_parts(key).is_some())
+            .await
     }
 }

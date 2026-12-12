@@ -16,7 +16,7 @@ use crate::testutil::{self, FakeS3, TENANT, TempDir};
 const VICTIM: &str = "tenant-b";
 
 /// An executable shell script `name` in `dir`.
-fn script(dir: &TempDir, name: &str, body: &str) -> String {
+pub(super) fn script(dir: &TempDir, name: &str, body: &str) -> String {
     let path = dir.0.join(name);
     std::fs::write(&path, body).unwrap();
     let mut perms = std::fs::metadata(&path).unwrap().permissions();
@@ -25,7 +25,7 @@ fn script(dir: &TempDir, name: &str, body: &str) -> String {
     path.to_str().unwrap().to_string()
 }
 
-fn runtime() -> tokio::runtime::Runtime {
+pub(super) fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -39,7 +39,11 @@ async fn start(s3: &FakeS3, scratch: &TempDir, command: &str) -> Arc<Engine> {
         .expect("engine starts")
 }
 
-async fn submit(engine: &Arc<Engine>, tenant: &str, params: serde_json::Value) -> JobView {
+pub(super) async fn submit(
+    engine: &Arc<Engine>,
+    tenant: &str,
+    params: serde_json::Value,
+) -> JobView {
     let sub = Submission {
         params,
         ..Submission::default()
@@ -51,7 +55,7 @@ async fn submit(engine: &Arc<Engine>, tenant: &str, params: serde_json::Value) -
 }
 
 /// Poll the job until `done` holds (at most `secs`).
-async fn until(
+pub(super) async fn until(
     engine: &Engine,
     tenant: &str,
     id: &str,
@@ -68,7 +72,7 @@ async fn until(
     }
 }
 
-fn contains(hay: &[u8], needle: &str) -> bool {
+pub(super) fn contains(hay: &[u8], needle: &str) -> bool {
     hay.windows(needle.len()).any(|w| w == needle.as_bytes())
 }
 

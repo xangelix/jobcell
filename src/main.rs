@@ -4,6 +4,7 @@ mod fetch;
 mod http;
 mod isolation;
 mod job;
+mod multipart;
 mod s3;
 mod safefs;
 mod store;
