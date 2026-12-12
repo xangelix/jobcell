@@ -619,6 +619,48 @@ async fn a_refused_part_or_completion_aborts_the_caller_s_upload() {
     assert_eq!(aborted, ["out/a", "out/b"]);
 }
 
+/// The caller's store is the caller's to choose: an answer of any length
+/// is read only so far (a completion's to 1 MiB), so it can't fill the
+/// server's memory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_huge_answer_from_the_caller_s_store_is_not_read_whole() {
+    let (s3, caller, bin, scratch) = (
+        FakeS3::start(),
+        FakeS3::start(),
+        TempDir::new(),
+        TempDir::new(),
+    );
+    let engine = start_for_outputs(&s3, &scratch, &writer(&bin, &[("big.bin", 6 * MIB)])).await;
+    let huge = || {
+        let mut body = vec![b' '; 2 * MIB];
+        body.extend_from_slice(b"<CompleteMultipartUploadResult></CompleteMultipartUploadResult>");
+        Response::status(200).body(body)
+    };
+    fail(&caller, usize::MAX, is_complete, huge);
+    let mp = caller_upload(&caller, "out/big.bin", PART, 2, true);
+    let job = submit_outputs(&engine, vec![multipart_output("big.bin", mp)])
+        .await
+        .unwrap();
+    let v = until(&engine, TENANT, &job.id, 30, |v| v.state.is_terminal())
+        .await
+        .unwrap();
+    assert_eq!(v.state, JobState::Failed);
+    assert!(
+        v.error
+            .as_deref()
+            .unwrap()
+            .contains("the answer is larger than 1 MiB"),
+        "{:?}",
+        v.error
+    );
+    assert_eq!(
+        count(&caller, is_complete),
+        1,
+        "a failure that won't change was retried"
+    );
+    eventually("the abort", || caller.aborted().len() == 1).await;
+}
+
 /// A job that ends without succeeding aborts the multipart outputs it didn't
 /// complete, whenever it ends: failed before uploading, cancelled, or failed
 /// on another output after completing one (which stays). Without an

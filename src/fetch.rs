@@ -28,6 +28,11 @@ use crate::{multipart, safefs};
 
 /// Longest a download may go without receiving a byte.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// The most of a caller's store's error answer that is read (for its code).
+const ERROR_BODY_MAX: usize = 64 * 1024;
+/// The most of a `CompleteMultipartUpload` answer that is read: a result is
+/// well under a KiB, even with the whitespace S3 sends while it assembles.
+const COMPLETE_BODY_MAX: usize = 1024 * 1024;
 const ATTEMPTS: u32 = 3;
 const MAX_REDIRECTS: usize = 10;
 
@@ -334,11 +339,13 @@ async fn deliver_parts(
             .send()
             .await
             .map_err(|e| Attempt::network(&completing, e))?;
-        let body = Attempt::check(&completing, resp)
-            .await?
-            .text()
+        let resp = Attempt::check(&completing, resp).await?;
+        let body = capped_text(resp, COMPLETE_BODY_MAX)
             .await
-            .map_err(|e| Attempt::network(&completing, e))?;
+            .map_err(|e| Attempt::network(&completing, e))?
+            .ok_or_else(|| {
+                Attempt::permanent(format!("{completing}: the answer is larger than 1 MiB"))
+            })?;
         multipart::check_complete(&body)
             .map_err(|f| Attempt(format!("{completing}: {}", f.detail), f.transient))
     })
@@ -411,7 +418,11 @@ impl Attempt {
         if status.is_success() {
             return Ok(resp);
         }
-        let body = resp.text().await.unwrap_or_default();
+        let body = capped_text(resp, ERROR_BODY_MAX)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
         let code = crate::s3::tag(&body, "Code")
             .filter(|c| {
                 !c.is_empty() && c.len() <= 64 && c.bytes().all(|b| b.is_ascii_alphanumeric())
@@ -421,6 +432,22 @@ impl Attempt {
         let transient = status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS;
         Err(Attempt(format!("{what}: HTTP {status}{code}"), transient))
     }
+}
+
+/// At most `max` bytes of a response's body, as text; `None` if it is
+/// longer (the rest is never read: the store is the caller's to choose).
+async fn capped_text(
+    mut resp: reqwest::Response,
+    max: usize,
+) -> Result<Option<String>, reqwest::Error> {
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if body.len() + chunk.len() > max {
+            return Ok(None);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Some(String::from_utf8_lossy(&body).into_owned()))
 }
 
 enum Failure {
