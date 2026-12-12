@@ -1,7 +1,13 @@
 # cargo-deny: advisories, licenses, bans and sources for jobcell's dependency graph.
 [graph]
-# jobcell runs on Linux only (process groups, the container image).
-targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+# jobcell runs on Linux only (process groups, the container image). The musl targets are checked too,
+# so a dependency that pulls in `ring` (or another banned crate) only on musl still fails.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+]
 
 [advisories]
 yanked = "deny"
