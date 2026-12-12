@@ -235,8 +235,8 @@ type Inject = Arc<dyn Fn(&Request) -> Option<Response> + Send + Sync>;
 /// (and R2's, which are stricter), so a wrong upload fails the tests:
 ///
 /// - part numbers 1 to 10,000; `x-amz-content-sha256` checked when it is a
-///   hash, and required to be one on parts the server's own client signs
-///   (an `Authorization` header);
+///   hash, and required to be one on every PUT and part the server's own
+///   client sends (an `Authorization` header);
 /// - each part answered with an ETag, which the completion must repeat;
 /// - a completion lists parts 1..N in order, at most 10,000, every one but
 ///   the last at least 5 MiB, all but the last the same size and the last no
@@ -393,6 +393,9 @@ impl FakeS3 {
                     }
                 }
                 ("PUT", false) => {
+                    if let Err(refused) = check_hash(req) {
+                        return refused;
+                    }
                     writes.lock().unwrap().push((key.clone(), req.body.clone()));
                     objs.lock().unwrap().insert(key, req.body.clone());
                     Response::status(200)
@@ -499,16 +502,8 @@ fn upload_part(mp: &mut Multipart, req: &Request, key: &str) -> Response {
     if !(1..=10_000).contains(&n) {
         return s3_error(400, "InvalidArgument");
     }
-    let hash = req.header("x-amz-content-sha256");
-    match hash {
-        Some("UNSIGNED-PAYLOAD") | None if req.header("authorization").is_some() => {
-            // The server's own client signs every part's hash.
-            return s3_error(400, "UnsignedPartFromTheServer");
-        }
-        Some(h) if h != "UNSIGNED-PAYLOAD" && h != sha256_hex(&req.body) => {
-            return s3_error(400, "XAmzContentSHA256Mismatch");
-        }
-        _ => {}
+    if let Err(refused) = check_hash(req) {
+        return refused;
     }
     let Some(upload) = mp.uploads.get_mut(&id).filter(|u| u.key == key) else {
         return s3_error(404, "NoSuchUpload");
@@ -516,6 +511,21 @@ fn upload_part(mp: &mut Multipart, req: &Request, key: &str) -> Response {
     let etag = format!("\"{}\"", &sha256_hex(&req.body)[..32]);
     upload.parts.insert(n, (etag.clone(), req.body.clone()));
     Response::status(200).header("ETag", &etag)
+}
+
+/// `x-amz-content-sha256`, checked against the body when it is a hash, and
+/// required to be one on what the server's own client sends (an
+/// `Authorization` header): it signs every PUT and part with its hash.
+fn check_hash(req: &Request) -> Result<(), Response> {
+    match req.header("x-amz-content-sha256") {
+        Some("UNSIGNED-PAYLOAD") | None if req.header("authorization").is_some() => {
+            Err(s3_error(400, "UnsignedPayloadFromTheServer"))
+        }
+        Some(h) if h != "UNSIGNED-PAYLOAD" && h != sha256_hex(&req.body) => {
+            Err(s3_error(400, "XAmzContentSHA256Mismatch"))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// A completion: the object's bytes, or the error answer.

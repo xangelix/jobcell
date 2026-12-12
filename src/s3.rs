@@ -22,7 +22,7 @@ use crate::multipart;
 
 /// SHA-256 of an empty body, the payload hash of every bodiless request.
 const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-/// Streamed file uploads are not hashed up front.
+/// The payload hash of a presigned URL: its body is the caller's.
 const UNSIGNED_PAYLOAD: &str = "UNSIGNED-PAYLOAD";
 /// The largest object a single PUT may create.
 pub const MAX_PUT_BYTES: u64 = multipart::MAX_PART;
@@ -185,8 +185,11 @@ impl Client {
     }
 
     /// Upload an open file, from its start, into `key`; returns its size.
-    /// Up to the part size, one streamed PUT; larger, a multipart upload in
-    /// parts of [`multipart::part_size`], up to 5 TiB.
+    /// Up to the part size, one PUT; larger, a multipart upload in parts of
+    /// [`multipart::part_size`], up to 5 TiB. Either way every request is
+    /// signed with the SHA-256 of the bytes it carries, which the store
+    /// checks: the file is read once to hash it and again as it is sent, so
+    /// bytes that change in between are refused rather than stored.
     pub async fn put_file(
         self: &Arc<Self>,
         key: &str,
@@ -198,15 +201,15 @@ impl Client {
             self.put_parts(key, file, len, content_type).await?;
             return Ok(len);
         }
-        let mut file = tokio::fs::File::from_std(file);
-        tokio::io::AsyncSeekExt::rewind(&mut file).await?;
+        let file = Arc::new(file);
+        let hash = multipart::sha256(&file, 0, len).await?;
         self.send(
             Method::PUT,
             key,
             &[],
-            UNSIGNED_PAYLOAD,
+            &hash,
             &[("content-type", content_type)],
-            Some((reqwest::Body::from(file), len)),
+            Some((multipart::body(&file, 0, len), len)),
         )
         .await?;
         Ok(len)
