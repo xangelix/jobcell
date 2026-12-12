@@ -16,9 +16,10 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::{StatusCode, Url};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
 use crate::job::{Input, Output};
+use crate::safefs;
 
 /// Longest a download may go without receiving a byte.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -85,18 +86,19 @@ pub fn redact(url: &str) -> String {
     }
 }
 
-/// Download every input into `dir`, writing progress to `progress` (best
-/// effort). `limit` caps the total bytes (0 = none).
+/// Download every input into `root/dir` (an existing directory), writing
+/// progress to `root/progress` (best effort). Both are paths below `root`,
+/// the scratch dir, created through `safefs`. `limit` caps the total bytes
+/// (0 = none).
 pub async fn fetch_all(
     client: &reqwest::Client,
     inputs: &[Input],
+    root: &Path,
     dir: &Path,
     limit: u64,
     progress: &Path,
 ) -> Result<(), String> {
-    tokio::fs::create_dir_all(dir)
-        .await
-        .map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    let progress = (root, progress);
     let mut total = 0u64;
     for (i, input) in inputs.iter().enumerate() {
         let label = format!("fetching input {}/{} ({})", i + 1, inputs.len(), input.name);
@@ -107,7 +109,7 @@ pub async fn fetch_all(
             match fetch_one(
                 client,
                 input,
-                &dir.join(&input.name),
+                (root, &dir.join(&input.name)),
                 limit,
                 total,
                 progress,
@@ -134,20 +136,22 @@ pub async fn fetch_all(
     Ok(())
 }
 
-/// Upload a finished output to its URL: one `PUT`, at most 5 GiB, retried on
-/// network errors, `5xx` and `429`. Returns the size.
+/// Upload a finished output, already open, to its URL: one `PUT`, at most
+/// 5 GiB, retried on network errors, `5xx` and `429`. Returns the size.
 pub async fn deliver(
     client: &reqwest::Client,
-    path: &Path,
+    file: std::fs::File,
     output: &Output,
 ) -> Result<u64, String> {
     let what = format!("output {} ({})", output.name, redact(&output.url));
     let mut attempt = 0;
     loop {
         attempt += 1;
-        let file = tokio::fs::File::open(path)
-            .await
+        let mut file = file
+            .try_clone()
+            .map(tokio::fs::File::from_std)
             .map_err(|e| format!("{what}: {e}"))?;
+        file.rewind().await.map_err(|e| format!("{what}: {e}"))?;
         let len = file
             .metadata()
             .await
@@ -191,10 +195,10 @@ enum Failure {
 async fn fetch_one(
     client: &reqwest::Client,
     input: &Input,
-    dest: &Path,
+    (root, dest): (&Path, &Path),
     limit: u64,
     already: u64,
-    progress: &Path,
+    progress: (&Path, &Path),
     label: &str,
 ) -> Result<u64, Failure> {
     let what = format!("input {} ({})", input.name, redact(&input.url));
@@ -229,7 +233,11 @@ async fn fetch_one(
     }
 
     let io = |e: std::io::Error| Failure::Transient(format!("writing {what}: {e}"));
-    let mut file = tokio::fs::File::create(dest).await.map_err(io)?;
+    let (root_dir, dest_rel) = (root.to_path_buf(), dest.to_path_buf());
+    let mut file = safefs::blocking(move || safefs::create_file(&root_dir, &dest_rel, 0o666))
+        .await
+        .map(tokio::fs::File::from_std)
+        .map_err(io)?;
     let mut stream = resp.bytes_stream();
     let mut got = 0u64;
     let mut reported = Instant::now();
@@ -272,17 +280,17 @@ async fn fetch_one(
     Ok(got)
 }
 
-/// Write `{"message": ..., "fraction": ...}` to the job's progress file,
-/// atomically (temp file + rename) so a reader never sees half a file.
-pub async fn write_progress(path: &Path, message: &str, fraction: Option<f64>) {
+/// Write `{"message": ..., "fraction": ...}` to the job's progress file
+/// `root/rel`, atomically (temp file + rename) so a reader never sees half a
+/// file, and never through a link.
+async fn write_progress((root, rel): (&Path, &Path), message: &str, fraction: Option<f64>) {
     let body = serde_json::json!({ "message": message, "fraction": fraction });
-    let tmp = path.with_extension("tmp");
-    let write = async {
-        tokio::fs::write(&tmp, serde_json::to_vec(&body)?).await?;
-        tokio::fs::rename(&tmp, path).await
-    };
-    if let Err(e) = write.await {
-        tracing::debug!("writing progress {}: {e}", path.display());
+    let body = serde_json::to_vec(&body).expect("json");
+    let (root, rel) = (root.to_path_buf(), rel.to_path_buf());
+    let shown = rel.display().to_string();
+    let written = safefs::blocking(move || safefs::replace_file(&root, &rel, &body, 0o666)).await;
+    if let Err(e) = written {
+        tracing::debug!("writing progress {shown}: {e}");
     }
 }
 

@@ -4,7 +4,6 @@
 //! which RustFS, R2, MinIO and AWS all accept.
 
 use std::fmt;
-use std::path::Path;
 use std::time::SystemTime;
 
 use aws_lc_rs::{digest, hmac};
@@ -115,14 +114,20 @@ impl Client {
         .map(drop)
     }
 
-    /// Stream a file into `key`; returns its size. At most [`MAX_PUT_BYTES`].
-    pub async fn put_file(&self, key: &str, path: &Path, content_type: &str) -> Result<u64> {
-        let file = tokio::fs::File::open(path).await?;
+    /// Stream an open file, from its start, into `key`; returns its size.
+    /// At most [`MAX_PUT_BYTES`].
+    pub async fn put_file(
+        &self,
+        key: &str,
+        file: std::fs::File,
+        content_type: &str,
+    ) -> Result<u64> {
+        let mut file = tokio::fs::File::from_std(file);
+        tokio::io::AsyncSeekExt::rewind(&mut file).await?;
         let len = file.metadata().await?.len();
         if len > MAX_PUT_BYTES {
             return Err(Error::Protocol(format!(
-                "{} is larger than a single PUT allows (5 GiB)",
-                path.display()
+                "{key} is larger than a single PUT allows (5 GiB)"
             )));
         }
         self.send(

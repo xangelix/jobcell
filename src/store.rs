@@ -17,7 +17,6 @@
 //! it names the tenant and job its key does. Callers build keys only from
 //! validated ids ([`crate::job::is_id`]).
 
-use std::path::Path;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -197,8 +196,8 @@ impl Store {
         self.s3.presign_get(key, secs)
     }
 
-    /// Upload a local file (one PUT, at most 5 GiB).
-    pub async fn upload_file(&self, path: &Path, key: &str) -> Result<u64> {
-        self.s3.put_file(key, path, OCTET).await
+    /// Upload an open local file, from its start (one PUT, at most 5 GiB).
+    pub async fn upload_file(&self, file: std::fs::File, key: &str) -> Result<u64> {
+        self.s3.put_file(key, file, OCTET).await
     }
 }

@@ -4,6 +4,7 @@ mod fetch;
 mod http;
 mod job;
 mod s3;
+mod safefs;
 mod store;
 #[cfg(test)]
 mod testutil;

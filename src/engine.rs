@@ -20,6 +20,7 @@ use crate::fetch;
 use crate::job::{
     FileEntry, FileView, Input, JobState, JobView, Manifest, Output, StatusView, now,
 };
+use crate::safefs;
 use crate::store::{KeyRecord, S3Error, Store};
 use crate::worker::{self, Worker};
 
@@ -68,7 +69,7 @@ pub struct Engine {
     workers: Option<WorkerPool>,
 }
 
-/// Where a job's files live on the scratch volume.
+/// Where a job's files live on the scratch volume (as the job is told).
 struct JobPaths<'a> {
     work_dir: &'a Path,
     params: PathBuf,
@@ -76,7 +77,9 @@ struct JobPaths<'a> {
     output_dir: PathBuf,
     progress: PathBuf,
     error_file: PathBuf,
-    log: PathBuf,
+    /// `job.log`, the job's stdout and stderr. The server keeps this handle
+    /// and uploads the log from it, whatever the job does to the path.
+    log: std::fs::File,
 }
 
 /// The idle persistent workers (`JOB_MODE=worker`). Jobs take one in FIFO
@@ -576,7 +579,8 @@ impl Engine {
             v.queue_position = self.queue_position(&m.id);
         }
         if m.state == JobState::Running {
-            v.progress = read_side_file(&self.cfg.scratch_dir.join(&m.id).join("progress.json"))
+            v.progress = self
+                .side_file(&m.id, "progress.json")
                 .await
                 .and_then(|text| serde_json::from_str(&text).ok());
         }
@@ -687,28 +691,31 @@ impl Engine {
         cancel: &mut watch::Receiver<bool>,
     ) -> Outcome {
         let m = self.snapshot(id);
-        let out_dir = workdir.join("out");
-        let in_dir = workdir.join("in");
-        let log_path = workdir.join("job.log");
-        let progress_path = workdir.join("progress.json");
-        let error_path = workdir.join("error.txt");
+        // Everything the server creates, reads or uploads in the work dir
+        // goes through `safefs`: one level at a time from the scratch dir,
+        // never through a link the job (or another one) left there.
+        let scratch = self.cfg.scratch_dir.clone();
+        let job = PathBuf::from(id);
         // The timeout covers fetching inputs as well as the command.
         let deadline = tokio::time::Instant::now() + self.cfg.job_timeout;
 
         let prepared = async {
             let _ = tokio::fs::remove_dir_all(workdir).await;
-            tokio::fs::create_dir_all(&out_dir)
-                .await
-                .map_err(|e| format!("preparing scratch: {e}"))?;
-            tokio::fs::create_dir_all(&in_dir)
-                .await
-                .map_err(|e| format!("preparing scratch: {e}"))?;
+            let (root, dir) = (scratch.clone(), job.clone());
+            safefs::blocking(move || {
+                safefs::create_dir(&root, &dir, 0o777)?;
+                safefs::create_dir(&root, &dir.join("in"), 0o777)?;
+                safefs::create_dir(&root, &dir.join("out"), 0o777)
+            })
+            .await
+            .map_err(|e| format!("preparing scratch: {e}"))?;
             fetch::fetch_all(
                 &self.http,
                 &m.inputs,
-                &in_dir,
+                &scratch,
+                &job.join("in"),
                 self.cfg.max_input_bytes,
-                &progress_path,
+                &job.join("progress.json"),
             )
             .await
         };
@@ -718,20 +725,26 @@ impl Engine {
             _ = cancelled(cancel) => return Outcome::Cancelled,
         }
 
+        let params = serde_json::to_vec(&m.params).expect("json");
+        let (root, dir) = (scratch.clone(), job.clone());
+        let log = safefs::blocking(move || {
+            use std::io::Write as _;
+            safefs::create_file(&root, &dir.join("params.json"), 0o666)?.write_all(&params)?;
+            safefs::create_file(&root, &dir.join("job.log"), 0o666)
+        })
+        .await;
         let paths = JobPaths {
             work_dir: workdir,
             params: workdir.join("params.json"),
-            input_dir: in_dir,
-            output_dir: out_dir.clone(),
-            progress: progress_path,
-            error_file: error_path,
-            log: log_path.clone(),
+            input_dir: workdir.join("in"),
+            output_dir: workdir.join("out"),
+            progress: workdir.join("progress.json"),
+            error_file: workdir.join("error.txt"),
+            log: match log {
+                Ok(log) => log,
+                Err(e) => return Outcome::Failed(format!("writing params: {e}")),
+            },
         };
-        if let Err(e) =
-            tokio::fs::write(&paths.params, serde_json::to_vec(&m.params).expect("json")).await
-        {
-            return Outcome::Failed(format!("writing params: {e}"));
-        }
         let ran = match &self.workers {
             Some(pool) => self.run_on_worker(pool, &m, &paths, deadline, cancel).await,
             None => self.run_process(&m, &paths, deadline, cancel).await,
@@ -746,12 +759,17 @@ impl Engine {
         }
         let upload = async {
             let (mut files, mut delivered) = (Vec::new(), Vec::new());
-            for (path, name) in walk_files(&out_dir)
+            let (root, out) = (scratch.clone(), job.join("out"));
+            let names = safefs::blocking(move || safefs::walk_files(&root, &out))
                 .await
-                .map_err(|e| format!("listing results: {e}"))?
-            {
+                .map_err(|e| format!("listing results: {e}"))?;
+            for name in names {
+                let (root, path) = (scratch.clone(), job.join("out").join(&name));
+                let file = safefs::blocking(move || safefs::open_file(&root, &path))
+                    .await
+                    .map_err(|e| format!("reading result {name}: {e}"))?;
                 if let Some(output) = m.outputs.iter().find(|o| o.name == name) {
-                    let size = fetch::deliver(&self.http, &path, output).await?;
+                    let size = fetch::deliver(&self.http, file, output).await?;
                     tracing::info!(
                         "delivered {name} ({size} bytes) to {}",
                         fetch::redact(&output.url)
@@ -761,7 +779,7 @@ impl Engine {
                     let key = self.store.file_key(&m.tenant, &m.id, &name);
                     let size = self
                         .store
-                        .upload_file(&path, &key)
+                        .upload_file(file, &key)
                         .await
                         .map_err(|e| format!("uploading {name}: {e}"))?;
                     tracing::info!("uploaded {name} ({size} bytes)");
@@ -791,7 +809,7 @@ impl Engine {
             },
             _ = cancelled(cancel) => return Outcome::Cancelled,
         };
-        self.with_log(id, &log_path, outcome).await
+        self.with_log(id, &paths.log, outcome).await
     }
 
     /// Per-job mode: run `JOB_COMMAND` once for this job. `Err` carries the
@@ -805,7 +823,7 @@ impl Engine {
     ) -> Result<(), Outcome> {
         let id = m.id.as_str();
         let spawned = (|| {
-            let log = std::fs::File::create(&p.log)?;
+            let log = p.log.try_clone()?;
             let mut cmd = Command::new(&self.cfg.job_command);
             cmd.current_dir(p.work_dir)
                 .env("JOB_ID", &m.id)
@@ -855,7 +873,7 @@ impl Engine {
             Ok(s) if s.success() => Ok(()),
             Ok(s) => {
                 let error = self
-                    .job_error(&p.error_file, None, &format!("job exited with {s}"))
+                    .job_error(id, None, &format!("job exited with {s}"))
                     .await;
                 Err(self.with_log(id, &p.log, Outcome::Failed(error)).await)
             }
@@ -893,7 +911,11 @@ impl Engine {
             progress: &p.progress,
             error_file: &p.error_file,
         };
-        if let Err(e) = worker.send(&request, &p.log).await {
+        let sent = match p.log.try_clone() {
+            Ok(log) => worker.send(&request, log).await,
+            Err(e) => Err(format!("opening the job's log: {e}")),
+        };
+        if let Err(e) = sent {
             pgid.store(0, Ordering::SeqCst);
             worker.kill().await;
             self.respawn(worker.slot);
@@ -926,7 +948,7 @@ impl Engine {
             }
             worker::Reply::Failed(error) => {
                 pool.put(worker);
-                let error = self.job_error(&p.error_file, error, "job failed").await;
+                let error = self.job_error(id, error, "job failed").await;
                 Err(self.with_log(id, &p.log, Outcome::Failed(error)).await)
             }
             worker::Reply::Died(reason) => {
@@ -934,7 +956,7 @@ impl Engine {
                 // the job rather than retry it, and start a fresh worker.
                 tracing::warn!("worker {} died: {reason}", worker.slot);
                 self.respawn(worker.slot);
-                let error = self.job_error(&p.error_file, None, &reason).await;
+                let error = self.job_error(id, None, &reason).await;
                 Err(self.with_log(id, &p.log, Outcome::Failed(error)).await)
             }
         }
@@ -949,10 +971,11 @@ impl Engine {
 
     /// The failure message: the job's own (reply, then `$JOB_ERROR_FILE`),
     /// with `fallback` (e.g. the exit status) appended or used alone.
-    async fn job_error(&self, error_file: &Path, reply: Option<String>, fallback: &str) -> String {
+    async fn job_error(&self, id: &str, reply: Option<String>, fallback: &str) -> String {
         let own = match reply.filter(|e| !e.trim().is_empty()) {
             Some(e) => Some(e),
-            None => read_side_file(error_file)
+            None => self
+                .side_file(id, "error.txt")
                 .await
                 .filter(|e| !e.trim().is_empty()),
         };
@@ -972,14 +995,30 @@ impl Engine {
         }
     }
 
-    /// Upload the job log (best effort) and record that it exists.
-    async fn with_log(&self, id: &str, log_path: &Path, outcome: Outcome) -> Outcome {
-        let m = self.snapshot(id);
-        match self
-            .store
-            .upload_file(log_path, &self.store.log_key(&m.tenant, id))
+    /// A small file the job may write in its work dir (`$JOB_PROGRESS`,
+    /// `$JOB_ERROR_FILE`): `None` unless it is a regular file of at most
+    /// `SIDE_FILE_MAX` bytes, reached without following a link.
+    async fn side_file(&self, id: &str, name: &str) -> Option<String> {
+        let (root, rel) = (self.cfg.scratch_dir.clone(), Path::new(id).join(name));
+        let bytes = safefs::blocking(move || safefs::read_capped(&root, &rel, SIDE_FILE_MAX))
             .await
-        {
+            .ok()??;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// Upload the job log (best effort) and record that it exists. From the
+    /// server's own handle on it: never by path.
+    async fn with_log(&self, id: &str, log: &std::fs::File, outcome: Outcome) -> Outcome {
+        let m = self.snapshot(id);
+        let uploaded = match log.try_clone() {
+            Ok(log) => {
+                self.store
+                    .upload_file(log, &self.store.log_key(&m.tenant, id))
+                    .await
+            }
+            Err(e) => Err(S3Error::Io(e)),
+        };
+        match uploaded {
             Ok(_) => {
                 let set = |m: &mut Manifest| m.has_log = true;
                 self.active.lock().unwrap()[id].manifest.send_modify(set);
@@ -1143,17 +1182,6 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes))
 }
 
-/// A small file a job may write beside its work (`$JOB_PROGRESS`,
-/// `$JOB_ERROR_FILE`); `None` if missing or too large.
-async fn read_side_file(path: &Path) -> Option<String> {
-    let meta = tokio::fs::metadata(path).await.ok()?;
-    if meta.len() > SIDE_FILE_MAX {
-        return None;
-    }
-    let bytes = tokio::fs::read(path).await.ok()?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
-}
-
 /// Resolves once cancellation is requested. (Wrapping `wait_for` drops its
 /// non-Send borrow guard, and a dropped sender means "never".)
 async fn cancelled(rx: &mut watch::Receiver<bool>) {
@@ -1177,31 +1205,6 @@ async fn kill_tree(child: &mut tokio::process::Child) {
         // Leader exited; make sure stragglers in the group are gone too.
         unsafe { libc::kill(pgid, libc::SIGKILL) };
     }
-}
-
-/// Regular files under `root`, recursively, as (path, "relative/name").
-/// Symlinks and special files are skipped.
-async fn walk_files(root: &Path) -> std::io::Result<Vec<(PathBuf, String)>> {
-    let mut out = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let mut rd = tokio::fs::read_dir(&dir).await?;
-        while let Some(entry) = rd.next_entry().await? {
-            let ft = entry.file_type().await?;
-            let path = entry.path();
-            if ft.is_dir() {
-                stack.push(path);
-            } else if ft.is_file() {
-                let rel = path.strip_prefix(root).expect("under root");
-                match rel.to_str() {
-                    Some(name) => out.push((path.clone(), name.to_string())),
-                    None => tracing::warn!("skipping non-UTF-8 output file {}", path.display()),
-                }
-            }
-        }
-    }
-    out.sort_by(|a, b| a.1.cmp(&b.1));
-    Ok(out)
 }
 
 async fn clear_dir(dir: &Path) -> std::io::Result<()> {

@@ -139,11 +139,9 @@ impl Worker {
         self.child.id().unwrap_or(0)
     }
 
-    /// Send a job; its log lines go to `log_path` until [`Worker::finish`].
-    pub async fn send(&mut self, request: &Request<'_>, log_path: &Path) -> Result<(), String> {
-        let file =
-            File::create(log_path).map_err(|e| format!("creating {}: {e}", log_path.display()))?;
-        *self.log.lock().unwrap() = Some(file);
+    /// Send a job; its log lines go to `log` until [`Worker::finish`].
+    pub async fn send(&mut self, request: &Request<'_>, log: File) -> Result<(), String> {
+        *self.log.lock().unwrap() = Some(log);
         let mut line = serde_json::to_vec(request).expect("request serializes");
         line.push(b'\n');
         self.stdin

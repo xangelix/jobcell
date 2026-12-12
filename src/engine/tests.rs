@@ -1,6 +1,7 @@
 //! Isolation, end to end on the fake S3 (`testutil.rs`): what a job leaves in
-//! the bucket is never taken for the server's own state. Each test is a
-//! regression test for a finding of the security review; its doc says which.
+//! the bucket or in its work dir is never taken for the server's own state,
+//! and never makes the server read anything else. Each test is a regression
+//! test for a finding of the security review; its doc says which.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -293,4 +294,202 @@ async fn h1_listing_shows_only_real_jobs() {
         .map(|v| v.id)
         .collect();
     assert_eq!(ids, vec![a.id]);
+}
+
+// ------------------------------------------------------------------ H3
+
+/// H3 (review test R5b): the server reads `job.log` and `$JOB_ERROR_FILE`
+/// from the job's work dir. A job that only plants links (say, by unpacking
+/// a tenant's archive) made the server publish a file of its own choosing as
+/// `log_url`, and the server's own environment as the job's `error`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h3_the_server_does_not_follow_links_out_of_the_work_dir() {
+    let (s3, bin, scratch, secrets) = (
+        FakeS3::start(),
+        TempDir::new(),
+        TempDir::new(),
+        TempDir::new(),
+    );
+    let secret = secrets.0.join("callback.key");
+    std::fs::write(&secret, "jcfix-secret-file-canary").unwrap();
+    let cmd = script(
+        &bin,
+        "link-planting-job",
+        &format!(
+            "#!/bin/sh\necho log line\nln -sf {} \"$JOB_WORK_DIR/job.log\"\n\
+             ln -sf /proc/self/environ \"$JOB_ERROR_FILE\"\nexit 1\n",
+            secret.display()
+        ),
+    );
+    let engine = start(&s3, &scratch, &cmd).await;
+    let a = submit(&engine, TENANT, json!({})).await;
+    let v = until(&engine, TENANT, &a.id, 20, |v| v.state == JobState::Failed)
+        .await
+        .expect("the job fails");
+    let error = v.error.clone().unwrap_or_default();
+    let log = s3
+        .object(&format!("jobs/test/{TENANT}/{}/job.log", a.id))
+        .unwrap_or_default();
+    eprintln!(
+        "H3: error {:?}; log {:?}",
+        error.get(..60.min(error.len())),
+        String::from_utf8_lossy(&log)
+    );
+    assert!(
+        !error.contains("PATH="),
+        "the job's error carries the server's environment"
+    );
+    assert!(
+        !contains(&log, "jcfix-secret-file-canary"),
+        "log_url serves a file the job linked to"
+    );
+    assert!(
+        contains(&log, "log line"),
+        "the job's own log is still kept"
+    );
+}
+
+/// H3: a running job's `$JOB_PROGRESS` is shown only if it is a regular
+/// file: not a link to another file, and not a FIFO (opening one for reading
+/// blocked the request until something wrote to it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h3_progress_is_read_only_from_a_regular_file() {
+    let (s3, bin, scratch, other) = (
+        FakeS3::start(),
+        TempDir::new(),
+        TempDir::new(),
+        TempDir::new(),
+    );
+    let elsewhere = other.0.join("elsewhere.json");
+    std::fs::write(&elsewhere, r#"{"from": "outside the work dir"}"#).unwrap();
+    let cmd = script(
+        &bin,
+        "progress-job",
+        &format!(
+            "#!/bin/sh\nif [ \"$(cat \"$JOB_PARAMS\")\" = '\"fifo\"' ]; then\n\
+             rm -f \"$JOB_PROGRESS\"; mkfifo \"$JOB_PROGRESS\"\nelse\n\
+             ln -sf {} \"$JOB_PROGRESS\"\nfi\ntouch \"$JOB_WORK_DIR/ready\"\nexec sleep 30\n",
+            elsewhere.display()
+        ),
+    );
+    let engine = start(&s3, &scratch, &cmd).await;
+    for kind in ["link", "fifo"] {
+        let a = submit(&engine, TENANT, json!(kind)).await;
+        let ready = scratch.0.join(&a.id).join("ready");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !ready.exists() {
+            assert!(Instant::now() < deadline, "the {kind} job never started");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let got = tokio::time::timeout(
+            Duration::from_secs(5),
+            engine.get(TENANT, &a.id, Duration::ZERO),
+        )
+        .await;
+        if got.is_err() {
+            // Unblock the server's read (a writer opens the FIFO), so the
+            // runtime can shut down.
+            let fifo = scratch.0.join(&a.id).join("progress.json");
+            let _ = std::fs::OpenOptions::new().write(true).open(fifo);
+        }
+        eprintln!("H3: {kind}: {got:?}");
+        let v = got
+            .unwrap_or_else(|_| panic!("GET of a job whose progress is a {kind} hung"))
+            .unwrap();
+        assert_eq!(v.state, JobState::Running);
+        assert!(v.progress.is_none(), "{kind}: {:?}", v.progress);
+        engine.cancel(TENANT, &a.id).await.unwrap();
+    }
+}
+
+/// H3: a job that swaps its `job.log` for a FIFO hung the log upload (and
+/// the job's slot) forever. The log is uploaded from the server's own file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h3_a_fifo_in_place_of_the_log_does_not_hang_the_job() {
+    let (s3, bin, scratch) = (FakeS3::start(), TempDir::new(), TempDir::new());
+    let cmd = script(
+        &bin,
+        "fifo-log-job",
+        "#!/bin/sh\necho before the swap\nrm \"$JOB_WORK_DIR/job.log\"\n\
+         mkfifo \"$JOB_WORK_DIR/job.log\"\nexit 3\n",
+    );
+    let engine = start(&s3, &scratch, &cmd).await;
+    let a = submit(&engine, TENANT, json!({})).await;
+    let failed = until(&engine, TENANT, &a.id, 10, |v| v.state == JobState::Failed).await;
+    if failed.is_err() {
+        let fifo = scratch.0.join(&a.id).join("job.log");
+        let _ = std::fs::OpenOptions::new().write(true).open(fifo);
+    }
+    let v = failed.expect("the job fails without hanging");
+    assert!(v.log_url.is_some());
+    let log = s3
+        .object(&format!("jobs/test/{TENANT}/{}/job.log", a.id))
+        .unwrap_or_default();
+    assert!(contains(&log, "before the swap"), "{log:?}");
+}
+
+/// H3: only regular files in `$JOB_OUTPUT_DIR` are results. A link to a
+/// file outside, or a directory that is a link, is skipped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h3_links_in_the_output_dir_are_not_uploaded() {
+    let (s3, bin, scratch, other) = (
+        FakeS3::start(),
+        TempDir::new(),
+        TempDir::new(),
+        TempDir::new(),
+    );
+    std::fs::write(other.0.join("secret.txt"), "jcfix-outside-canary").unwrap();
+    let cmd = script(
+        &bin,
+        "link-output-job",
+        &format!(
+            "#!/bin/sh\necho mine > \"$JOB_OUTPUT_DIR/real.txt\"\n\
+             ln -s {dir}/secret.txt \"$JOB_OUTPUT_DIR/linked.txt\"\n\
+             ln -s {dir} \"$JOB_OUTPUT_DIR/linked-dir\"\n",
+            dir = other.0.display()
+        ),
+    );
+    let engine = start(&s3, &scratch, &cmd).await;
+    let a = submit(&engine, TENANT, json!({})).await;
+    let v = until(&engine, TENANT, &a.id, 20, |v| v.state.is_terminal())
+        .await
+        .expect("the job ends");
+    assert_eq!(v.state, JobState::Succeeded, "{:?}", v.error);
+    let names: Vec<&str> = v.files.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["real.txt"]);
+    let leaked: Vec<String> = s3
+        .keys()
+        .into_iter()
+        .filter(|k| contains(&s3.object(k).unwrap(), "jcfix-outside-canary"))
+        .collect();
+    assert!(leaked.is_empty(), "{leaked:?}");
+}
+
+/// H3 guard: persistent workers still get their job's log and results, now
+/// that the log is the server's own handle (`JOB_MODE=worker`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h3_worker_mode_keeps_the_log_and_results() {
+    let (s3, bin, scratch) = (FakeS3::start(), TempDir::new(), TempDir::new());
+    let cmd = script(
+        &bin,
+        "worker",
+        "#!/bin/sh\necho '{\"ready\": true}'\nwhile read -r line; do\n\
+         out=$(echo \"$line\" | sed -n 's/.*\"output_dir\":\"\\([^\"]*\\)\".*/\\1/p')\n\
+         echo \"working on it\"\necho hi > \"$out/result.txt\"\necho '{\"ok\": true}'\ndone\n",
+    );
+    let mut cfg = testutil::config(&s3, &scratch.0, &cmd);
+    cfg.job_mode = JobMode::Worker;
+    cfg.max_concurrent_jobs = 1;
+    let engine = Engine::start(cfg).await.expect("engine starts");
+    let a = submit(&engine, TENANT, json!({})).await;
+    let v = until(&engine, TENANT, &a.id, 20, |v| v.state.is_terminal())
+        .await
+        .expect("the job ends");
+    assert_eq!(v.state, JobState::Succeeded, "{:?}", v.error);
+    let names: Vec<&str> = v.files.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["result.txt"]);
+    let log = s3
+        .object(&format!("jobs/test/{TENANT}/{}/job.log", a.id))
+        .unwrap_or_default();
+    assert!(contains(&log, "working on it"), "{log:?}");
 }
