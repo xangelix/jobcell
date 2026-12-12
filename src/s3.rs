@@ -261,39 +261,43 @@ impl Client {
 
     /// `CreateMultipartUpload`, the upload recorded as this process's own
     /// from before the request is sent (by key, until its id is known), so a
-    /// sweep never takes it for a leftover.
+    /// sweep never takes it for a leftover. It runs as a task of its own, to
+    /// the end even if the upload is given up meanwhile (its job cancelled):
+    /// then nothing takes the open upload, and dropping it aborts it.
     async fn create_upload(self: &Arc<Self>, key: &str, content_type: &str) -> Result<OpenUpload> {
-        let _creating = Creating::new(self, key);
-        let query = [("uploads", String::new())];
+        let (client, key, content_type) = (self.clone(), key.to_string(), content_type.to_string());
         let what = format!("starting the upload of {key}");
-        let xml = multipart::retry(&what, Error::is_transient, || async {
-            let resp = self
-                .send(
-                    Method::POST,
-                    key,
-                    &query,
-                    EMPTY_SHA256,
-                    &[("content-type", content_type)],
-                    None,
-                )
-                .await?;
-            text(resp).await
-        })
-        .await?;
-        let id = tag(&xml, "UploadId")
-            .filter(|id| !id.is_empty())
-            .ok_or_else(|| Error::Protocol("CreateMultipartUpload answered no UploadId".into()))?;
-        self.live
-            .lock()
-            .unwrap()
-            .open
-            .insert((key.to_string(), id.clone()));
-        Ok(OpenUpload {
-            client: self.clone(),
-            key: key.to_string(),
-            id,
-            closed: false,
-        })
+        let task = tokio::spawn(async move {
+            let _creating = Creating::new(&client, &key);
+            let query = [("uploads", String::new())];
+            let xml = multipart::retry(&what, Error::is_transient, || async {
+                let headers = [("content-type", content_type.as_str())];
+                let resp = client
+                    .send(Method::POST, &key, &query, EMPTY_SHA256, &headers, None)
+                    .await?;
+                text(resp).await
+            })
+            .await?;
+            let id = tag(&xml, "UploadId")
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| {
+                    Error::Protocol("CreateMultipartUpload answered no UploadId".into())
+                })?;
+            client
+                .live
+                .lock()
+                .unwrap()
+                .open
+                .insert((key.clone(), id.clone()));
+            Ok(OpenUpload {
+                client: client.clone(),
+                key,
+                id,
+                closed: false,
+            })
+        });
+        task.await
+            .map_err(|e| Error::Local(format!("starting an upload: {e}")))?
     }
 
     /// `UploadPart`: `range` (offset, length) of `file` as part `n`, signed

@@ -389,6 +389,27 @@ async fn cancelling_a_job_mid_upload_aborts_its_upload() {
     ));
 }
 
+/// A job cancelled while its `CreateMultipartUpload` is in flight: the
+/// request still runs to the end, and the upload it created is aborted at
+/// once (nothing is left for the janitor).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancel_while_the_upload_is_being_created_aborts_it_once_created() {
+    let (s3, bin, scratch) = (FakeS3::start(), TempDir::new(), TempDir::new());
+    let hold = Hold::on(&s3, |r| {
+        r.method == "POST" && param(&r.query, "uploads").is_some()
+    });
+    let engine = start(&s3, &scratch, &writer(&bin, &[("big.bin", 12 * MIB)])).await;
+    let job = submit(&engine, TENANT, json!({})).await;
+    hold.wait_held().await;
+    engine.cancel(TENANT, &job.id).await.unwrap();
+    eventually("the job to be gone", || s3.keys().is_empty()).await;
+    assert!(s3.uploads().is_empty() && s3.aborted().is_empty());
+    hold.release();
+    eventually("the upload to be aborted", || s3.aborted().len() == 1).await;
+    assert!(s3.uploads().is_empty());
+    assert_eq!(count(&s3, |r| is_part(r, 1)), 0);
+}
+
 // ------------------------------------------- outputs in the caller's bucket
 
 /// A signature-looking canary in every presigned URL: it must never show up
