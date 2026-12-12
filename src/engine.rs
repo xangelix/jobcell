@@ -1453,6 +1453,8 @@ impl Engine {
         let write = cell.persist.lock().await;
         let mut final_m = cell.manifest.borrow().clone();
         apply(&mut final_m);
+        // Its outputs are delivered, or being aborted from copies of their own.
+        final_m.forget_output_urls();
         // Its deliverer keeps the manifest until the webhooks are delivered.
         if self.deliverers.lock().unwrap().contains_key(id) {
             webhook::keep_for_delivery(&mut final_m);
@@ -1484,8 +1486,9 @@ impl Engine {
             m.finished_at = Some(t);
             m.expires_at = Some(t);
         });
+        self.abort_outputs(&cell.manifest.borrow(), &cell.delivered.lock().unwrap());
+        cell.manifest.send_modify(Manifest::forget_output_urls);
         let m = cell.manifest.borrow().clone();
-        self.abort_outputs(&m, &cell.delivered.lock().unwrap());
         let delivering =
             self.deliverers.lock().unwrap().contains_key(id) && webhook::next_pending(&m).is_some();
         if delivering {
@@ -1549,8 +1552,9 @@ impl Engine {
                 m.finished_at = Some(t);
                 m.expires_at = Some(t + self.cfg.result_ttl.as_secs());
                 set_state(&mut m, JobState::Failed, t);
-                self.store.put_manifest(&m).await?;
                 self.abort_outputs(&m, &[]);
+                m.forget_output_urls();
+                self.store.put_manifest(&m).await?;
                 if webhook::next_pending(&m).is_some() {
                     owed.push(m);
                 }

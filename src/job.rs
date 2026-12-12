@@ -191,6 +191,20 @@ impl Manifest {
     pub fn is_expired(&self, now: u64) -> bool {
         self.expires_at.is_some_and(|t| t <= now)
     }
+
+    /// Drop the outputs' URLs (`url`, and a multipart output's part,
+    /// completion and abort URLs), keeping their names. Once the job is
+    /// finished nothing reads them again: its outputs are delivered, or
+    /// their aborts already hold their own copies, a finished job is never
+    /// run again, and an idempotent replay compares names only (from the
+    /// key's record). Up to `MAX_OUTPUT_PARTS` of them stay out of every
+    /// later write of the manifest, and of `GET /jobs`' reads.
+    pub fn forget_output_urls(&mut self) {
+        for output in &mut self.outputs {
+            output.url = None;
+            output.multipart = None;
+        }
+    }
 }
 
 /// What the API returns.

@@ -1127,3 +1127,118 @@ async fn a_slow_store_that_keeps_reading_is_not_cut_off() {
         [("PUT /b/huge.bin HTTP/1.1".to_string(), 64 * MIB)]
     );
 }
+
+// ------------------------------------------------- finished jobs' manifests
+
+/// The stored manifest of `id`.
+fn manifest(s3: &FakeS3, id: &str) -> serde_json::Value {
+    let bytes = s3
+        .object(&format!("jobs/test/{TENANT}/{id}/manifest.json"))
+        .expect("a manifest");
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+/// Once a job is finished, its manifest keeps only its outputs' names: no
+/// `url`, no part, completion or abort URLs, whether it succeeded or failed
+/// (its aborts still go out). A replay still compares the names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_finished_job_s_manifest_keeps_only_its_outputs_names() {
+    let (s3, caller, bin, scratch) = (
+        FakeS3::start(),
+        FakeS3::start(),
+        TempDir::new(),
+        TempDir::new(),
+    );
+    let cmd = writer(&bin, &[("big.bin", 12 * MIB), ("small.txt", 5)]);
+    let engine = start_for_outputs(&s3, &scratch, &cmd).await;
+    let outputs = |parts: usize| {
+        vec![
+            multipart_output(
+                "big.bin",
+                caller_upload(&caller, "out/big.bin", PART, parts, true),
+            ),
+            Output {
+                name: "small.txt".into(),
+                url: Some(format!(
+                    "{}/caller/small.txt?X-Amz-Signature={SIG}",
+                    caller.endpoint()
+                )),
+                multipart: None,
+            },
+        ]
+    };
+    // Each under its own Idempotency-Key, `key-{parts}`.
+    let submit = async |parts: usize, outputs: Vec<Output>| {
+        let sub = Submission {
+            outputs,
+            ..Submission::default()
+        };
+        engine
+            .submit(TENANT, sub, Some(format!("key-{parts}")))
+            .await
+    };
+    let names = serde_json::json!([{"name": "big.bin"}, {"name": "small.txt"}]);
+
+    // Succeeded.
+    let ok = submit(3, outputs(3)).await.unwrap().view;
+    let v = finished(&engine, &ok.id).await;
+    assert_eq!(v.state, JobState::Succeeded, "{:?}", v.error);
+    let m = manifest(&s3, &ok.id);
+    assert_eq!(m["outputs"], names, "{m}");
+    assert!(!m.to_string().contains(SIG));
+    // A replay with fresh URLs, and a conflict on other names.
+    let again = submit(3, outputs(4)).await.unwrap();
+    assert!(again.replayed && again.view.id == ok.id);
+    let mut other = outputs(3);
+    other[1].name = "other.txt".into();
+    assert!(matches!(
+        submit(3, other).await,
+        Err(EngineError::Conflict(_))
+    ));
+
+    // Failed (too few part URLs): stripped too, and its upload aborted.
+    let failed = submit(2, outputs(2)).await.unwrap().view;
+    let v = finished(&engine, &failed.id).await;
+    assert_eq!(v.state, JobState::Failed);
+    let m = manifest(&s3, &failed.id);
+    assert_eq!(m["outputs"], names, "{m}");
+    assert!(!m.to_string().contains(SIG));
+    eventually("the abort", || caller.aborted().len() == 1).await;
+}
+
+/// A job given up after interrupted runs (recovery) is finished too: its
+/// manifest drops its outputs' URLs, and its multipart outputs are aborted.
+#[test]
+fn a_job_given_up_at_recovery_drops_its_output_urls() {
+    let (s3, caller, scratch) = (FakeS3::start(), FakeS3::start(), TempDir::new());
+    let id = format!("test.{}", uuid::Uuid::now_v7());
+    let mp = caller_upload(&caller, "out/big.bin", PART, 3, true);
+    let interrupted = serde_json::json!({
+        "id": id, "tenant": TENANT, "state": "uploading", "params": {}, "attempts": 3,
+        "created_at": now(), "outputs": [{"name": "big.bin", "multipart": mp}],
+    });
+    let key = format!("jobs/test/{TENANT}/{id}/manifest.json");
+    let mut cfg = testutil::config(&s3, &scratch.0, "true", None);
+    cfg.input_allow_private = true;
+    let rt = runtime();
+    rt.block_on(async {
+        // A first start makes the bucket; the manifest is put in as a
+        // previous process left it.
+        drop(Engine::start(cfg.clone()).await.unwrap());
+        let store = Store::new(&cfg).unwrap();
+        let m: Manifest = serde_json::from_value(interrupted).unwrap();
+        store.put_manifest(&m).await.unwrap();
+        assert!(s3.object(&key).is_some());
+        let _engine = Engine::start(cfg.clone()).await.unwrap();
+        let m = manifest(&s3, &id);
+        assert_eq!(m["state"], "failed", "{m}");
+        assert_eq!(
+            m["outputs"],
+            serde_json::json!([{"name": "big.bin"}]),
+            "{m}"
+        );
+        assert!(!m.to_string().contains(SIG));
+        eventually("the abort", || caller.aborted().len() == 1).await;
+    });
+    rt.shutdown_background();
+}
