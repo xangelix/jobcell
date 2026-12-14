@@ -354,6 +354,50 @@ fn the_payload_is_a_thin_envelope() {
     );
 }
 
+/// A failed job's body carries its failure's `by`, `code` and `retryable`
+/// (`null` included), never its message or details, and the same bytes on
+/// every attempt. Other states' bodies, and a failed job's without a
+/// failure, are as they were: no `failure` key.
+#[test]
+fn a_failed_job_s_payload_carries_only_by_code_and_retryable() {
+    let mut m = manifest(Some(callback(&[JobState::Running, JobState::Failed])));
+    note(&mut m, JobState::Running, 1_765_500_010);
+    m.error = Some("line 3: bad header (job exited with exit status: 2)".into());
+    note(&mut m, JobState::Failed, 1_765_500_020);
+    let deliveries = m.callback.clone().unwrap().deliveries;
+    let without = payload(&m, &deliveries[1]);
+    assert!(!String::from_utf8(without).unwrap().contains("failure"));
+
+    m.failure = Some(
+        crate::failure::from_job(
+            br#"{"code": "input.invalid", "retryable": false, "message": "jcwh-message",
+                 "details": {"secret-ish": "jcwh-details"}}"#,
+        )
+        .unwrap(),
+    );
+    let body = payload(&m, &deliveries[1]);
+    assert_eq!(
+        std::str::from_utf8(&body).unwrap(),
+        format!(
+            r#"{{"type":"job.failed","timestamp":"2025-12-12T00:40:20Z","data":{{"id":"{JOB_A}","state":"failed","error":"line 3: bad header (job exited with exit status: 2)","failure":{{"by":"job","code":"input.invalid","retryable":false}},"created_at":1765500000,"updated_at":1765500020}}}}"#
+        )
+    );
+    assert_eq!(
+        payload(&m, &deliveries[1]),
+        body,
+        "the same bytes every attempt"
+    );
+    let running = payload(&m, &deliveries[0]);
+    assert!(!String::from_utf8(running).unwrap().contains("failure"));
+
+    m.failure = Some(crate::failure::Code::Timeout.because("timed out").failure());
+    let body: serde_json::Value = serde_json::from_slice(&payload(&m, &deliveries[1])).unwrap();
+    assert_eq!(
+        body["data"]["failure"],
+        serde_json::json!({"by": "jobcell", "code": "jobcell.timeout", "retryable": null})
+    );
+}
+
 #[test]
 fn each_listed_state_is_noted_once_in_order() {
     let mut m = manifest(Some(callback(&[

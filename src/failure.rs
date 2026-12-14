@@ -45,6 +45,26 @@ pub struct Failure {
     pub details: Option<Map<String, Value>>,
 }
 
+/// What a webhook carries of a failure: `by`, `code` and `retryable`. The
+/// rest (its message and details) is for `GET /jobs/{id}`.
+#[derive(Serialize, Debug)]
+pub struct Summary<'a> {
+    pub by: By,
+    pub code: &'a str,
+    /// Always written: `null` when unknown.
+    pub retryable: Option<bool>,
+}
+
+impl Failure {
+    pub fn summary(&self) -> Summary<'_> {
+        Summary {
+            by: self.by,
+            code: &self.code,
+            retryable: self.retryable,
+        }
+    }
+}
+
 /// jobcell's own failure codes, each with its `retryable`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Code {

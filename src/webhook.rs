@@ -428,20 +428,28 @@ struct EnvelopeData<'a> {
     id: &'a str,
     state: JobState,
     error: Option<&'a str>,
+    /// A failed job's failure, if it has one: only `by`, `code` and
+    /// `retryable`. Absent otherwise, so other bodies are as they were.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure: Option<crate::failure::Summary<'a>>,
     created_at: u64,
     updated_at: u64,
 }
 
 /// A delivery's body: a thin envelope in Standard Webhooks' recommended
 /// shape, `{"type": "job.<state>", "timestamp": <RFC 3339>, "data": {"id",
-/// "state", "error", "created_at", "updated_at"}}`. No outputs or URLs: the
-/// receiver calls `GET /jobs/{id}` for those. It depends only on the manifest
-/// and the delivery, so every attempt sends the same bytes.
+/// "state", "error", "failure", "created_at", "updated_at"}}`. No outputs or
+/// URLs, and of a failure only `{by, code, retryable}`: the receiver calls
+/// `GET /jobs/{id}` for the rest. It depends only on the manifest and the
+/// delivery, so every attempt sends the same bytes.
 pub fn payload(m: &Manifest, d: &Delivery) -> Vec<u8> {
-    let error = if d.event == JobState::Failed {
-        m.error.as_deref()
+    let (error, failure) = if d.event == JobState::Failed {
+        (
+            m.error.as_deref(),
+            m.failure.as_ref().map(crate::failure::Failure::summary),
+        )
     } else {
-        None
+        (None, None)
     };
     let envelope = Envelope {
         kind: format!("job.{}", d.event.as_str()),
@@ -450,6 +458,7 @@ pub fn payload(m: &Manifest, d: &Delivery) -> Vec<u8> {
             id: &m.id,
             state: d.event,
             error,
+            failure,
             created_at: m.created_at,
             updated_at: d.at,
         },

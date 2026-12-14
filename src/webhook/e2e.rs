@@ -283,6 +283,86 @@ async fn a_failed_job_sends_its_error() {
     assert_signed(&reqs[0], &view.callback_secret.unwrap());
 }
 
+/// An executable shell script `name` with `body`, in `bin`.
+fn job_script(bin: &TempDir, name: &str, body: &str) -> String {
+    let script = bin.0.join(name);
+    std::fs::write(&script, body).unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+    script.to_str().unwrap().to_string()
+}
+
+/// A failed job's webhook carries its failure thinly, `{by, code,
+/// retryable}`, and the same bytes on a retry; its message and details
+/// are only in `GET /jobs/{id}`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_job_s_webhook_carries_only_by_code_and_retryable() {
+    let (s3, rx, bin) = (FakeS3::start(), Receiver::start(), TempDir::new());
+    fail_once(&rx, 204);
+    let cmd = job_script(
+        &bin,
+        "fails",
+        "#!/bin/sh\nprintf '%s' '{\"code\": \"input.invalid\", \"retryable\": false, \
+         \"message\": \"jcwh-message\", \"details\": {\"field\": \"jcwh-details\"}}' \
+         > \"$JOB_FAILURE\"\nexit 2\n",
+    );
+    let h = start(&s3, &cmd, loopback(), Clock::manual(now())).await;
+    let view = submit(&h, &rx.url("/failed"), None).await;
+    let first = until(&h.engine, &view.id, "the first attempt", |v| {
+        attempts(v) == 1
+    })
+    .await;
+    h.clock
+        .advance(first.deliveries[0].next_attempt_at.unwrap() - h.clock.now());
+    let done = until(&h.engine, &view.id, "the retry", settled).await;
+    assert_eq!(done.deliveries[0].status, DeliveryStatus::Delivered);
+    let reqs = rx.requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].body, reqs[1].body, "the same bytes every attempt");
+    let b = body(&reqs[0]);
+    assert_eq!(
+        (b["data"]["error"].as_str(), &b["data"]["failure"]),
+        (
+            Some("job exited with exit status: 2"),
+            &serde_json::json!({"by": "job", "code": "input.invalid", "retryable": false})
+        )
+    );
+    let raw = String::from_utf8(reqs[0].body.clone()).unwrap();
+    assert!(!raw.contains("jcwh-"), "{raw}");
+    let f = done.failure.expect("GET shows the whole failure");
+    assert_eq!(
+        (
+            f.message.as_deref(),
+            f.details.map(serde_json::Value::Object)
+        ),
+        (
+            Some("jcwh-message"),
+            Some(serde_json::json!({"field": "jcwh-details"}))
+        )
+    );
+    assert_signed(&reqs[1], &view.callback_secret.unwrap());
+}
+
+/// jobcell's own failure goes out the same way (`retryable` null when
+/// unknown).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jobcell_s_failure_goes_out_in_the_webhook() {
+    let (s3, rx, bin) = (FakeS3::start(), Receiver::start(), TempDir::new());
+    let missing = bin.0.join("no-such-job");
+    let h = start(&s3, missing.to_str().unwrap(), loopback(), Clock::System).await;
+    let view = submit(&h, &rx.url("/jobcell"), None).await;
+    until(&h.engine, &view.id, "the delivery", |v| {
+        settled(v) && !v.deliveries.is_empty()
+    })
+    .await;
+    let b = body(&received(&rx, 1).await[0]);
+    assert_eq!(
+        b["data"]["failure"],
+        serde_json::json!({"by": "jobcell", "code": "jobcell.start_failed", "retryable": null})
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_retry_reuses_the_delivery_id_and_body() {
     let (s3, rx) = (FakeS3::start(), Receiver::start());
@@ -493,6 +573,8 @@ async fn a_cancelled_job_is_notified_then_deleted() {
         (b["type"].as_str(), b["data"]["id"].as_str()),
         (Some("job.cancelled"), Some(view.id.as_str()))
     );
+    // Cancelled is a state of its own, not a failure.
+    assert!(b["data"].get("failure").is_none(), "{b}");
     assert_signed(&reqs[0], &view.callback_secret.unwrap());
     // Gone from the API at once, and from the bucket once delivered.
     assert!(matches!(
