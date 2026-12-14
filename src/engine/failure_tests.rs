@@ -357,6 +357,131 @@ async fn inputs_fail_with_their_own_codes() {
     }
 }
 
+/// No log line of `id`'s says it retried: a refusal fails at once.
+fn no_retry(id: &str) {
+    let logs = testutil::logs();
+    let retried: Vec<&str> = logs
+        .lines()
+        .filter(|l| l.contains(id) && l.contains("retrying"))
+        .collect();
+    assert!(retried.is_empty(), "{retried:?}");
+}
+
+/// The words a failure's `error` holds.
+fn text(e: &Cause) -> &str {
+    &e.message
+}
+
+/// The address guard's refusals are the submitter's (`retryable: false`)
+/// and fail at once: a name that resolves only to non-public addresses (as
+/// `localhost` does), for an input, a declared output, and a part of a
+/// multipart one. Never `unreachable`, which a client may resubmit forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_address_guard_s_refusals_are_the_submitter_s() {
+    testutil::logs();
+    let (s3, bin, scratch) = (FakeS3::start(), TempDir::new(), TempDir::new());
+    let engine = start(&s3, &scratch, &writer(&bin), |_| {}).await;
+    let port = s3.endpoint().rsplit(':').next().unwrap().to_string();
+    let at = |name: &str| format!("http://localhost:{port}/caller/{name}");
+    let input = submitted(&engine, with_inputs("a.bin", at("a.bin"))).await;
+    let put = Output {
+        name: "o.bin".into(),
+        url: Some(at("o.bin")),
+        multipart: None,
+    };
+    let output = submitted(&engine, with_output("o.bin:10", put)).await;
+    let parts = Output {
+        name: "p.bin".into(),
+        url: None,
+        multipart: Some(Arc::new(MultipartOutput {
+            part_size: 5 * 1024 * 1024,
+            part_urls: vec![format!("{}?partNumber=1&uploadId=u", at("p.bin"))],
+            complete_url: format!("{}?uploadId=u", at("p.bin")),
+            abort_url: None,
+        })),
+    };
+    let part = submitted(&engine, with_output("p.bin:10", parts)).await;
+    let refused = "error sending request: client error (Connect): dns error: error resolving DNS: localhost resolves \
+                   only to non-public addresses (INPUT_ALLOW_PRIVATE is off)";
+    for (id, error, code) in [
+        (
+            &input.id,
+            format!("fetching input a.bin ({}): {refused}", at("a.bin")),
+            "jobcell.input.refused",
+        ),
+        (
+            &output.id,
+            format!("delivering output o.bin ({}): {refused}", at("o.bin")),
+            "jobcell.upload.refused",
+        ),
+        (
+            &part.id,
+            format!("output p.bin: part 1 of 1 ({}): {refused}", at("p.bin")),
+            "jobcell.upload.refused",
+        ),
+    ] {
+        let v = ended(&engine, id).await;
+        failed_by_jobcell(&v, &error, code, Some(false));
+        no_retry(id);
+    }
+}
+
+/// A redirect to a non-public address, and one to a name that resolves only
+/// to one, are refused too, and at once: the first request is the only one.
+/// (A host taken to loopback past the guard stands in for a public store.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn redirects_the_guard_refuses_are_the_submitter_s() {
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (counted, target) = (hits.clone(), FakeS3::start());
+    let port = target.endpoint().rsplit(':').next().unwrap().to_string();
+    let to = port.clone();
+    let server = testutil::Server::start(Arc::new(move |req: &Request| {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let host = if req.path == "/literal" {
+            "127.0.0.1"
+        } else {
+            "localhost"
+        };
+        Response::status(302).header("location", &format!("http://{host}:{to}/x"))
+    }));
+    let client = crate::fetch::client_resolving(false, "store.example.com", server.addr);
+    for (path, refusal) in [
+        (
+            "/literal",
+            "error following redirect: redirect to a non-public address".to_string(),
+        ),
+        (
+            "/name",
+            "error sending request: client error (Connect): dns error: error resolving DNS: localhost resolves only \
+             to non-public addresses (INPUT_ALLOW_PRIVATE is off)"
+                .to_string(),
+        ),
+    ] {
+        let root = TempDir::new();
+        std::fs::create_dir_all(root.0.join("job/in")).unwrap();
+        let url = format!("http://store.example.com:{}{path}", server.addr.port());
+        let input = crate::job::Input {
+            name: "a.bin".into(),
+            url: url.clone(),
+        };
+        let before = hits.load(std::sync::atomic::Ordering::SeqCst);
+        let fetched = crate::fetch::fetch_all(
+            &client,
+            &[input],
+            (&root.0, crate::safefs::Perms::umask(0o666)),
+            std::path::Path::new("job/in"),
+            0,
+            std::path::Path::new("job/progress.json"),
+        )
+        .await;
+        let e = fetched.expect_err("the guard refuses it");
+        assert_eq!(text(&e), format!("fetching input a.bin ({url}): {refusal}"));
+        assert_eq!(e.code, Code::InputRefused);
+        let once = hits.load(std::sync::atomic::Ordering::SeqCst) - before;
+        assert_eq!(once, 1, "{path}: tried again");
+    }
+}
+
 // ---------------------------------------------------------------- uploads
 
 /// Declared outputs to the caller's store: a refusal (of a `PUT`, of a

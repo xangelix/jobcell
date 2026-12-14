@@ -39,11 +39,17 @@ const MAX_REDIRECTS: usize = 10;
 
 /// The client for fetching inputs: redirects followed, each one checked.
 pub fn client(allow_private: bool) -> reqwest::Client {
+    client_builder(allow_private)
+        .build()
+        .expect("static reqwest config")
+}
+
+fn client_builder(allow_private: bool) -> reqwest::ClientBuilder {
     let redirects = reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= MAX_REDIRECTS {
             attempt.error("too many redirects")
         } else if !allow_private && literal_non_public(attempt.url()) {
-            attempt.error("redirect to a non-public address")
+            attempt.error(Refused("redirect to a non-public address".into()))
         } else {
             attempt.follow()
         }
@@ -58,8 +64,54 @@ pub fn client(allow_private: bool) -> reqwest::Client {
         .no_proxy()
         .connect_timeout(Duration::from_secs(30))
         .user_agent(concat!("jobcell/", env!("CARGO_PKG_VERSION")))
+}
+
+/// [`client`], with `host` taken to `addr` past the guard: in a test, a
+/// public host on loopback (nothing else in it changes).
+#[cfg(test)]
+pub fn client_resolving(allow_private: bool, host: &str, addr: SocketAddr) -> reqwest::Client {
+    client_builder(allow_private)
+        .resolve(host, addr)
         .build()
         .expect("static reqwest config")
+}
+
+/// The address guard's refusal: a name that resolves only to addresses it
+/// refuses, or a redirect to one. Worded as before (it was a plain string);
+/// its own type tells it from a network error, so it fails at once (another
+/// attempt can't change it) and is the submitter's (`retryable: false`).
+pub(crate) struct Refused(pub(crate) String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// As the plain string's was.
+impl std::fmt::Debug for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// Whether the guard refused `e`'s request: a [`Refused`] anywhere in its
+/// chain (an `io::Error` holding one included).
+pub(crate) fn refused_by_guard(e: &(dyn std::error::Error + 'static)) -> bool {
+    let mut next = Some(e);
+    while let Some(e) = next {
+        let held = e
+            .downcast_ref::<std::io::Error>()
+            .and_then(|io| io.get_ref())
+            .is_some_and(|inner| inner.is::<Refused>());
+        if e.is::<Refused>() || held {
+            return true;
+        }
+        next = e.source();
+    }
+    false
 }
 
 /// The client for delivering outputs (`PUT`, `POST`, `DELETE` to a
@@ -325,7 +377,14 @@ async fn put_output(
                 }
                 msg
             }
-            Some(Err(e)) => format!("delivering {what}: {}", error_chain(&e.without_url())),
+            Some(Err(e)) => {
+                let refused = refused_by_guard(&e);
+                let msg = format!("delivering {what}: {}", error_chain(&e.without_url()));
+                if refused {
+                    return Err(Code::UploadRefused.because(msg));
+                }
+                msg
+            }
         };
         if attempt >= ATTEMPTS {
             return Err(Code::UploadUnreachable.because(failure));
@@ -481,8 +540,13 @@ impl Attempt {
         Attempt(msg, false)
     }
 
+    /// No answer: worth another attempt, unless the guard refused it.
     fn network(what: &str, e: reqwest::Error) -> Self {
-        Attempt(format!("{what}: {}", error_chain(&e.without_url())), true)
+        let transient = !refused_by_guard(&e);
+        Attempt(
+            format!("{what}: {}", error_chain(&e.without_url())),
+            transient,
+        )
     }
 
     fn stalled(what: &str, idle: Duration) -> Self {
@@ -516,7 +580,8 @@ impl Attempt {
 }
 
 enum Failure {
-    /// Retrying won't help (a 4xx: expired link, missing object; a limit).
+    /// Retrying won't help (a 4xx: expired link, missing object; a limit;
+    /// an address the guard refuses).
     Permanent(Cause),
     Transient(Cause),
 }
@@ -537,10 +602,13 @@ async fn fetch_one(
         .await
         // `without_url`: reqwest's errors embed the full URL, signature and all.
         .map_err(|e| {
-            Failure::Transient(Code::InputUnreachable.because(format!(
-                "fetching {what}: {}",
-                error_chain(&e.without_url())
-            )))
+            let refused = refused_by_guard(&e);
+            let msg = format!("fetching {what}: {}", error_chain(&e.without_url()));
+            if refused {
+                Failure::Permanent(Code::InputRefused.because(msg))
+            } else {
+                Failure::Transient(Code::InputUnreachable.because(msg))
+            }
         })?;
     let status = resp.status();
     if !status.is_success() {
@@ -685,7 +753,7 @@ impl Resolve for GuardedResolver {
                 }
             };
             if addrs.is_empty() {
-                return Err(match policy {
+                return Err(Box::new(Refused(match policy {
                     AddrPolicy::Inputs { .. } => format!(
                         "{host} resolves only to non-public addresses (INPUT_ALLOW_PRIVATE is off)"
                     ),
@@ -693,8 +761,8 @@ impl Resolve for GuardedResolver {
                     AddrPolicy::Callbacks(_) => "the callback host resolves only to refused \
                                                  addresses (non-public and not in CALLBACK_ALLOW)"
                         .to_string(),
-                }
-                .into());
+                }))
+                    as Box<dyn std::error::Error + Send + Sync>);
             }
             Ok(Box::new(addrs.into_iter()) as Addrs)
         })
