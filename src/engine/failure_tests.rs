@@ -539,6 +539,269 @@ async fn an_upload_past_its_deadline_is_jobcell_s() {
     );
 }
 
+// ------------------------------------------------------- the job's own
+
+/// A canary in every invalid failure below: no log line may hold it.
+const CANARY: &str = "jcfail-canary";
+
+/// The one log line saying why `id`'s failure was ignored.
+fn ignored_once(logs: &str, id: &str, what: &str, why: &str) {
+    let lines: Vec<&str> = logs
+        .lines()
+        .filter(|l| l.contains(id) && l.contains(what))
+        .collect();
+    assert_eq!(lines.len(), 1, "{id}: {lines:?}");
+    assert!(
+        lines[0].ends_with(&format!("{what}: {why}")),
+        "{}",
+        lines[0]
+    );
+}
+
+/// A job that fails on its own gives its failure in `$JOB_FAILURE`: `by`
+/// is the server's (the file's own `by` is ignored), and `error` is as
+/// ever, from `$JOB_ERROR_FILE` when it wrote both. A job that succeeds
+/// has none, whatever it wrote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_s_failure_file_is_its_failure() {
+    let (s3, bin, scratch) = (FakeS3::start(), TempDir::new(), TempDir::new());
+    let cmd = script(
+        &bin,
+        "failing",
+        "#!/bin/sh\ncase \"$(tr -d '\"' < \"$JOB_PARAMS\")\" in\n\
+         both) echo 'line 3: bad header' > \"$JOB_ERROR_FILE\"\n\
+         printf '%s' '{\"code\": \"input.invalid\", \"retryable\": false, \"message\": \"the \
+         header on line 3\", \"details\": {\"line\": 3}, \"by\": \"jobcell\"}' > \"$JOB_FAILURE\"\n\
+         exit 2 ;;\n\
+         only) printf '%s' '{\"code\": \"tool.crashed\"}' > \"$JOB_FAILURE\"; exit 70 ;;\n\
+         *) printf '%s' '{\"code\": \"tool.crashed\"}' > \"$JOB_FAILURE\" ;;\nesac\n",
+    );
+    let engine = start(&s3, &scratch, &cmd, |_| {}).await;
+    let (both, only, ok) = (
+        submit(&engine, TENANT, json!("both")).await,
+        submit(&engine, TENANT, json!("only")).await,
+        submit(&engine, TENANT, json!("ok")).await,
+    );
+    let v = ended(&engine, &both.id).await;
+    assert_eq!(
+        (v.state, v.error.as_deref()),
+        (
+            JobState::Failed,
+            Some("line 3: bad header (job exited with exit status: 2)")
+        )
+    );
+    assert_eq!(
+        serde_json::to_value(&v).unwrap()["failure"],
+        json!({"by": "job", "code": "input.invalid", "retryable": false,
+               "message": "the header on line 3", "details": {"line": 3}})
+    );
+    let v = ended(&engine, &only.id).await;
+    assert_eq!(v.error.as_deref(), Some("job exited with exit status: 70"));
+    assert_eq!(
+        serde_json::to_value(&v).unwrap()["failure"],
+        json!({"by": "job", "code": "tool.crashed", "retryable": null})
+    );
+    let v = ended(&engine, &ok.id).await;
+    assert_eq!(v.state, JobState::Succeeded, "{:?}", v.error);
+    assert!(v.failure.is_none());
+}
+
+/// When jobcell ends the job itself, its failure stands and the job's file
+/// isn't read: a timeout, and an upload refused after the command
+/// succeeded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jobcell_s_failure_stands_over_the_job_s() {
+    let (s3, caller, bin) = (FakeS3::start(), FakeS3::start(), TempDir::new());
+    let cmd = script(
+        &bin,
+        "writes-a-failure",
+        "#!/bin/sh\nprintf '%s' '{\"code\": \"mine.instead\"}' > \"$JOB_FAILURE\"\n\
+         echo x > \"$JOB_OUTPUT_DIR/out.bin\"\nif [ \"$(cat \"$JOB_PARAMS\")\" = '\"slow\"' ]; \
+         then exec sleep 30; fi\n",
+    );
+    let scratch = TempDir::new();
+    let engine = start(&s3, &scratch, &cmd, |c| {
+        c.job_timeout = Duration::from_secs(2)
+    })
+    .await;
+    let a = submit(&engine, TENANT, json!("slow")).await;
+    let v = ended(&engine, &a.id).await;
+    failed_by_jobcell(&v, "timed out after 2s", "jobcell.timeout", None);
+
+    fail(&caller, 1, is_put("/caller/out.bin"), || {
+        Response::status(403)
+    });
+    let scratch = TempDir::new();
+    let engine = start(&s3, &scratch, &cmd, |c| c.input_allow_private = true).await;
+    let url = format!("{}/caller/out.bin", caller.endpoint());
+    let output = Output {
+        name: "out.bin".into(),
+        url: Some(url.clone()),
+        multipart: None,
+    };
+    let a = submitted(&engine, with_output("fast", output)).await;
+    let v = ended(&engine, &a.id).await;
+    failed_by_jobcell(
+        &v,
+        &format!("delivering output out.bin ({url}): HTTP 403 Forbidden"),
+        "jobcell.upload.refused",
+        Some(false),
+    );
+}
+
+/// A `$JOB_FAILURE` that isn't valid is ignored: no failure, `error`
+/// unchanged, and one log line that says why without any of its content.
+/// Not JSON, a jobcell code, an invalid code, a wrong type, a link to a
+/// valid file elsewhere, a FIFO, and a file over 16 KiB.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_failure_files_are_ignored() {
+    testutil::logs();
+    let (s3, bin, scratch, outside) = (
+        FakeS3::start(),
+        TempDir::new(),
+        TempDir::new(),
+        TempDir::new(),
+    );
+    let valid = outside.0.join("valid.json");
+    std::fs::write(
+        &valid,
+        format!(r#"{{"code": "from.elsewhere", "message": "{CANARY}"}}"#),
+    )
+    .unwrap();
+    let cmd = script(
+        &bin,
+        "invalid",
+        &format!(
+            "#!/bin/sh\nf=\"$JOB_FAILURE\"\ncase \"$(tr -d '\"' < \"$JOB_PARAMS\")\" in\n\
+             garbage) printf '{CANARY} not json' > \"$f\" ;;\n\
+             reserved) printf '%s' '{{\"code\": \"jobcell.timeout\", \"message\": \"{CANARY}\"}}' \
+             > \"$f\" ;;\n\
+             badcode) printf '%s' '{{\"code\": \"Not-Valid {CANARY}\"}}' > \"$f\" ;;\n\
+             types) printf '%s' '{{\"code\": \"x\", \"retryable\": \"{CANARY}\"}}' > \"$f\" ;;\n\
+             link) ln -s {valid} \"$f\" ;;\n\
+             fifo) mkfifo \"$f\" ;;\n\
+             big) printf '{{\"code\": \"x\", \"message\": \"%s{CANARY}\"}}' \
+             \"$(head -c 16384 /dev/zero | tr '\\0' a)\" > \"$f\" ;;\n\
+             esac\nexit 1\n",
+            valid = valid.display()
+        ),
+    );
+    let engine = start(&s3, &scratch, &cmd, |_| {}).await;
+    let not_a_file = "it is not a regular file the server can read without following a link";
+    let cases = [
+        ("garbage", "it is not valid JSON"),
+        (
+            "reserved",
+            "its code starts with jobcell., which only jobcell gives",
+        ),
+        (
+            "badcode",
+            "its code is not lowercase segments of a-z, 0-9 and _ joined by dots, at most 64 \
+             characters",
+        ),
+        ("types", "its retryable is not true, false or null"),
+        ("link", not_a_file),
+        ("fifo", not_a_file),
+        ("big", "it is larger than 16 KiB"),
+    ];
+    let mut jobs = vec![];
+    for (kind, why) in cases {
+        jobs.push((submit(&engine, TENANT, json!(kind)).await.id, kind, why));
+    }
+    for (id, kind, _) in &jobs {
+        let v = ended(&engine, id).await;
+        assert_eq!(
+            (v.state, v.error.as_deref()),
+            (JobState::Failed, Some("job exited with exit status: 1")),
+            "{kind}"
+        );
+        assert!(v.failure.is_none(), "{kind}: {:?}", v.failure);
+    }
+    let logs = testutil::logs();
+    for (id, _, why) in &jobs {
+        ignored_once(&logs, id, "ignoring the job's $JOB_FAILURE", why);
+    }
+    assert!(
+        !logs.contains(CANARY),
+        "a log line holds a failure's content"
+    );
+}
+
+/// Worker mode: the failure rides the reply (`{"ok": false, "error",
+/// "failure"}`) and is checked as `$JOB_FAILURE` is. One that isn't valid
+/// is ignored, and logged without its content; one nested too deep to read
+/// never costs the reply itself (its `error` still counts); an `ok: true`
+/// reply's is never read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_s_reply_carries_its_failure() {
+    testutil::logs();
+    let (s3, bin, scratch) = (FakeS3::start(), TempDir::new(), TempDir::new());
+    let cmd = script(
+        &bin,
+        "worker",
+        &format!(
+            "#!/bin/sh\necho '{{\"ready\": true}}'\nwhile read -r line; do\n\
+             p=$(echo \"$line\" | sed -n 's/.*\"params\":\"\\([^\"]*\\)\".*/\\1/p')\n\
+             case \"$(tr -d '\"' < \"$p\")\" in\n\
+             given) echo '{{\"ok\": false, \"error\": \"bad input\", \"failure\": {{\"code\": \
+             \"input.invalid\", \"retryable\": false, \"details\": {{\"field\": \"lang\"}}}}}}' ;;\n\
+             reserved) echo '{{\"ok\": false, \"error\": \"bad input\", \"failure\": {{\"code\": \
+             \"jobcell.timeout\", \"message\": \"{CANARY}\"}}}}' ;;\n\
+             shape) echo '{{\"ok\": false, \"failure\": [\"{CANARY}\"]}}' ;;\n\
+             big) printf '{{\"ok\": false, \"failure\": {{\"code\": \"x\", \"message\": \
+             \"%s{CANARY}\"}}}}\\n' \"$(head -c 17000 /dev/zero | tr '\\0' a)\" ;;\n\
+             deep) printf '{{\"ok\": false, \"error\": \"bad input\", \"failure\": {{\"code\": \
+             \"x\", \"details\": {{\"{CANARY}\": %s1%s}}}}}}\\n' \"$(printf '%200s' '' | tr ' ' '[')\" \
+             \"$(printf '%200s' '' | tr ' ' ']')\" ;;\n\
+             *) echo '{{\"ok\": true, \"failure\": {{\"code\": \"never.read\"}}}}' ;;\n\
+             esac\ndone\n"
+        ),
+    );
+    let engine = start(&s3, &scratch, &cmd, |c| {
+        c.job_mode = JobMode::Worker;
+        c.max_concurrent_jobs = 1;
+    })
+    .await;
+    let mut jobs = vec![];
+    for kind in ["given", "reserved", "shape", "big", "deep", "fine"] {
+        jobs.push(submit(&engine, TENANT, json!(kind)).await.id);
+    }
+    let v = ended(&engine, &jobs[0]).await;
+    assert_eq!(v.error.as_deref(), Some("bad input (job failed)"));
+    assert_eq!(
+        serde_json::to_value(&v).unwrap()["failure"],
+        json!({"by": "job", "code": "input.invalid", "retryable": false,
+               "details": {"field": "lang"}})
+    );
+    let what = "ignoring the failure in the worker's reply";
+    for (id, error, why) in [
+        (
+            &jobs[1],
+            "bad input (job failed)",
+            "its code starts with jobcell., which only jobcell gives",
+        ),
+        (&jobs[2], "job failed", "it is not a JSON object"),
+        (&jobs[3], "job failed", "it is larger than 16 KiB"),
+        (
+            &jobs[4],
+            "bad input (job failed)",
+            "it can't be read (nested more than 128 levels deep, or given twice)",
+        ),
+    ] {
+        let v = ended(&engine, id).await;
+        assert_eq!(
+            (v.state, v.error.as_deref()),
+            (JobState::Failed, Some(error))
+        );
+        assert!(v.failure.is_none(), "{:?}", v.failure);
+        ignored_once(&testutil::logs(), id, what, why);
+    }
+    let v = ended(&engine, &jobs[5]).await;
+    assert_eq!(v.state, JobState::Succeeded, "{:?}", v.error);
+    assert!(v.failure.is_none());
+    assert!(!testutil::logs().contains(CANARY));
+}
+
 // --------------------------------------------------------------- manifests
 
 /// A manifest written before `failure` existed reads back unchanged: its

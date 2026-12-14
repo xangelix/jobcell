@@ -35,8 +35,10 @@ use crate::webhook::{self, Answer, Clock};
 use crate::worker::{self, Worker};
 
 const KILL_GRACE: Duration = Duration::from_secs(15);
-/// The most of `$JOB_PROGRESS` / `$JOB_ERROR_FILE` the server reads.
+/// The most of `$JOB_PROGRESS` / `$JOB_ERROR_FILE` / `$JOB_FAILURE` the
+/// server reads (and of a worker reply's `failure`).
 const SIDE_FILE_MAX: u64 = 16 * 1024;
+const _: () = assert!(SIDE_FILE_MAX == 16 * 1024, "logs and the README say 16 KiB");
 /// Why a server with a webhook key and no `JOB_USER` doesn't start.
 const WEBHOOKS_NEED_A_JOB_USER: &str = "CALLBACK_KEY_FILE is set, but JOB_USER isn't: jobs \
      would run as the server's own user, so a job could read the key file and sign webhooks for \
@@ -212,6 +214,8 @@ struct JobPaths<'a> {
     output_dir: PathBuf,
     progress: PathBuf,
     error_file: PathBuf,
+    /// `$JOB_FAILURE` (one-shot jobs; a worker replies with its failure).
+    failure: PathBuf,
     /// `job.log`, the job's stdout and stderr. The server keeps this handle
     /// and uploads the log from it, whatever the job does to the path.
     log: std::fs::File,
@@ -306,7 +310,8 @@ enum Failed {
     /// stands, set where the failure happened.
     Jobcell(Cause),
     /// It failed on its own (a non-zero exit, `ok: false` from a worker):
-    /// its `error` as ever, and no failure of jobcell's.
+    /// its `error` as ever, and the failure it gave (`$JOB_FAILURE`, or its
+    /// worker's reply), if a valid one.
     Job {
         error: String,
         failure: Option<Failure>,
@@ -1178,6 +1183,7 @@ impl Engine {
             output_dir: workdir.join("out"),
             progress: workdir.join("progress.json"),
             error_file: workdir.join("error.txt"),
+            failure: workdir.join("failure.json"),
             log: match log {
                 Ok(log) => log,
                 Err(e) => return Code::Params.because(format!("writing params: {e}")).into(),
@@ -1322,6 +1328,7 @@ impl Engine {
                 .env("JOB_OUTPUT_DIR", &p.output_dir)
                 .env("JOB_PROGRESS", &p.progress)
                 .env("JOB_ERROR_FILE", &p.error_file)
+                .env("JOB_FAILURE", &p.failure)
                 .stdin(Stdio::null())
                 .stdout(log.try_clone()?)
                 .stderr(log)
@@ -1372,10 +1379,8 @@ impl Engine {
                 let error = self
                     .job_error(id, None, &format!("job exited with {s}"))
                     .await;
-                Err(Outcome::Failed(Failed::Job {
-                    error,
-                    failure: None,
-                }))
+                let failure = self.job_failure(id).await;
+                Err(Outcome::Failed(Failed::Job { error, failure }))
             }
             Err(e) => Err(Code::Internal
                 .because(format!("waiting for job: {e}"))
@@ -1451,13 +1456,11 @@ impl Engine {
                 pool.put(worker);
                 Ok(())
             }
-            worker::Reply::Failed(error) => {
+            worker::Reply::Failed { error, failure } => {
                 pool.put(worker);
                 let error = self.job_error(id, error, "job failed").await;
-                Err(Outcome::Failed(Failed::Job {
-                    error,
-                    failure: None,
-                }))
+                let failure = reply_failure(failure);
+                Err(Outcome::Failed(Failed::Job { error, failure }))
             }
             worker::Reply::Died(reason) => {
                 // A crash mid-job usually means this input crashes it: fail
@@ -1509,11 +1512,34 @@ impl Engine {
     /// `$JOB_ERROR_FILE`): `None` unless it is a regular file of at most
     /// `SIDE_FILE_MAX` bytes, reached without following a link.
     async fn side_file(&self, id: &str, name: &str) -> Option<String> {
-        let (root, rel) = (self.cfg.scratch_dir.clone(), Path::new(id).join(name));
-        let bytes = safefs::blocking(move || safefs::read_capped(&root, &rel, SIDE_FILE_MAX))
-            .await
-            .ok()??;
+        let bytes = self.side_bytes(id, name).await.ok()??;
         Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// A side file's bytes: `Ok(None)` past `SIDE_FILE_MAX`, an error if it
+    /// is missing, isn't a regular file or is reached through a link.
+    async fn side_bytes(&self, id: &str, name: &str) -> std::io::Result<Option<Vec<u8>>> {
+        let (root, rel) = (self.cfg.scratch_dir.clone(), Path::new(id).join(name));
+        safefs::blocking(move || safefs::read_capped(&root, &rel, SIDE_FILE_MAX)).await
+    }
+
+    /// The failure a job that failed on its own gave in `$JOB_FAILURE`, read
+    /// like `$JOB_ERROR_FILE`. `None` if it wrote none, or one that isn't
+    /// valid (not a regular file reached without a link, over
+    /// `SIDE_FILE_MAX`, or not a failure): that is logged, in fixed words,
+    /// never with any of the file's content.
+    async fn job_failure(&self, id: &str) -> Option<Failure> {
+        let why = match self.side_bytes(id, "failure.json").await {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(_) => "it is not a regular file the server can read without following a link",
+            Ok(None) => "it is larger than 16 KiB",
+            Ok(Some(bytes)) => match crate::failure::from_job(&bytes) {
+                Ok(failure) => return Some(failure),
+                Err(why) => why,
+            },
+        };
+        tracing::warn!("ignoring the job's $JOB_FAILURE: {why}");
+        None
     }
 
     /// The job ended without succeeding: abort the callers' uploads its
@@ -2150,6 +2176,32 @@ fn set_state(m: &mut Manifest, state: JobState, at: u64) {
 
 fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes))
+}
+
+/// The failure in a worker's `ok: false` reply, as `$JOB_FAILURE` is read:
+/// one that isn't valid (or can't be read, or serializes to more than
+/// `SIDE_FILE_MAX` bytes) is ignored, and logged in fixed words, never with
+/// its content.
+fn reply_failure(given: worker::ReplyFailure) -> Option<Failure> {
+    let checked = match given {
+        worker::ReplyFailure::Absent => return None,
+        worker::ReplyFailure::Unreadable => {
+            Err("it can't be read (nested more than 128 levels deep, or given twice)")
+        }
+        worker::ReplyFailure::Given(value)
+            if crate::failure::larger_than(&value, SIDE_FILE_MAX as usize) =>
+        {
+            Err("it is larger than 16 KiB")
+        }
+        worker::ReplyFailure::Given(value) => crate::failure::from_value(value),
+    };
+    match checked {
+        Ok(failure) => Some(failure),
+        Err(why) => {
+            tracing::warn!("ignoring the failure in the worker's reply: {why}");
+            None
+        }
+    }
 }
 
 /// Why the server's own bucket didn't take a result: larger than S3

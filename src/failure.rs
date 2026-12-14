@@ -4,11 +4,19 @@
 //! When jobcell ends a job itself (a timeout, an input it couldn't fetch, an
 //! upload that failed, ...), the failure is jobcell's, with a code of its
 //! own under the reserved `jobcell.` prefix ([`Code`]), set where the
-//! failure happens. It is informational only: nothing is retried or
-//! resubmitted because of it.
+//! failure happens. A job that fails on its own (a non-zero exit, `ok:
+//! false` from a worker) may give one: `$JOB_FAILURE` (`failure.json` in its
+//! work dir), or `failure` in a worker's reply ([`from_job`],
+//! [`from_value`]). Either way it is informational only: nothing is retried
+//! or resubmitted because of it.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+
+/// The longest code a job may give.
+pub const MAX_CODE: usize = 64;
+/// The prefix of jobcell's own codes, which no job may give.
+pub const RESERVED: &str = "jobcell.";
 
 /// Who gave a job's failure. Set by the server, never taken from a job.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,6 +182,214 @@ impl std::fmt::Display for Cause {
     }
 }
 
+/// A job's failure from `$JOB_FAILURE`'s bytes (see [`from_value`]).
+pub fn from_job(bytes: &[u8]) -> Result<Failure, &'static str> {
+    let value = serde_json::from_slice(bytes).map_err(|_| "it is not valid JSON")?;
+    from_value(value)
+}
+
+/// A job's failure from JSON: an object with a `code` (lowercase ASCII
+/// segments joined by dots, at most [`MAX_CODE`] characters, not under the
+/// reserved `jobcell.` prefix), and optionally `retryable` (true, false or
+/// null), `message` (a string) and `details` (an object). Other keys, `by`
+/// included, are ignored: `by` is the server's to set. The error says why
+/// in fixed words, never with any of the content (a serde error would
+/// quote it).
+pub fn from_value(value: Value) -> Result<Failure, &'static str> {
+    let Value::Object(mut map) = value else {
+        return Err("it is not a JSON object");
+    };
+    let code = match map.remove("code") {
+        Some(Value::String(code)) => code,
+        None | Some(Value::Null) => return Err("it has no code"),
+        Some(_) => return Err("its code is not a string"),
+    };
+    if !valid_code(&code) {
+        return Err(BAD_CODE);
+    }
+    if code.starts_with(RESERVED) {
+        return Err("its code starts with jobcell., which only jobcell gives");
+    }
+    let retryable = match map.remove("retryable") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(b),
+        Some(_) => return Err("its retryable is not true, false or null"),
+    };
+    let message = match map.remove("message") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(m)) => Some(m),
+        Some(_) => return Err("its message is not a string"),
+    };
+    let details = match map.remove("details") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(d)) => Some(d),
+        Some(_) => return Err("its details are not a JSON object"),
+    };
+    Ok(Failure {
+        by: By::Job,
+        code,
+        retryable,
+        message,
+        details,
+    })
+}
+
+const BAD_CODE: &str =
+    "its code is not lowercase segments of a-z, 0-9 and _ joined by dots, at most 64 characters";
+
+/// `[a-z0-9_]+(\.[a-z0-9_]+)*`, at most [`MAX_CODE`] characters.
+pub fn valid_code(code: &str) -> bool {
+    code.len() <= MAX_CODE
+        && code.split('.').all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        })
+}
+
+/// Whether `value`, serialized, takes more than `max` bytes. Counted as it
+/// is written, never held whole, and given up past `max`.
+pub fn larger_than(value: &Value, max: usize) -> bool {
+    struct Count {
+        n: usize,
+        max: usize,
+    }
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.n += buf.len();
+            if self.n > self.max {
+                return Err(std::io::Error::other("larger"));
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    serde_json::to_writer(&mut Count { n: 0, max }, value).is_err()
+}
+
+#[cfg(test)]
+mod job_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// What a job may give, and what is kept of it.
+    #[test]
+    fn a_job_s_failure_is_read_as_given() {
+        let f = from_job(
+            br#"{"code": "input.invalid", "retryable": false, "message": "line 3: bad header",
+                 "details": {"line": 3, "nested": {"a": [1, 2]}}, "by": "jobcell", "extra": 1}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(&f).unwrap(),
+            json!({"by": "job", "code": "input.invalid", "retryable": false,
+                   "message": "line 3: bad header", "details": {"line": 3, "nested": {"a": [1, 2]}}})
+        );
+        // Only a code: `retryable` is unknown (null, and written); no
+        // message or details.
+        let f = from_job(br#"{"code": "a", "retryable": null, "message": null}"#).unwrap();
+        assert_eq!(
+            serde_json::to_value(&f).unwrap(),
+            json!({"by": "job", "code": "a", "retryable": null})
+        );
+        let longest = "a".repeat(64);
+        for code in [
+            "a",
+            "a_b.c9",
+            "0",
+            "x.y.z",
+            &longest,
+            "jobcell",
+            "jobcellx.y",
+        ] {
+            assert!(from_value(json!({ "code": code })).is_ok(), "{code}");
+        }
+    }
+
+    /// Anything else is refused, in fixed words that quote none of it.
+    #[test]
+    fn invalid_failures_are_refused_without_their_content() {
+        let c = "jcfail-canary";
+        let reserved = "its code starts with jobcell., which only jobcell gives";
+        let cases: Vec<(String, &str)> = vec![
+            (format!("{c} not json"), "it is not valid JSON"),
+            (format!(r#"{{"code": "{c}"#), "it is not valid JSON"),
+            (format!(r#"["{c}"]"#), "it is not a JSON object"),
+            (format!(r#""{c}""#), "it is not a JSON object"),
+            (format!(r#"{{"message": "{c}"}}"#), "it has no code"),
+            (r#"{"code": null}"#.into(), "it has no code"),
+            (r#"{"code": 5}"#.into(), "its code is not a string"),
+            (r#"{"code": "jobcell.timeout"}"#.into(), reserved),
+            (r#"{"code": "jobcell.input.not_found"}"#.into(), reserved),
+            (
+                format!(r#"{{"code": "x", "retryable": "{c}"}}"#),
+                "its retryable is not true, false or null",
+            ),
+            (
+                r#"{"code": "x", "retryable": 1}"#.into(),
+                "its retryable is not true, false or null",
+            ),
+            (
+                r#"{"code": "x", "message": 5}"#.into(),
+                "its message is not a string",
+            ),
+            (
+                format!(r#"{{"code": "x", "details": ["{c}"]}}"#),
+                "its details are not a JSON object",
+            ),
+            (
+                r#"{"code": "x", "details": "d"}"#.into(),
+                "its details are not a JSON object",
+            ),
+        ];
+        for (text, why) in cases {
+            let got = from_job(text.as_bytes()).unwrap_err();
+            assert_eq!(got, why, "{text}");
+            assert!(!got.contains(c));
+        }
+        let longer = "a".repeat(65);
+        for code in [
+            "",
+            "A",
+            "Input.invalid",
+            "a..b",
+            ".a",
+            "a.",
+            "a-b",
+            "a b",
+            "a/b",
+            "é",
+            c,
+            &longer,
+            "a.\n",
+        ] {
+            assert_eq!(
+                from_value(json!({ "code": code })),
+                Err(BAD_CODE),
+                "{code:?}"
+            );
+        }
+        // Nesting past serde_json's limit is invalid JSON, not a crash.
+        let deep = format!(
+            r#"{{"code": "x", "details": {{"a": {}1{}}}}}"#,
+            "[".repeat(10_000),
+            "]".repeat(10_000)
+        );
+        assert_eq!(from_job(deep.as_bytes()), Err("it is not valid JSON"));
+    }
+
+    #[test]
+    fn sizes_are_counted_up_to_the_bound() {
+        let v = json!({"code": "x", "message": "a".repeat(100)});
+        let len = serde_json::to_vec(&v).unwrap().len();
+        assert!(!larger_than(&v, len));
+        assert!(larger_than(&v, len - 1));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,13 +404,9 @@ mod tests {
             let s = code.as_str();
             assert!(seen.insert(s), "{s} twice");
             assert!(s.starts_with("jobcell.") && s.len() <= 64, "{s}");
-            assert!(
-                s.split('.').all(|seg| !seg.is_empty()
-                    && seg
-                        .bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')),
-                "{s}"
-            );
+            assert!(valid_code(s), "{s}");
+            // No job may give it.
+            assert!(from_value(serde_json::json!({ "code": s })).is_err(), "{s}");
             let f = code.because("why").failure();
             assert_eq!(
                 (f.by, f.code.as_str(), f.retryable, f.message, f.details),

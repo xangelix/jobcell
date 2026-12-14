@@ -10,6 +10,9 @@
 //! worker -> server  {"ok": true} | {"ok": false, "error": "why"}       its outcome
 //! ```
 //!
+//! A failed job's reply may carry its `failure` too (`{"ok": false, "error":
+//! "why", "failure": {"code": …}}`), as a one-shot job writes `$JOB_FAILURE`.
+//!
 //! A job request carries the same paths the per-job mode passes as env vars
 //! (`params`, `input_dir`, `output_dir`, `progress`, `error_file`, `work_dir`)
 //! plus `id`, `tenant` and `attempt`. A worker runs one job at a time.
@@ -62,12 +65,41 @@ struct Message {
     ok: Option<bool>,
     #[serde(default)]
     error: Option<String>,
+    /// Not read with the reply (serde would refuse the whole reply for a
+    /// `failure` nested past its limit): read on its own, after.
+    #[serde(skip)]
+    failure: ReplyFailure,
+}
+
+/// A failed job's `failure`, as its reply carried it. It is read apart from
+/// the reply, so no `failure` keeps the reply itself from being read: the
+/// reply is read as it always was, its unknown keys passed over.
+#[derive(Default)]
+pub enum ReplyFailure {
+    /// No `failure`, or `null`.
+    #[default]
+    Absent,
+    /// Any JSON, for the engine to check.
+    Given(serde_json::Value),
+    /// It can't be read: nested past serde_json's 128 levels, or given twice.
+    Unreadable,
+}
+
+/// A reply's `failure` alone.
+#[derive(Deserialize)]
+struct FailureOnly {
+    #[serde(default)]
+    failure: Option<serde_json::Value>,
 }
 
 /// How a job on a worker ended.
 pub enum Reply {
     Ok,
-    Failed(Option<String>),
+    /// `ok: false`, its `error` and `failure` if it gave them.
+    Failed {
+        error: Option<String>,
+        failure: ReplyFailure,
+    },
     /// The worker exited (or its stdout closed) before answering.
     Died(String),
 }
@@ -168,8 +200,9 @@ impl Worker {
                 Some(Message {
                     ok: Some(false),
                     error,
+                    failure,
                     ..
-                }) => return Reply::Failed(error),
+                }) => return Reply::Failed { error, failure },
                 Some(_) => continue,
                 None => return Reply::Died(self.exit_reason().await),
             }
@@ -209,9 +242,18 @@ impl Worker {
             let line = self.stdout.next_line().await.ok().flatten()?;
             let trimmed = line.trim();
             if trimmed.starts_with('{')
-                && let Ok(message) = serde_json::from_str::<Message>(trimmed)
+                && let Ok(mut message) = serde_json::from_str::<Message>(trimmed)
                 && (message.ready || message.ok.is_some())
             {
+                if message.ok == Some(false) {
+                    message.failure = match serde_json::from_str::<FailureOnly>(trimmed) {
+                        Ok(FailureOnly {
+                            failure: None | Some(serde_json::Value::Null),
+                        }) => ReplyFailure::Absent,
+                        Ok(FailureOnly { failure: Some(v) }) => ReplyFailure::Given(v),
+                        Err(_) => ReplyFailure::Unreadable,
+                    };
+                }
                 return Some(message);
             }
             write_log(&self.log, self.slot, &line);
