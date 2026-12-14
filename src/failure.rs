@@ -414,6 +414,25 @@ mod job_tests {
 mod tests {
     use super::*;
 
+    /// README.md, "Failures": its table lists every code of jobcell's with
+    /// its `retryable`, and no other.
+    #[test]
+    fn the_readme_lists_jobcell_s_codes() {
+        let readme = include_str!("../README.md");
+        let rows: Vec<&str> = readme
+            .lines()
+            .filter(|l| l.starts_with("| `jobcell."))
+            .collect();
+        assert_eq!(rows.len(), Code::ALL.len(), "{rows:#?}");
+        for code in Code::ALL {
+            let retryable = code
+                .retryable()
+                .map_or_else(|| "null".to_string(), |b| b.to_string());
+            let row = format!("| `{}` | `{retryable}` |", code.as_str());
+            assert!(rows.iter().any(|r| r.starts_with(&row)), "{row}");
+        }
+    }
+
     /// Each code is distinct, under the reserved prefix, at most 64
     /// characters, and lowercase segments joined by dots; its failure is
     /// jobcell's, with no message or details.

@@ -35,7 +35,7 @@ All endpoints except `/healthz` require `Authorization: Bearer <api key>`.
 | Method | Path | Description |
 |---|---|---|
 | `POST` | `/jobs` | Body `{"params": <any JSON>, "inputs": [{"name": "audio.flac", "url": "https://…"}], "outputs": [{"name": "clip.mp4", "url": "https://…"}], "callback_url": "https://…", "callback_events": ["succeeded", "failed"]}`, all optional (params max `MAX_PARAMS_BYTES`, at most `MAX_INPUTS` inputs). An output may carry a `multipart` upload instead of its `url`: see [Large outputs](#large-outputs). Returns `202` with the job, or `503` + `Retry-After` when the queue is full. With an `Idempotency-Key` header, see [Idempotency](#idempotency). With a `callback_url`, see [Webhooks](#webhooks): the response carries the job's `callback_secret`. A body must arrive within 60 s. Bodies being read and handled are bounded the way webhook slots are: each tenant has room of its own for one body at the size limit, and a share of room for four more shared by all tenants, so no tenant or group of tenants can keep another from submitting, and all bodies together are at most (tenants + 4) at the limit. One that doesn't fit now is a `503` with `Retry-After`. |
-| `GET` | `/jobs/{id}?wait=N` | Job status. If the job is still in progress, `wait` long-polls for up to N seconds (capped at `MAX_WAIT_SECS`) until the state changes. A running job shows its latest `progress`. Once `succeeded`, the response contains presigned `files[].url`. A `failed` job has `error`. Both have `log_url`. A job with a `callback_url` shows its `callback_events` and each webhook delivery's status under `deliveries`. |
+| `GET` | `/jobs/{id}?wait=N` | Job status. If the job is still in progress, `wait` long-polls for up to N seconds (capped at `MAX_WAIT_SECS`) until the state changes. A running job shows its latest `progress`. Once `succeeded`, the response contains presigned `files[].url`. A `failed` job has `error`, and `failure` when it has one (see [Failures](#failures)). Both have `log_url`. A job with a `callback_url` shows its `callback_events` and each webhook delivery's status under `deliveries`. |
 | `GET` | `/status` | This instance's capacity: `{"instance", "slots", "running", "queued", "max_queued"}`. For clients choosing between instances. |
 | `GET` | `/jobs` | The caller's unexpired jobs, newest first. No URLs. |
 | `DELETE` | `/jobs/{id}` | Queued or running: kills the job and deletes it (`202`); the job always ends cancelled, whatever it was doing (uploading its results or its log included). Finished: deletes its results now (`204`), and so for a job just being recorded as finished, once it is. |
@@ -101,6 +101,48 @@ A typical client derives the key from what the job is for (`video:ABCD:asr:run-3
 
 Presigned URLs are minted on every `GET`. They last `PRESIGN_TTL_SECS`, never longer than the job's `expires_at`. If a URL goes stale, call `GET` again for a fresh one. Another tenant's job looks exactly like a missing one (`404`).
 
+### Failures
+
+A `failed` job's `error` says what went wrong for people. Its `failure`, when it has one, says it for programs, next to `error` in `GET /jobs/{id}` (and `GET /jobs`):
+
+```json
+"failure": {"by": "job", "code": "input.invalid", "retryable": false,
+            "message": "line 3: not a WAV header", "details": {"line": 3}}
+```
+
+- **`by`**: `jobcell` when jobcell ended the job itself, `job` when the job gave it. The server sets it, never the job.
+- **`code`**: lowercase ASCII segments joined by dots (`[a-z0-9_]+(\.[a-z0-9_]+)*`), at most 64 characters. Codes that start with `jobcell.` are jobcell's own (below); any other is the job's.
+- **`retryable`**: whether the same submit, unchanged, may succeed: `true`, `false`, or `null` when that isn't known.
+- **`message`** and **`details`** (any JSON object): the job's, both optional, stored and shown as given, never interpreted. jobcell's own failures have neither: `error` says it.
+
+A failure is informational only: jobcell never retries or resubmits a job because of one (it never runs a failed job again).
+
+**From the job.** A job that fails on its own (a non-zero exit, or `ok: false` from a worker) may give its failure: a one-shot job writes `{"code": "input.invalid", "retryable": false, "message": "…", "details": {…}}` to `$JOB_FAILURE`, and a worker puts the same object in its reply's `failure` (see [Persistent workers](#persistent-workers-job_modeworker)). Only `code` is required; no `retryable` means `null`. The file is read like `$JOB_ERROR_FILE`: a regular file of at most 16 KiB, never through a link; a reply's `failure` is held to 16 KiB too. One that isn't valid JSON, has no valid `code` or one under `jobcell.`, or has a field of the wrong type is ignored, like an invalid `$JOB_PROGRESS`: the job has no failure, its `error` is unchanged, and the server logs one line that says why, never with any of its content. `error` is as it ever was: a job that writes both `$JOB_ERROR_FILE` and `$JOB_FAILURE` gets its `error` from the first and its failure from the second.
+
+**From jobcell.** When jobcell ends a job itself, its own failure stands and the job's `$JOB_FAILURE` isn't read: a timeout, a run interrupted past `MAX_ATTEMPTS`, an input it couldn't fetch, a command it couldn't start, a worker that died, an upload that failed after the command succeeded, and so on. A job that failed on its own and gave none has no `failure`, and neither has a cancelled job: `cancelled` is a state of its own. jobcell's codes:
+
+| `code` | `retryable` | When |
+|---|---|---|
+| `jobcell.timeout` | `null` | The job ran past `JOB_TIMEOUT_SECS` (fetching its inputs and running the command). |
+| `jobcell.interrupted` | `null` | Server restarts interrupted it `MAX_ATTEMPTS` times. |
+| `jobcell.start_failed` | `null` | Its command couldn't be started, or its worker couldn't be handed the job. |
+| `jobcell.worker_died` | `null` | Its worker exited before answering. |
+| `jobcell.params` | `null` | Its params (or its log) couldn't be written to its work dir. |
+| `jobcell.input.not_found` | `false` | An input's URL answered `404` or `410`. |
+| `jobcell.input.refused` | `false` | An input's URL answered another status that isn't retried (a `4xx` other than `429`). |
+| `jobcell.input.too_large` | `false` | Its inputs are larger than `MAX_INPUT_BYTES`. |
+| `jobcell.input.unreachable` | `true` | An input still couldn't be fetched after its retries: a network error (a redirect to, or a name that resolves only to, a non-public address among them: the server can't tell those apart), a `5xx` or `429`, a stall, or a short body. |
+| `jobcell.upload.refused` | `false` | The caller's store refused a declared output: a status that isn't retried (a `4xx` other than `429`, or a `3xx`), or an answer the server can't use. |
+| `jobcell.upload.too_large` | `false` | A result or a declared output is larger than where it goes takes: one `PUT` (5 GiB), the part URLs given, or 5 TiB. |
+| `jobcell.upload.unreachable` | `true` | An upload, to the caller's store or the server's bucket, failed for a passing cause, after any retries: a network error, a `5xx` or `429`, a stall. |
+| `jobcell.upload.missing_output` | `null` | The command succeeded without writing a declared output. |
+| `jobcell.upload.timeout` | `null` | The upload phase ran past `UPLOAD_TIMEOUT_SECS`. |
+| `jobcell.internal` | `null` | Anything else on the server's side, such as its scratch volume, or its own bucket refusing a result. |
+
+`false` means the submit itself has to change; `true`, that the cause was passing, so the same submit may well succeed later; `null`, that jobcell can't tell (a timeout, say, may come from the job's size or from the machine's load).
+
+A webhook carries only a failure's `by`, `code` and `retryable` (see [Webhooks](#webhooks)); its `message` and `details` are in `GET /jobs/{id}`.
+
 ### Webhooks
 
 Long-polling stays the source of truth (see [Push vs. pull](#push-vs-pull)), but a server-to-server caller can also be told when a job changes state. Webhooks are opt-in per job, and the server offers them only when it has a signing key (`CALLBACK_KEY_FILE`); without one, a `callback_url` is a `400`.
@@ -127,7 +169,7 @@ webhook-signature: v1,ZYYR1niOt83WJp6s+YWFu50XiImg+5wzQKTzKvm7Xz0=
 {"type":"job.succeeded","timestamp":"2026-12-12T03:41:40Z","data":{"id":"default.0193f2a4-7c1e-7b3a-9e55-2f0d4c8b6a11","state":"succeeded","error":null,"created_at":1797046800,"updated_at":1797046900}}
 ```
 
-The body is a thin envelope: `type` is `job.<state>`, `timestamp` (RFC 3339) is when the job reached the state, and `data` holds the job's `id`, `state`, `error` (set for `failed`), `created_at` and `updated_at` (unix seconds, like the rest of the API). It has no outputs and no URLs: call `GET /jobs/{id}` for those. `webhook-timestamp` is the time of the attempt, so a retry carries a new one; the body and the `webhook-id` stay the same.
+The body is a thin envelope: `type` is `job.<state>`, `timestamp` (RFC 3339) is when the job reached the state, and `data` holds the job's `id`, `state`, `error` (set for `failed`), `failure` (only for `failed`, and only if the job has one: its `by`, `code` and `retryable`, as in `"failure":{"by":"job","code":"input.invalid","retryable":false}`; see [Failures](#failures)), `created_at` and `updated_at` (unix seconds, like the rest of the API). It has no outputs, no URLs, and no failure's message or details: call `GET /jobs/{id}` for those. `webhook-timestamp` is the time of the attempt, so a retry carries a new one; the body and the `webhook-id` stay the same.
 
 **Verifying a delivery** (any Standard Webhooks library does all of this):
 
@@ -183,6 +225,7 @@ Callback URLs come from tenants, so the server guards them more strictly than in
 | `$JOB_OUTPUT_DIR` | Every regular file in here (recursively) is uploaded as a result. Links, FIFOs and devices are skipped, and a directory is entered only if it is one, not a link to one. |
 | `$JOB_PROGRESS` | Optional: write JSON here (write a temp file, then rename over it) and `GET /jobs/{id}` shows it as `progress` while the job runs, e.g. `{"message": "transcribing", "fraction": 0.4}`. A regular file of at most 16 KiB; anything else is ignored. |
 | `$JOB_ERROR_FILE` | Optional: on failure, write a short reason here and it becomes the job's `error` (instead of just the exit status). A regular file of at most 16 KiB, like `$JOB_PROGRESS`. |
+| `$JOB_FAILURE` | Optional: on failure, write JSON here to say what went wrong for programs, e.g. `{"code": "input.invalid", "retryable": false}`, and it becomes the job's `failure` (see [Failures](#failures)). Read only when the job fails on its own. A regular file of at most 16 KiB, like `$JOB_PROGRESS`. |
 | `$JOB_ID`, `$JOB_TENANT`, `$JOB_ATTEMPT` | |
 | stdout + stderr | Captured to `job.log` and exposed as `log_url`. A log longer than `LOG_MAX_BYTES` (64 MiB) keeps its first and last halves of that, with a note between them of how much was left out. It is uploaded within the upload phase's deadline (`UPLOAD_TIMEOUT_SECS`): past it, the job keeps no log. |
 | exit code | `0` = succeeded; anything else = failed. |
@@ -196,12 +239,12 @@ By default `JOB_COMMAND` runs once per job. For jobs with expensive setup (a mod
 worker -> server  {"ready": true}                                    once, when it can take jobs
 server -> worker  {"id": …, "tenant": …, "attempt": 1, "work_dir": …, "params": …,
                    "input_dir": …, "output_dir": …, "progress": …, "error_file": …}
-worker -> server  {"ok": true}  or  {"ok": false, "error": "why"}    after each job
+worker -> server  {"ok": true}  or  {"ok": false, "error": "why", "failure": {…}}   after each job
 ```
 
-The request's paths mean what the per-job env vars mean. A worker gets `$JOB_WORKER_SLOT` (0, 1, …) instead of per-job env vars, runs one job at a time, and should exit when its stdin closes. Stdout lines that aren't protocol messages are logged rather than parsed, and stderr goes to the running job's `job.log` (or the server's log between jobs). Cancelling or timing out a job kills its worker; a worker that dies mid-job fails that job; either way a fresh worker replaces it (with backoff if it keeps failing to start). `GET /status` reports `idle_workers`, and `WORKER_READY_TIMEOUT_SECS` (default 1800) bounds how long a worker may take to say it's ready. [examples/example-job.rs](examples/example-job.rs) speaks both modes.
+The request's paths mean what the per-job env vars mean. A failed job's reply may carry its `failure`, the object a one-shot job writes to `$JOB_FAILURE` (see [Failures](#failures)); a worker gives it here, and its work dir's `failure.json` isn't read. A worker gets `$JOB_WORKER_SLOT` (0, 1, …) instead of per-job env vars, runs one job at a time, and should exit when its stdin closes. Stdout lines that aren't protocol messages are logged rather than parsed, and stderr goes to the running job's `job.log` (or the server's log between jobs). Cancelling or timing out a job kills its worker; a worker that dies mid-job fails that job; either way a fresh worker replaces it (with backoff if it keeps failing to start). `GET /status` reports `idle_workers`, and `WORKER_READY_TIMEOUT_SECS` (default 1800) bounds how long a worker may take to say it's ready. [examples/example-job.rs](examples/example-job.rs) speaks both modes.
 
-The job's environment is the server's minus `API_KEYS` and every `S3_*`, `CALLBACK_*` and `RUSTFS_*` variable, and the job can't read the server's own environment through `/proc` either; [Security](#security) says what a job can still reach. A job can be re-run after a server restart, so jobs must be safe to repeat from scratch. [examples/example-job.rs](examples/example-job.rs) is a demo job (the default `JOB_COMMAND` in the image; `cargo build --example example-job`). It writes N random files and logs their SHA-256. Params: `size_mb`, `files`, `sleep`, `fail`.
+The job's environment is the server's minus `API_KEYS` and every `S3_*`, `CALLBACK_*` and `RUSTFS_*` variable, and the job can't read the server's own environment through `/proc` either; [Security](#security) says what a job can still reach. A job can be re-run after a server restart, so jobs must be safe to repeat from scratch. [examples/example-job.rs](examples/example-job.rs) is a demo job (the default `JOB_COMMAND` in the image; `cargo build --example example-job`). It writes N random files and logs their SHA-256. Params: `size_mb`, `files`, `sleep`, `fail` (`true`, or a number standing for a tool's exit status, which it maps to a failure code such as `input.invalid`).
 
 **The runtime image is distroless** (`gcr.io/distroless/cc-debian13:nonroot`): glibc, libgcc and CA certs, with no shell, no package manager, and uid 65532. That has two consequences for your real job:
 
@@ -250,7 +293,7 @@ jobcell bucket
   2. **Janitor:** every `JANITOR_INTERVAL_SECS`, the server lists `jobs/{instance}/`, deletes expired jobs (and their idempotency keys), deletes orphaned files with no manifest, and aborts incomplete multipart uploads that no upload in progress owns. Timing is to the second.
 
   As a safety net for an instance that never comes back, give the bucket a lifecycle rule when you provision it (expire objects a couple of days after `RESULT_TTL_SECS`, and abort incomplete multipart uploads after a day).
-- **Rolling back.** Every manifest keeps a `url` for each output (empty for a multipart one, and once a job is finished), so a jobcell from before multipart outputs still reads them all and deletes no job; a queued job with a multipart output fails there rather than delivering.
+- **Rolling back.** Every manifest keeps a `url` for each output (empty for a multipart one, and once a job is finished), so a jobcell from before multipart outputs still reads them all and deletes no job; a queued job with a multipart output fails there rather than delivering. A failed job's `failure` is a key older versions don't know and pass over.
 - **Bucket.** Created at startup if it doesn't exist. Results and logs up to `S3_PART_SIZE_MIB` (64 MiB) go up with one PUT each. Larger ones go up as multipart uploads, so one file can be up to 5 TiB: parts of that size (larger past 10,000 of them), the same size but for the last (R2 requires it), `UPLOAD_CONCURRENCY` at once. Every PUT and every part is signed with the SHA-256 of its bytes, which the store checks: a file is read once to hash it and again as it is sent, so bytes that change in between are refused, not stored. A request that goes `UPLOAD_IDLE_TIMEOUT_SECS` without sending or receiving a byte is given up: a multipart request is then retried like a network error, and a single PUT (never retried) fails, so a store that stops reading or answering can't keep a job's slot. A failed upload is aborted, and so is the upload of a job cancelled mid-upload. A crash leaves its uploads incomplete: at startup, before any job runs, and in every janitor sweep, the server lists its instance's incomplete uploads (`ListMultipartUploads` under `jobs/{instance}/`) and aborts the ones it isn't making. A job re-run after a restart starts its uploads over. The sweep is proven on RustFS; whatever the store, also give the bucket the lifecycle rule that aborts incomplete multipart uploads (see Expiry, above).
 
 ## Security
@@ -260,7 +303,7 @@ Tenants are API-key holders who may be hostile to each other. The job command is
 **What a job can't do:**
 
 - **Read the server's environment** (the S3 keys, every tenant's API key). The job's environment is the server's minus `API_KEYS` and every `S3_*`, `CALLBACK_*` and `RUSTFS_*` variable. The server also makes itself non-dumpable at startup (`prctl(PR_SET_DUMPABLE, 0)`), so a process of its own user can't read `/proc/<server>/environ` or `/mem`, `ptrace` it, or get a core dump of it. `execve` resets the flag, so jobs themselves are unaffected.
-- **Make the server read or write a file for it.** The work dir is the job's to change, so the server walks every path below the scratch dir one component at a time with `O_NOFOLLOW` (the effect of `openat2`'s `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`) and reads only regular files, without blocking. A link, a FIFO or a device in place of `$JOB_PROGRESS`, `$JOB_ERROR_FILE` or a result is ignored. The log is uploaded from the server's own handle on it, never by path. What the server writes there (params, inputs, progress) it creates new, never through a link.
+- **Make the server read or write a file for it.** The work dir is the job's to change, so the server walks every path below the scratch dir one component at a time with `O_NOFOLLOW` (the effect of `openat2`'s `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`) and reads only regular files, without blocking. A link, a FIFO or a device in place of `$JOB_PROGRESS`, `$JOB_ERROR_FILE`, `$JOB_FAILURE` or a result is ignored. The log is uploaded from the server's own handle on it, never by path. What the server writes there (params, inputs, progress) it creates new, never through a link.
 - **Pass a result off as the server's state.** Result files are never taken for manifests (see [What counts as a manifest](#how-the-state-works-without-a-database)).
 
 **Jobs as another user (`JOB_USER`).** By default a job runs as the server's own user, so it can still read every file the server can read and send the server signals (`kill $PPID`). `JOB_USER=server` says so explicitly: jobs run as the server's own user, as when it is unset, by the operator's choice. Set `JOB_USER=<uid>:<gid>` to run jobs, and workers, as another user instead; then a job can read no file only the server can (mode `0400`), can't get back to the server's user, and can't signal or trace the server. The server then needs:

@@ -8,6 +8,8 @@
 //!   $JOB_OUTPUT_DIR      everything written here (recursively) is uploaded as a result
 //!   $JOB_PROGRESS        write JSON here (atomically) to report progress
 //!   $JOB_ERROR_FILE      on failure, a one-line explanation for the API's `error`
+//!   $JOB_FAILURE         on failure, JSON for the API's `failure`: a code of the job's
+//!                        own, whether submitting again may help, and details
 //!   $JOB_ID, $JOB_TENANT, $JOB_ATTEMPT
 //!   stdout/stderr        captured to job.log, downloadable via log_url
 //!   exit 0 = success; anything else = failed. SIGTERM on cancel/timeout.
@@ -15,9 +17,11 @@
 //! With JOB_MODE=worker the same binary runs as a persistent worker: it says
 //! `{"ready":true}` on stdout, then reads one job per line on stdin (the
 //! paths above as JSON fields) and answers `{"ok":true}` or
-//! `{"ok":false,"error":"..."}`. Logs go to stderr.
+//! `{"ok":false,"error":"...","failure":{...}}`. Logs go to stderr.
 //!
 //! Params (all optional): {"size_mb": 64, "files": 3, "sleep": 5, "fail": false}
+//! `fail` is true, or a number standing for the exit status of a tool the job
+//! ran, which it maps to a failure code (`tool_failure`).
 //! It also logs the size and SHA-256 of every input.
 
 use std::io::{BufWriter, Write};
@@ -31,12 +35,60 @@ fn env(name: &str) -> Result<String, String> {
     std::env::var(name).map_err(|_| format!("{name} not set (run me via jobcell)"))
 }
 
-fn num(params: &serde_json::Value, key: &str, default: u64) -> Result<u64, String> {
+/// Why a job failed: `error`, a line for people, and `failure`, for
+/// programs (`$JOB_FAILURE`, or `failure` in a worker's reply).
+struct Failed {
+    error: String,
+    failure: serde_json::Value,
+}
+
+impl Failed {
+    /// A failure with a code of the job's own (lowercase segments joined by
+    /// dots, never under `jobcell.`), whether the same submit may succeed
+    /// (`None`: can't tell), and details for the caller.
+    fn new(
+        error: impl Into<String>,
+        code: &str,
+        retryable: Option<bool>,
+        details: serde_json::Value,
+    ) -> Self {
+        Failed {
+            error: error.into(),
+            failure: serde_json::json!({ "code": code, "retryable": retryable, "details": details }),
+        }
+    }
+}
+
+/// Anything else that went wrong (an I/O error, say): the job can't tell
+/// whether it would pass.
+impl From<String> for Failed {
+    fn from(error: String) -> Self {
+        Failed::new(error, "demo.error", None, serde_json::json!({}))
+    }
+}
+
+/// What a tool's exit status means as a failure code, here by sysexits.h,
+/// which many tools follow: the code, and whether submitting again may help.
+fn tool_failure(status: u64) -> (&'static str, Option<bool>) {
+    match status {
+        64 | 65 => ("input.invalid", Some(false)), // EX_USAGE, EX_DATAERR
+        66 => ("input.missing", Some(false)),      // EX_NOINPUT
+        69 | 75 => ("tool.unavailable", Some(true)), // EX_UNAVAILABLE, EX_TEMPFAIL
+        _ => ("tool.failed", None),
+    }
+}
+
+fn num(params: &serde_json::Value, key: &str, default: u64) -> Result<u64, Failed> {
     match params.get(key) {
         None | Some(serde_json::Value::Null) => Ok(default),
-        Some(v) => v
-            .as_u64()
-            .ok_or_else(|| format!("param {key:?} must be a non-negative integer, got {v}")),
+        Some(v) => v.as_u64().ok_or_else(|| {
+            Failed::new(
+                format!("param {key:?} must be a non-negative integer, got {v}"),
+                "input.invalid",
+                Some(false),
+                serde_json::json!({ "param": key }),
+            )
+        }),
     }
 }
 
@@ -51,6 +103,9 @@ struct Job {
     output_dir: PathBuf,
     progress: PathBuf,
     error_file: PathBuf,
+    /// `$JOB_FAILURE`, one-shot only: a worker replies with its failure.
+    #[serde(default)]
+    failure: Option<PathBuf>,
 }
 
 impl Job {
@@ -66,6 +121,7 @@ impl Job {
             output_dir: env("JOB_OUTPUT_DIR")?.into(),
             progress: env("JOB_PROGRESS")?.into(),
             error_file: env("JOB_ERROR_FILE")?.into(),
+            failure: std::env::var_os("JOB_FAILURE").map(PathBuf::from),
         })
     }
 }
@@ -75,7 +131,7 @@ macro_rules! say {
     ($($t:tt)*) => { eprintln!($($t)*) };
 }
 
-fn run(job: &Job) -> Result<(), String> {
+fn run(job: &Job) -> Result<(), Failed> {
     let id = &job.id;
     let out_dir = &job.output_dir;
     let raw = std::fs::read(&job.params).map_err(|e| format!("reading params: {e}"))?;
@@ -104,12 +160,16 @@ fn run(job: &Job) -> Result<(), String> {
         }
     }
 
-    if params
-        .get("fail")
-        .and_then(|v| v.as_bool().or(v.as_u64().map(|n| n != 0)))
-        == Some(true)
-    {
-        return Err("failing on purpose".into());
+    // `fail`: true (a tool's exit status 1) or a tool's non-zero exit status.
+    let status = match params.get("fail") {
+        Some(serde_json::Value::Bool(true)) => Some(1),
+        Some(v) => v.as_u64().filter(|&n| n != 0),
+        None => None,
+    };
+    if let Some(status) = status {
+        let (code, retryable) = tool_failure(status);
+        let details = serde_json::json!({ "exit_status": status });
+        return Err(Failed::new("failing on purpose", code, retryable, details));
     }
     let size_mb = num(&params, "size_mb", 64)?;
     let files = num(&params, "files", 3)?;
@@ -179,9 +239,9 @@ fn worker() -> ExitCode {
             Err(e) => serde_json::json!({ "ok": false, "error": format!("bad request: {e}") }),
             Ok(job) => match run(&job) {
                 Ok(()) => serde_json::json!({ "ok": true }),
-                Err(e) => {
-                    say!("error: {e}");
-                    serde_json::json!({ "ok": false, "error": e })
+                Err(f) => {
+                    say!("error: {}", f.error);
+                    serde_json::json!({ "ok": false, "error": f.error, "failure": f.failure })
                 }
             },
         };
@@ -203,9 +263,12 @@ fn main() -> ExitCode {
     };
     match run(&job) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("error: {e}");
-            let _ = std::fs::write(&job.error_file, &e);
+        Err(f) => {
+            eprintln!("error: {}", f.error);
+            let _ = std::fs::write(&job.error_file, &f.error);
+            if let Some(path) = &job.failure {
+                let _ = std::fs::write(path, f.failure.to_string());
+            }
             ExitCode::from(3)
         }
     }
