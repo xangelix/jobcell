@@ -39,8 +39,8 @@ fn failed_by_jobcell(v: &JobView, error: &str, code: &str, retryable: Option<boo
     assert_eq!(v.error.as_deref(), Some(error));
     let f = v.failure.as_ref().expect("jobcell's failure");
     assert_eq!(
-        (f.by, f.code.as_str(), f.retryable),
-        (By::Jobcell, code, retryable),
+        (&f.by, f.code.as_str(), f.retryable),
+        (&By::Jobcell, code, retryable),
         "{error}"
     );
     assert_eq!((&f.message, &f.details), (&None, &None));
@@ -699,14 +699,23 @@ async fn a_job_s_failure_file_is_its_failure() {
          header on line 3\", \"details\": {\"line\": 3}, \"by\": \"jobcell\"}' > \"$JOB_FAILURE\"\n\
          exit 2 ;;\n\
          only) printf '%s' '{\"code\": \"tool.crashed\"}' > \"$JOB_FAILURE\"; exit 70 ;;\n\
+         deepest) printf '{\"code\": \"deep.ok\", \"details\": {\"a\": %s1%s}}' \
+         \"$(printf '%62s' '' | tr ' ' '[')\" \"$(printf '%62s' '' | tr ' ' ']')\" > \"$JOB_FAILURE\"; exit 1 ;;\n\
          *) printf '%s' '{\"code\": \"tool.crashed\"}' > \"$JOB_FAILURE\" ;;\nesac\n",
     );
     let engine = start(&s3, &scratch, &cmd, |_| {}).await;
-    let (both, only, ok) = (
+    let (both, only, ok, deepest) = (
         submit(&engine, TENANT, json!("both")).await,
         submit(&engine, TENANT, json!("only")).await,
         submit(&engine, TENANT, json!("ok")).await,
+        submit(&engine, TENANT, json!("deepest")).await,
     );
+    // 64 levels, the most: kept, and read back from the stored manifest.
+    let v = ended(&engine, &deepest.id).await;
+    assert_eq!(v.error.as_deref(), Some("job exited with exit status: 1"));
+    let shown = serde_json::to_value(&v).unwrap();
+    assert_eq!(shown["failure"]["code"], "deep.ok");
+    assert!(shown["failure"]["details"]["a"].is_array());
     let v = ended(&engine, &both.id).await;
     assert_eq!(
         (v.state, v.error.as_deref()),
@@ -777,7 +786,8 @@ async fn jobcell_s_failure_stands_over_the_job_s() {
 /// A `$JOB_FAILURE` that isn't valid is ignored: no failure, `error`
 /// unchanged, and one log line that says why without any of its content.
 /// Not JSON, a jobcell code, an invalid code, a wrong type, a link to a
-/// valid file elsewhere, a FIFO, and a file over 16 KiB.
+/// valid file elsewhere, a FIFO, a file over 16 KiB, and one nested 100
+/// levels (fine for JSON, but a manifest holding it wouldn't read back).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invalid_failure_files_are_ignored() {
     testutil::logs();
@@ -807,6 +817,8 @@ async fn invalid_failure_files_are_ignored() {
              fifo) mkfifo \"$f\" ;;\n\
              big) printf '{{\"code\": \"x\", \"message\": \"%s{CANARY}\"}}' \
              \"$(head -c 16384 /dev/zero | tr '\\0' a)\" > \"$f\" ;;\n\
+             deep) printf '{{\"code\": \"x\", \"details\": {{\"{CANARY}\": %s1%s}}}}' \
+             \"$(printf '%98s' '' | tr ' ' '[')\" \"$(printf '%98s' '' | tr ' ' ']')\" > \"$f\" ;;\n\
              esac\nexit 1\n",
             valid = valid.display()
         ),
@@ -828,6 +840,7 @@ async fn invalid_failure_files_are_ignored() {
         ("link", not_a_file),
         ("fifo", not_a_file),
         ("big", "it is larger than 16 KiB"),
+        ("deep", "it is nested more than 64 levels deep"),
     ];
     let mut jobs = vec![];
     for (kind, why) in cases {
@@ -928,6 +941,78 @@ async fn a_worker_s_reply_carries_its_failure() {
 }
 
 // --------------------------------------------------------------- manifests
+
+/// (parity: skip) A stored failure never fails its manifest, which the
+/// janitor would delete: an unknown `by` (a later version's) reads back and
+/// is kept as it is, and a failure that doesn't read as one (a malformed
+/// field, a wrong shape) is left out alone. Every job is kept by a sweep.
+#[test]
+fn a_stored_failure_never_fails_its_manifest() {
+    let (s3, scratch) = (FakeS3::start(), TempDir::new());
+    let cfg = testutil::config(&s3, &scratch.0, "true", None);
+    let t = now();
+    let cases = [
+        json!({"by": "something_new", "code": "x.y", "retryable": true, "message": "m", "since": 3}),
+        json!({"by": "jobcell", "code": "jobcell.timeout", "retryable": "maybe"}),
+        json!({"by": "job", "code": 5}),
+        json!({"by": 5, "code": "x"}),
+        json!({"by": "job", "code": "x", "details": [1]}),
+        json!("a string"),
+        json!([1, 2]),
+    ];
+    let rt = super::tests::runtime();
+    rt.block_on(async {
+        drop(Engine::start(cfg.clone()).await.unwrap());
+        let store = Store::new(&cfg).unwrap();
+        let mut ids = vec![];
+        for failure in &cases {
+            let id = format!("test.{}", uuid::Uuid::now_v7());
+            let m = json!({
+                "id": id, "tenant": TENANT, "state": "failed", "params": null, "attempts": 1,
+                "created_at": t, "finished_at": t, "expires_at": t + 3600,
+                "error": "job exited with exit status: 2", "failure": failure,
+            });
+            let bytes = serde_json::to_vec(&m).unwrap();
+            store
+                .put_manifest_with(TENANT, &id, move || bytes)
+                .await
+                .unwrap();
+            ids.push(id);
+        }
+        let engine = Engine::start(cfg.clone()).await.unwrap();
+        for (i, id) in ids.iter().enumerate() {
+            let v = engine.get(TENANT, id, Duration::ZERO).await.expect("kept");
+            assert_eq!(v.error.as_deref(), Some("job exited with exit status: 2"));
+            let shown = serde_json::to_value(&v).unwrap();
+            if i == 0 {
+                assert_eq!(
+                    shown["failure"],
+                    json!({"by": "something_new", "code": "x.y", "retryable": true, "message": "m"})
+                );
+            } else {
+                assert!(shown.get("failure").is_none(), "{i}: {shown}");
+            }
+        }
+        assert_eq!(
+            engine.sweep().await.unwrap(),
+            0,
+            "the janitor deleted a job"
+        );
+        for id in &ids {
+            let key = format!("jobs/test/{TENANT}/{id}/manifest.json");
+            assert!(s3.object(&key).is_some(), "{key} is gone");
+        }
+        // Written back as it was read: the unknown `by` kept.
+        let m: Manifest = serde_json::from_slice(
+            &s3.object(&format!("jobs/test/{TENANT}/{}/manifest.json", ids[0]))
+                .unwrap(),
+        )
+        .unwrap();
+        let again: serde_json::Value = serde_json::to_value(&m).unwrap();
+        assert_eq!(again["failure"]["by"], "something_new");
+    });
+    rt.shutdown_background();
+}
 
 /// A manifest written before `failure` existed reads back unchanged: its
 /// `error`, and no failure. And one with a failure loads with `main`'s

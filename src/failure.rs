@@ -10,22 +10,31 @@
 //! [`from_value`]). Either way it is informational only: nothing is retried
 //! or resubmitted because of it.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
 /// The longest code a job may give.
 pub const MAX_CODE: usize = 64;
+/// The deepest a job's failure may nest (its own object counted as one):
+/// well inside serde_json's 128 levels, so the manifest that stores it, a
+/// level further in, always reads back.
+pub const MAX_DEPTH: usize = 64;
 /// The prefix of jobcell's own codes, which no job may give.
 pub const RESERVED: &str = "jobcell.";
 
 /// Who gave a job's failure. Set by the server, never taken from a job.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum By {
     /// The job's own, given when it failed on its own.
     Job,
     /// jobcell's: it ended the job itself.
     Jobcell,
+    /// A value only a later jobcell writes, kept as it is: a manifest it
+    /// wrote reads back (after a rollback, say) and is written back the same.
+    /// This version never sets one.
+    #[serde(untagged)]
+    Other(String),
 }
 
 /// A failed job's `failure`, as stored in its manifest and shown by
@@ -49,7 +58,7 @@ pub struct Failure {
 /// rest (its message and details) is for `GET /jobs/{id}`.
 #[derive(Serialize, Debug)]
 pub struct Summary<'a> {
-    pub by: By,
+    pub by: &'a By,
     pub code: &'a str,
     /// Always written: `null` when unknown.
     pub retryable: Option<bool>,
@@ -58,7 +67,7 @@ pub struct Summary<'a> {
 impl Failure {
     pub fn summary(&self) -> Summary<'_> {
         Summary {
-            by: self.by,
+            by: &self.by,
             code: &self.code,
             retryable: self.retryable,
         }
@@ -182,6 +191,24 @@ pub struct Cause {
     pub message: String,
 }
 
+/// A manifest's stored `failure`, read so it can never fail its manifest
+/// (which the server would take for corrupt, and the janitor delete): one
+/// that doesn't parse (a field of a later version's shape, say) is left out,
+/// alone, and logged in fixed words. What is written is checked strictly
+/// before it is stored; this is only the reading.
+pub fn lenient<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Failure>, D::Error> {
+    let Some(value) = Option::<Value>::deserialize(d)? else {
+        return Ok(None);
+    };
+    match serde_json::from_value(value) {
+        Ok(failure) => Ok(Some(failure)),
+        Err(_) => {
+            tracing::warn!("a manifest's stored failure doesn't read as one: it is left out");
+            Ok(None)
+        }
+    }
+}
+
 impl Cause {
     /// The failure jobcell records: its code and `retryable`, no message
     /// (that is `error`) and no details.
@@ -216,6 +243,9 @@ pub fn from_job(bytes: &[u8]) -> Result<Failure, &'static str> {
 /// in fixed words, never with any of the content (a serde error would
 /// quote it).
 pub fn from_value(value: Value) -> Result<Failure, &'static str> {
+    if depth(&value) > MAX_DEPTH {
+        return Err("it is nested more than 64 levels deep");
+    }
     let Value::Object(mut map) = value else {
         return Err("it is not a JSON object");
     };
@@ -256,6 +286,16 @@ pub fn from_value(value: Value) -> Result<Failure, &'static str> {
 
 const BAD_CODE: &str =
     "its code is not lowercase segments of a-z, 0-9 and _ joined by dots, at most 64 characters";
+
+/// How deep `value`'s arrays and objects nest (a scalar is 0). Bounded by
+/// what serde_json reads (128 levels), so the recursion is too.
+fn depth(value: &Value) -> usize {
+    match value {
+        Value::Array(items) => 1 + items.iter().map(depth).max().unwrap_or(0),
+        Value::Object(fields) => 1 + fields.values().map(depth).max().unwrap_or(0),
+        _ => 0,
+    }
+}
 
 /// `[a-z0-9_]+(\.[a-z0-9_]+)*`, at most [`MAX_CODE`] characters.
 pub fn valid_code(code: &str) -> bool {
@@ -401,6 +441,34 @@ mod job_tests {
         assert_eq!(from_job(deep.as_bytes()), Err("it is not valid JSON"));
     }
 
+    /// A failure nests at most 64 levels: a manifest that stores one that
+    /// deep still reads back (serde_json reads 128), and one level more is
+    /// refused (a failure of 127 levels reads alone but not in a manifest).
+    #[test]
+    fn a_failure_nests_at_most_64_levels() {
+        let nested = |levels: usize| {
+            let arrays = levels - 2;
+            let text = format!(
+                r#"{{"code": "deep.ok", "details": {{"a": {}1{}}}}}"#,
+                "[".repeat(arrays),
+                "]".repeat(arrays)
+            );
+            serde_json::from_str::<Value>(&text).unwrap()
+        };
+        assert_eq!(depth(&nested(64)), 64);
+        let f = from_value(nested(64)).expect("64 levels");
+        assert_eq!(
+            from_value(nested(65)),
+            Err("it is nested more than 64 levels deep")
+        );
+        let m = json!({
+            "id": "test.x", "tenant": "t", "state": "failed", "params": null, "attempts": 1,
+            "created_at": 1, "failure": f,
+        });
+        let back: crate::job::Manifest = serde_json::from_str(&m.to_string()).unwrap();
+        assert_eq!(back.failure, Some(f));
+    }
+
     #[test]
     fn sizes_are_counted_up_to_the_bound() {
         let v = json!({"code": "x", "message": "a".repeat(100)});
@@ -413,6 +481,22 @@ mod job_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `by` reads a value only a later version writes, and writes it back
+    /// the same; its own two read and write as they are named.
+    #[test]
+    fn an_unknown_by_is_kept() {
+        let f: Failure = serde_json::from_value(
+            serde_json::json!({"by": "something_new", "code": "x", "retryable": null}),
+        )
+        .unwrap();
+        assert_eq!(f.by, By::Other("something_new".into()));
+        assert_eq!(serde_json::to_value(&f).unwrap()["by"], "something_new");
+        for (by, name) in [(By::Job, "job"), (By::Jobcell, "jobcell")] {
+            assert_eq!(serde_json::to_value(&by).unwrap(), name);
+            assert_eq!(serde_json::from_value::<By>(name.into()).unwrap(), by);
+        }
+    }
 
     /// README.md, "Failures": its table lists every code of jobcell's with
     /// its `retryable`, and no other.

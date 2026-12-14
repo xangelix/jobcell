@@ -314,7 +314,7 @@ enum Failed {
     /// worker's reply), if a valid one.
     Job {
         error: String,
-        failure: Option<Failure>,
+        failure: Option<Box<Failure>>,
     },
 }
 
@@ -332,7 +332,7 @@ impl Failed {
                 let failure = cause.failure();
                 (cause.message, Some(failure))
             }
-            Failed::Job { error, failure } => (error, failure),
+            Failed::Job { error, failure } => (error, failure.map(|f| *f)),
         }
     }
 }
@@ -1380,6 +1380,7 @@ impl Engine {
                     .job_error(id, None, &format!("job exited with {s}"))
                     .await;
                 let failure = self.job_failure(id).await;
+                let failure = failure.map(Box::new);
                 Err(Outcome::Failed(Failed::Job { error, failure }))
             }
             Err(e) => Err(Code::Internal
@@ -1460,6 +1461,7 @@ impl Engine {
                 pool.put(worker);
                 let error = self.job_error(id, error, "job failed").await;
                 let failure = reply_failure(failure);
+                let failure = failure.map(Box::new);
                 Err(Outcome::Failed(Failed::Job { error, failure }))
             }
             worker::Reply::Died(reason) => {

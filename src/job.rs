@@ -201,7 +201,12 @@ pub struct Manifest {
     /// A failed job: what went wrong, for programs (see `failure.rs`).
     /// Absent from manifests written before it existed, and from those of
     /// jobs that failed without one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Read leniently (`failure::lenient`): it never fails the manifest.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::failure::lenient"
+    )]
     pub failure: Option<Failure>,
     #[serde(default)]
     pub files: Vec<FileEntry>,
