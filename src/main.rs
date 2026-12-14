@@ -1,5 +1,6 @@
 mod config;
 mod engine;
+mod failure;
 mod fetch;
 mod http;
 mod isolation;

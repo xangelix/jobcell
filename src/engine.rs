@@ -22,6 +22,7 @@ use tokio::sync::{Notify, Semaphore, mpsc, watch};
 use tracing::Instrument as _;
 
 use crate::config::{Config, JobMode};
+use crate::failure::{Cause, Code, Failure};
 use crate::fetch;
 use crate::isolation::{self, JobUser};
 use crate::job::{
@@ -293,10 +294,42 @@ pub struct Submitted {
 
 enum Outcome {
     Succeeded(Vec<FileEntry>),
-    Failed(String),
+    Failed(Failed),
     Cancelled,
     /// Killed by our own shutdown: leave the manifest alone so it is re-queued.
     Interrupted,
+}
+
+/// How a job failed: its `error`, and its `failure`.
+enum Failed {
+    /// jobcell ended it (a timeout, an input, an upload, ...): its code
+    /// stands, set where the failure happened.
+    Jobcell(Cause),
+    /// It failed on its own (a non-zero exit, `ok: false` from a worker):
+    /// its `error` as ever, and no failure of jobcell's.
+    Job {
+        error: String,
+        failure: Option<Failure>,
+    },
+}
+
+impl From<Cause> for Outcome {
+    fn from(cause: Cause) -> Self {
+        Outcome::Failed(Failed::Jobcell(cause))
+    }
+}
+
+impl Failed {
+    /// The job's `error` (worded as ever) and its `failure`.
+    fn into_parts(self) -> (String, Option<Failure>) {
+        match self {
+            Failed::Jobcell(cause) => {
+                let failure = cause.failure();
+                (cause.message, Some(failure))
+            }
+            Failed::Job { error, failure } => (error, failure),
+        }
+    }
 }
 
 pub enum CancelResult {
@@ -670,6 +703,7 @@ impl Engine {
             finished_at: None,
             expires_at: None,
             error: None,
+            failure: None,
             files: vec![],
             has_log: false,
             callback,
@@ -927,6 +961,7 @@ impl Engine {
             queue_position: None,
             progress: None,
             error: m.error.clone(),
+            failure: m.failure.clone(),
             files: vec![],
             delivered: if m.state == JobState::Succeeded {
                 m.delivered.clone()
@@ -1065,7 +1100,7 @@ impl Engine {
         if !crate::job::is_id(&self.cfg.instance, &id) {
             drop(permit);
             return self
-                .finish(&id, Outcome::Failed("invalid job id".into()))
+                .finish(&id, Code::Internal.because("invalid job id").into())
                 .await;
         }
         let workdir = self.cfg.scratch_dir.join(&id);
@@ -1111,7 +1146,7 @@ impl Engine {
                 safefs::create_dir(&root, &dir.join("out"), dirs)
             })
             .await
-            .map_err(|e| format!("preparing scratch: {e}"))?;
+            .map_err(|e| Code::Internal.because(format!("preparing scratch: {e}")))?;
             fetch::fetch_all(
                 &self.http,
                 &m.inputs,
@@ -1123,7 +1158,7 @@ impl Engine {
             .await
         };
         tokio::select! {
-            r = prepared => if let Err(e) = r { return Outcome::Failed(e) },
+            r = prepared => if let Err(e) = r { return e.into() },
             _ = tokio::time::sleep_until(deadline) => return self.timed_out(),
             _ = cancelled(cancel) => return Outcome::Cancelled,
         }
@@ -1145,7 +1180,7 @@ impl Engine {
             error_file: workdir.join("error.txt"),
             log: match log {
                 Ok(log) => log,
-                Err(e) => return Outcome::Failed(format!("writing params: {e}")),
+                Err(e) => return Code::Params.because(format!("writing params: {e}")).into(),
             },
         };
         let ran = match &self.workers {
@@ -1193,12 +1228,12 @@ impl Engine {
             let (root, out) = (scratch.clone(), job.join("out"));
             let names = safefs::blocking(move || safefs::walk_files(&root, &out))
                 .await
-                .map_err(|e| format!("listing results: {e}"))?;
+                .map_err(|e| Code::Internal.because(format!("listing results: {e}")))?;
             for name in names {
                 let (root, path) = (scratch.clone(), job.join("out").join(&name));
                 let file = safefs::blocking(move || safefs::open_file(&root, &path))
                     .await
-                    .map_err(|e| format!("reading result {name}: {e}"))?;
+                    .map_err(|e| Code::Internal.because(format!("reading result {name}: {e}")))?;
                 if let Some(output) = m.outputs.iter().find(|o| o.name == name) {
                     self.cell(id).began.lock().unwrap().push(name.clone());
                     let done =
@@ -1220,11 +1255,10 @@ impl Engine {
                     });
                 } else {
                     let key = self.store.file_key(&m.tenant, &m.id, &name);
-                    let size = self
-                        .store
-                        .upload_file(file, &key)
-                        .await
-                        .map_err(|e| format!("uploading {name}: {e}"))?;
+                    let size =
+                        self.store.upload_file(file, &key).await.map_err(|e| {
+                            store_code(&e).because(format!("uploading {name}: {e}"))
+                        })?;
                     tracing::info!("uploaded {name} ({size} bytes)");
                     files.push(FileEntry {
                         name,
@@ -1238,12 +1272,12 @@ impl Engine {
                 .iter()
                 .find(|o| !delivered.iter().any(|d| d.name == o.name))
             {
-                return Err(format!(
+                return Err(Code::UploadMissingOutput.because(format!(
                     "the job did not produce its declared output {:?}",
                     missing.name
-                ));
+                )));
             }
-            Ok::<_, String>((files, delivered))
+            Ok::<_, Cause>((files, delivered))
         };
         let outcome = tokio::select! {
             r = upload => match r {
@@ -1252,15 +1286,15 @@ impl Engine {
                     self.cell(id).manifest.send_modify(set);
                     Outcome::Succeeded(files)
                 }
-                Err(e) => Outcome::Failed(e),
+                Err(e) => e.into(),
             },
             _ = cancelled(cancel) => Outcome::Cancelled,
             // The upload phase has a deadline of its own, so no store (a
             // tenant's, slow on purpose) keeps the slot past it.
-            _ = tokio::time::sleep_until(deadline) => Outcome::Failed(format!(
+            _ = tokio::time::sleep_until(deadline) => Code::UploadTimeout.because(format!(
                 "uploading timed out after {}s (UPLOAD_TIMEOUT_SECS)",
                 self.cfg.upload_timeout.as_secs()
-            )),
+            )).into(),
         };
         outcome
     }
@@ -1300,8 +1334,9 @@ impl Engine {
             }
             cmd.spawn()
         })();
-        let mut child =
-            spawned.map_err(|e| Outcome::Failed(format!("failed to start job: {e}")))?;
+        let mut child = spawned.map_err(|e| {
+            Outcome::from(Code::StartFailed.because(format!("failed to start job: {e}")))
+        })?;
         let pid = child.id().unwrap_or(0);
         let pgid = self.active.lock().unwrap()[id].pgid.clone();
         pgid.store(pid, Ordering::SeqCst);
@@ -1312,7 +1347,7 @@ impl Engine {
             tracing::error!("{e}");
             kill_tree(&mut child).await;
             pgid.store(0, Ordering::SeqCst);
-            return Err(Outcome::Failed(e));
+            return Err(Code::StartFailed.because(e).into());
         }
 
         let status = tokio::select! {
@@ -1337,9 +1372,14 @@ impl Engine {
                 let error = self
                     .job_error(id, None, &format!("job exited with {s}"))
                     .await;
-                Err(Outcome::Failed(error))
+                Err(Outcome::Failed(Failed::Job {
+                    error,
+                    failure: None,
+                }))
             }
-            Err(e) => Err(Outcome::Failed(format!("waiting for job: {e}"))),
+            Err(e) => Err(Code::Internal
+                .because(format!("waiting for job: {e}"))
+                .into()),
         }
     }
 
@@ -1374,14 +1414,17 @@ impl Engine {
             error_file: &p.error_file,
         };
         let sent = match p.log.try_clone() {
-            Ok(log) => worker.send(&request, log).await,
-            Err(e) => Err(format!("opening the job's log: {e}")),
+            Ok(log) => worker
+                .send(&request, log)
+                .await
+                .map_err(|e| Code::StartFailed.because(e)),
+            Err(e) => Err(Code::Internal.because(format!("opening the job's log: {e}"))),
         };
         if let Err(e) = sent {
             pgid.store(0, Ordering::SeqCst);
             worker.kill().await;
             self.respawn(worker.slot);
-            return Err(Outcome::Failed(e));
+            return Err(e.into());
         }
         let reply = tokio::select! {
             r = worker.reply() => r,
@@ -1411,7 +1454,10 @@ impl Engine {
             worker::Reply::Failed(error) => {
                 pool.put(worker);
                 let error = self.job_error(id, error, "job failed").await;
-                Err(Outcome::Failed(error))
+                Err(Outcome::Failed(Failed::Job {
+                    error,
+                    failure: None,
+                }))
             }
             worker::Reply::Died(reason) => {
                 // A crash mid-job usually means this input crashes it: fail
@@ -1419,16 +1465,18 @@ impl Engine {
                 tracing::warn!("worker {} died: {reason}", worker.slot);
                 self.respawn(worker.slot);
                 let error = self.job_error(id, None, &reason).await;
-                Err(Outcome::Failed(error))
+                Err(Code::WorkerDied.because(error).into())
             }
         }
     }
 
     fn timed_out(&self) -> Outcome {
-        Outcome::Failed(format!(
-            "timed out after {}s",
-            self.cfg.job_timeout.as_secs()
-        ))
+        Code::Timeout
+            .because(format!(
+                "timed out after {}s",
+                self.cfg.job_timeout.as_secs()
+            ))
+            .into()
     }
 
     /// The failure message: the job's own (reply, then `$JOB_ERROR_FILE`),
@@ -1623,9 +1671,12 @@ impl Engine {
         };
         let finished = now();
         let expires = finished + self.cfg.result_ttl.as_secs();
-        let (state, error, files) = match outcome {
-            Outcome::Succeeded(files) => (JobState::Succeeded, None, files),
-            Outcome::Failed(e) => (JobState::Failed, Some(e), vec![]),
+        let (state, error, failure, files) = match outcome {
+            Outcome::Succeeded(files) => (JobState::Succeeded, None, None, files),
+            Outcome::Failed(failed) => {
+                let (error, failure) = failed.into_parts();
+                (JobState::Failed, Some(error), failure, vec![])
+            }
             Outcome::Cancelled | Outcome::Interrupted => unreachable!(),
         };
         tracing::info!(
@@ -1638,6 +1689,7 @@ impl Engine {
         let apply = move |m: &mut Manifest| {
             m.aborts = aborts;
             m.error = error;
+            m.failure = failure;
             m.files = files;
             m.finished_at = Some(finished);
             m.expires_at = Some(expires);
@@ -1740,10 +1792,12 @@ impl Engine {
             if m.attempts >= self.cfg.max_attempts {
                 tracing::warn!(job = %m.id, "giving up after {} interrupted attempts", m.attempts);
                 let t = now();
-                m.error = Some(format!(
+                let cause = Code::Interrupted.because(format!(
                     "interrupted {} times by server restarts",
                     m.attempts
                 ));
+                m.failure = Some(cause.failure());
+                m.error = Some(cause.message);
                 m.finished_at = Some(t);
                 m.expires_at = Some(t + self.cfg.result_ttl.as_secs());
                 set_state(&mut m, JobState::Failed, t);
@@ -2098,6 +2152,17 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes))
 }
 
+/// Why the server's own bucket didn't take a result: larger than S3
+/// stores, a passing fault (no answer, a `5xx`, a `429`), or anything else
+/// (the server's side).
+fn store_code(e: &S3Error) -> Code {
+    match e {
+        S3Error::TooLarge(_) => Code::UploadTooLarge,
+        e if e.is_transient() => Code::UploadUnreachable,
+        _ => Code::Internal,
+    }
+}
+
 /// Resolves once cancellation is requested. (Wrapping `wait_for` drops its
 /// non-Send borrow guard, and a dropped sender means "never".)
 async fn cancelled(rx: &mut watch::Receiver<bool>) {
@@ -2172,6 +2237,8 @@ impl Engine {
     }
 }
 
+#[cfg(test)]
+mod failure_tests;
 #[cfg(test)]
 mod multipart_tests;
 #[cfg(test)]

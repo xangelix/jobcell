@@ -680,6 +680,7 @@ pub fn keep_for_delivery(m: &mut Manifest) {
     m.outputs.clear();
     if m.state == JobState::Cancelled {
         m.error = None;
+        m.failure = None;
         m.files.clear();
         m.delivered.clear();
         m.has_log = false;

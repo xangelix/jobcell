@@ -23,6 +23,7 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::{StatusCode, Url};
 use tokio::io::AsyncWriteExt;
 
+use crate::failure::{Cause, Code};
 use crate::job::{Input, MultipartOutput, Output};
 use crate::{multipart, safefs};
 
@@ -200,7 +201,8 @@ pub fn redact(url: &str) -> String {
 /// Download every input into `root/dir` (an existing directory), writing
 /// progress to `root/progress` (best effort). Both are paths below `root`,
 /// the scratch dir, created through `safefs` with `perms`. `limit` caps the
-/// total bytes (0 = none).
+/// total bytes (0 = none). A failure carries its code
+/// (`jobcell.input.*`).
 pub async fn fetch_all(
     client: &reqwest::Client,
     inputs: &[Input],
@@ -208,7 +210,7 @@ pub async fn fetch_all(
     dir: &Path,
     limit: u64,
     progress: &Path,
-) -> Result<(), String> {
+) -> Result<(), Cause> {
     let progress = (root, progress, perms);
     let mut total = 0u64;
     for (i, input) in inputs.iter().enumerate() {
@@ -267,19 +269,20 @@ pub struct Pace {
 /// and the completion. Every request is retried on network errors, `5xx`,
 /// `429` and a stall (`pace.idle` without a byte sent or received). A
 /// failed multipart output is not aborted here: the job's end does that,
-/// for every multipart output it didn't complete.
+/// for every multipart output it didn't complete. A failure carries its
+/// code (`jobcell.upload.*`).
 pub async fn deliver(
     client: &reqwest::Client,
     file: std::fs::File,
     output: &Output,
     pace: Pace,
-) -> Result<Delivered, String> {
+) -> Result<Delivered, Cause> {
     match (&output.url, &output.multipart) {
         (_, Some(mp)) => deliver_parts(client, file, &output.name, mp, pace).await,
         (Some(url), None) => put_output(client, file, &output.name, url, pace.idle)
             .await
             .map(|size| Delivered { size, parts: None }),
-        (None, None) => Err(format!("output {} has no URL", output.name)),
+        (None, None) => Err(Code::Internal.because(format!("output {} has no URL", output.name))),
     }
 }
 
@@ -290,11 +293,15 @@ async fn put_output(
     name: &str,
     url: &str,
     idle: Duration,
-) -> Result<u64, String> {
+) -> Result<u64, Cause> {
     let what = format!("output {name} ({})", redact(url));
-    let len = file.metadata().map_err(|e| format!("{what}: {e}"))?.len();
+    let len = file
+        .metadata()
+        .map_err(|e| Code::Internal.because(format!("{what}: {e}")))?
+        .len();
     if len > crate::s3::MAX_PUT_BYTES {
-        return Err(format!("{what} is larger than a single PUT allows (5 GiB)"));
+        return Err(Code::UploadTooLarge
+            .because(format!("{what} is larger than a single PUT allows (5 GiB)")));
     }
     let file = Arc::new(file);
     let mut attempt = 0;
@@ -314,14 +321,14 @@ async fn put_output(
                 let status = resp.status();
                 let msg = format!("delivering {what}: HTTP {status}");
                 if !(status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS) {
-                    return Err(msg);
+                    return Err(Code::UploadRefused.because(msg));
                 }
                 msg
             }
             Some(Err(e)) => format!("delivering {what}: {}", error_chain(&e.without_url())),
         };
         if attempt >= ATTEMPTS {
-            return Err(failure);
+            return Err(Code::UploadUnreachable.because(failure));
         }
         tracing::warn!("{failure} (attempt {attempt}, retrying)");
         tokio::time::sleep(Duration::from_secs(2u64.pow(attempt))).await;
@@ -337,22 +344,25 @@ async fn deliver_parts(
     name: &str,
     mp: &MultipartOutput,
     pace: Pace,
-) -> Result<Delivered, String> {
+) -> Result<Delivered, Cause> {
     let idle = pace.idle;
     let what = format!("output {name} ({})", redact(&mp.complete_url));
-    let len = file.metadata().map_err(|e| format!("{what}: {e}"))?.len();
+    let len = file
+        .metadata()
+        .map_err(|e| Code::Internal.because(format!("{what}: {e}")))?
+        .len();
     if len > multipart::MAX_OBJECT {
-        return Err(format!(
+        return Err(Code::UploadTooLarge.because(format!(
             "{what}: {len} bytes is more than one object may hold (5 TiB)"
-        ));
+        )));
     }
     let count = multipart::part_count(len, mp.part_size);
     if count > mp.part_urls.len() as u64 {
-        return Err(format!(
+        return Err(Code::UploadTooLarge.because(format!(
             "{what}: {len} bytes need {count} parts of {} bytes, but {} part URLs were given",
             mp.part_size,
             mp.part_urls.len()
-        ));
+        )));
     }
     let file = Arc::new(file);
     let etags = multipart::each_part(count, pace.concurrency, |n| {
@@ -376,10 +386,10 @@ async fn deliver_parts(
                 multipart::etag(&resp).map_err(|e| Attempt::permanent(format!("{part}: {e}")))
             })
             .await
-            .map_err(|a| a.0)
         }
     })
-    .await?;
+    .await
+    .map_err(Attempt::cause)?;
     let xml = multipart::complete_xml(&etags);
     let completing = format!("completing {what}");
     multipart::retry(&completing, Attempt::transient, || async {
@@ -404,7 +414,7 @@ async fn deliver_parts(
             .map_err(|f| Attempt(format!("{completing}: {}", f.detail), f.transient))
     })
     .await
-    .map_err(|a| a.0)?;
+    .map_err(Attempt::cause)?;
     Ok(Delivered {
         size: len,
         parts: Some(count),
@@ -456,6 +466,17 @@ impl Attempt {
         self.1
     }
 
+    /// A delivery's last failed attempt, as the job's failure: a transient
+    /// one outlasted its retries; any other was refused.
+    fn cause(self) -> Cause {
+        let code = if self.1 {
+            Code::UploadUnreachable
+        } else {
+            Code::UploadRefused
+        };
+        code.because(self.0)
+    }
+
     fn permanent(msg: String) -> Self {
         Attempt(msg, false)
     }
@@ -496,8 +517,8 @@ impl Attempt {
 
 enum Failure {
     /// Retrying won't help (a 4xx: expired link, missing object; a limit).
-    Permanent(String),
-    Transient(String),
+    Permanent(Cause),
+    Transient(Cause),
 }
 
 async fn fetch_one(
@@ -516,31 +537,38 @@ async fn fetch_one(
         .await
         // `without_url`: reqwest's errors embed the full URL, signature and all.
         .map_err(|e| {
-            Failure::Transient(format!(
+            Failure::Transient(Code::InputUnreachable.because(format!(
                 "fetching {what}: {}",
                 error_chain(&e.without_url())
-            ))
+            )))
         })?;
     let status = resp.status();
     if !status.is_success() {
         let msg = format!("fetching {what}: HTTP {status}");
         return Err(
             if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
-                Failure::Transient(msg)
+                Failure::Transient(Code::InputUnreachable.because(msg))
+            } else if matches!(status, StatusCode::NOT_FOUND | StatusCode::GONE) {
+                Failure::Permanent(Code::InputNotFound.because(msg))
             } else {
-                Failure::Permanent(msg)
+                Failure::Permanent(Code::InputRefused.because(msg))
             },
         );
     }
     let length = resp.content_length();
     let over = |n: u64| limit > 0 && already + n > limit;
+    let too_large = || {
+        Failure::Permanent(
+            Code::InputTooLarge.because(format!("{what} is larger than MAX_INPUT_BYTES ({limit})")),
+        )
+    };
     if length.is_some_and(over) {
-        return Err(Failure::Permanent(format!(
-            "{what} is larger than MAX_INPUT_BYTES ({limit})"
-        )));
+        return Err(too_large());
     }
 
-    let io = |e: std::io::Error| Failure::Transient(format!("writing {what}: {e}"));
+    let io = |e: std::io::Error| {
+        Failure::Transient(Code::Internal.because(format!("writing {what}: {e}")))
+    };
     let (root_dir, dest_rel) = (root.to_path_buf(), dest.to_path_buf());
     let mut file = safefs::blocking(move || safefs::create_file(&root_dir, &dest_rel, perms))
         .await
@@ -552,24 +580,23 @@ async fn fetch_one(
     loop {
         let chunk = match tokio::time::timeout(IDLE_TIMEOUT, stream.next()).await {
             Err(_) => {
-                return Err(Failure::Transient(format!(
-                    "fetching {what}: stalled for {IDLE_TIMEOUT:?}"
-                )));
+                return Err(Failure::Transient(
+                    Code::InputUnreachable
+                        .because(format!("fetching {what}: stalled for {IDLE_TIMEOUT:?}")),
+                ));
             }
             Ok(None) => break,
             Ok(Some(Err(e))) => {
-                return Err(Failure::Transient(format!(
+                return Err(Failure::Transient(Code::InputUnreachable.because(format!(
                     "fetching {what}: {}",
                     error_chain(&e.without_url())
-                )));
+                ))));
             }
             Ok(Some(Ok(chunk))) => chunk,
         };
         got += chunk.len() as u64;
         if over(got) {
-            return Err(Failure::Permanent(format!(
-                "{what} is larger than MAX_INPUT_BYTES ({limit})"
-            )));
+            return Err(too_large());
         }
         file.write_all(&chunk).await.map_err(io)?;
         if reported.elapsed() >= Duration::from_secs(1) {
@@ -580,10 +607,10 @@ async fn fetch_one(
     }
     file.flush().await.map_err(io)?;
     if length.is_some_and(|l| l != got) {
-        return Err(Failure::Transient(format!(
+        return Err(Failure::Transient(Code::InputUnreachable.because(format!(
             "fetching {what}: got {got} of {} bytes",
             length.unwrap_or(0)
-        )));
+        ))));
     }
     Ok(got)
 }

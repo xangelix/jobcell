@@ -41,7 +41,9 @@ pub enum Error {
     /// A `2xx` whose body reports an error (`CompleteMultipartUpload` can
     /// answer so), and whether S3 says a retry may help.
     InBody(String, bool),
-    /// Refused before anything was sent (a file larger than S3 stores).
+    /// Refused before anything was sent: a file larger than S3 stores.
+    TooLarge(String),
+    /// Failed here, not at the store (a task that didn't finish).
     Local(String),
 }
 
@@ -55,7 +57,7 @@ impl Error {
                 status.is_server_error() || *status == StatusCode::TOO_MANY_REQUESTS
             }
             Error::InBody(_, transient) => *transient,
-            Error::Io(_) | Error::Protocol(_) | Error::Local(_) => false,
+            Error::Io(_) | Error::Protocol(_) | Error::TooLarge(_) | Error::Local(_) => false,
         }
     }
 }
@@ -68,7 +70,7 @@ impl fmt::Display for Error {
             Error::Io(e) => write!(f, "{e}"),
             Error::Protocol(e) => write!(f, "unexpected response: {e}"),
             Error::InBody(e, _) => write!(f, "the store answered with an error: {e}"),
-            Error::Local(e) => write!(f, "{e}"),
+            Error::TooLarge(e) | Error::Local(e) => write!(f, "{e}"),
         }
     }
 }
@@ -237,7 +239,7 @@ impl Client {
         content_type: &str,
     ) -> Result<u64> {
         let size = multipart::part_size(len, self.parts.size)
-            .map_err(|e| Error::Local(format!("{key}: {e}")))?;
+            .map_err(|e| Error::TooLarge(format!("{key}: {e}")))?;
         let count = multipart::part_count(len, size);
         let upload = self.create_upload(key, content_type).await?;
         let file = Arc::new(file);

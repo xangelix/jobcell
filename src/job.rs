@@ -2,6 +2,8 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::failure::Failure;
+
 /// In the order a job moves through them (which is also the order webhook
 /// deliveries are made in).
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -196,6 +198,11 @@ pub struct Manifest {
     pub expires_at: Option<u64>,
     #[serde(default)]
     pub error: Option<String>,
+    /// A failed job: what went wrong, for programs (see `failure.rs`).
+    /// Absent from manifests written before it existed, and from those of
+    /// jobs that failed without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<Failure>,
     #[serde(default)]
     pub files: Vec<FileEntry>,
     #[serde(default)]
@@ -298,6 +305,10 @@ pub struct JobView {
     pub progress: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// A failed job's failure, if it has one: `{"by", "code", "retryable",
+    /// "message", "details"}`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure: Option<Failure>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<FileView>,
     /// Declared outputs uploaded to the caller's URLs (no download URL here).

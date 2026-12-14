@@ -31,7 +31,7 @@ fn is_complete(req: &Request) -> bool {
 }
 
 /// Answer the first `times` requests `matches` holds for with `answer`.
-fn fail(
+pub(super) fn fail(
     s3: &FakeS3,
     times: usize,
     matches: impl Fn(&Request) -> bool + Send + Sync + 'static,
@@ -47,7 +47,7 @@ fn fail(
     });
 }
 
-fn s3_error(status: u16, code: &str) -> Response {
+pub(super) fn s3_error(status: u16, code: &str) -> Response {
     Response::status(status).body(format!(
         "<Error><Code>{code}</Code><Message>injected</Message></Error>"
     ))
@@ -55,13 +55,16 @@ fn s3_error(status: u16, code: &str) -> Response {
 
 /// Holds the first request `matches` holds for until released (at most 20
 /// s), then lets it through.
-struct Hold {
+pub(super) struct Hold {
     held: AtomicBool,
     release: AtomicBool,
 }
 
 impl Hold {
-    fn on(s3: &FakeS3, matches: impl Fn(&Request) -> bool + Send + Sync + 'static) -> Arc<Hold> {
+    pub(super) fn on(
+        s3: &FakeS3,
+        matches: impl Fn(&Request) -> bool + Send + Sync + 'static,
+    ) -> Arc<Hold> {
         let hold = Arc::new(Hold {
             held: AtomicBool::new(false),
             release: AtomicBool::new(false),
@@ -103,7 +106,7 @@ impl Hold {
         hold
     }
 
-    async fn wait_held(&self) {
+    pub(super) async fn wait_held(&self) {
         let deadline = Instant::now() + Duration::from_secs(20);
         while !self.held.load(Ordering::SeqCst) {
             assert!(Instant::now() < deadline, "the request was never held");
@@ -111,7 +114,7 @@ impl Hold {
         }
     }
 
-    fn release(&self) {
+    pub(super) fn release(&self) {
         self.release.store(true, Ordering::SeqCst);
     }
 }
@@ -1658,7 +1661,7 @@ async fn r3_a_trickling_store_does_not_keep_the_slot_past_the_deadline() {
 }
 
 #[path = "main_job_types.rs"]
-mod main_types;
+pub(super) mod main_types;
 
 /// Review finding 6: a jobcell rolled back to `main` couldn't parse this
 /// branch's manifests (`main`'s `Output.url` is a `String`; a multipart
