@@ -31,7 +31,7 @@
             }
           }
         },
-        "description": "A body that isn't valid JSON or doesn't match the schema, or a submit the server refuses (an input or output URL it won't fetch from, duplicate names, webhooks off, a bad `Idempotency-Key`, a `timeout_secs` above `JOB_TIMEOUT_SECS`). A refusal programs can tell apart has a `failure` with its code (`jobcell.submit.timeout_secs`)."
+        "description": "A body that isn't valid JSON or doesn't match the schema, or a submit the server refuses (an input or output URL it won't fetch from, duplicate names, webhooks off, a bad `Idempotency-Key`, a `timeout_secs` above `JOB_TIMEOUT_SECS`), or a query parameter that isn't valid. A refusal programs can tell apart has a `failure` with its code (`jobcell.submit.timeout_secs`, `jobcell.query.invalid`)."
       },
       "401": {
         "content": {
@@ -1160,7 +1160,7 @@
         "summary": "Cancel a job, or delete a finished one's results"
       },
       "get": {
-        "description": "A job still in progress is held for up to `wait` seconds (capped at `MAX_WAIT_SECS`) until its state changes. A succeeded job has presigned `files[].url`, minted on every call and valid until `urls_expire_at`; a failed one has `error`, and `failure` when it has one.",
+        "description": "A job still in progress is held for up to `wait` seconds (capped at `MAX_WAIT_SECS`) until its state changes, or, with `wake=progress`, its state or its progress. A succeeded job has presigned `files[].url`, minted on every call and valid until `urls_expire_at`; a failed one has `error`, and `failure` when it has one.",
         "operationId": "getJob",
         "parameters": [
           {
@@ -1176,6 +1176,20 @@
               "minimum": 0,
               "type": "integer"
             }
+          },
+          {
+            "description": "What ends the long-poll: `state` (the default), a change of the job's state; or `progress`, a change of its state or of its progress (`progress_updated_at` moves). Any other value is a `400` (`jobcell.query.invalid`).",
+            "in": "query",
+            "name": "wake",
+            "required": false,
+            "schema": {
+              "default": "state",
+              "enum": [
+                "state",
+                "progress"
+              ],
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -1188,6 +1202,9 @@
               }
             },
             "description": "The job."
+          },
+          "400": {
+            "$ref": "#/components/responses/400"
           },
           "401": {
             "$ref": "#/components/responses/401"

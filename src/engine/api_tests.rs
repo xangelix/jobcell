@@ -319,3 +319,60 @@ async fn without_a_per_tenant_cap_the_queue_is_the_bound() {
         engine.cancel(TENANT, id).await.unwrap();
     }
 }
+
+// ------------------------------------------------- long-polls and progress
+
+/// A long-poll with `Wake::Progress` ends when the progress changes; the
+/// default waits for the state, as ever, whatever the progress does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_poll_wakes_on_progress_only_when_asked() {
+    let (s3, bin, scratch) = (FakeS3::start(), TempDir::new(), TempDir::new());
+    let cmd = script(
+        &bin,
+        "ticking",
+        "#!/bin/sh\ni=0\nwhile :; do i=$((i+1))\n\
+         printf '{\"done\":%d}' $i > \"$JOB_WORK_DIR/p.tmp\" && mv \"$JOB_WORK_DIR/p.tmp\" \"$JOB_PROGRESS\"\n\
+         sleep 2; done\n",
+    );
+    let engine = start_with(config(&s3, &scratch, &cmd)).await;
+    let job = submit(&engine, TENANT, json!({})).await;
+    let seen = until(&engine, TENANT, &job.id, 20, |v| v.progress.is_some())
+        .await
+        .unwrap();
+    // The default: a progress change doesn't end the wait; 3 s pass.
+    let started = Instant::now();
+    let v = engine
+        .get_waking(TENANT, &job.id, Duration::from_secs(3), Wake::State)
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() >= Duration::from_millis(2900),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(v.state, JobState::Running);
+    assert_ne!(v.progress, seen.progress, "it moved meanwhile");
+    // Waking on progress: back as soon as it changes (every 2 s, read
+    // every 1 s), well before the 5 s.
+    let before = v.progress.clone();
+    let started = Instant::now();
+    let v = engine
+        .get_waking(TENANT, &job.id, Duration::from_secs(5), Wake::Progress)
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(4000),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_ne!(v.progress, before);
+    assert!(v.progress_updated_at.is_some());
+    engine.cancel(TENANT, &job.id).await.unwrap();
+    // A finished (or gone) job answers at once, whatever wakes it.
+    let started = Instant::now();
+    let gone = engine
+        .get_waking(TENANT, &job.id, Duration::from_secs(5), Wake::Progress)
+        .await;
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(matches!(gone, Err(EngineError::NotFound)), "{gone:?}");
+}

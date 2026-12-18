@@ -214,6 +214,8 @@ pub enum Refusal {
     WebhooksPending,
     /// A submit's `timeout_secs` is 0, or above `JOB_TIMEOUT_SECS`.
     TimeoutSecs,
+    /// A query parameter that isn't valid (`wake`).
+    Query,
 }
 
 /// `by` in every refusal: jobcell's.
@@ -221,11 +223,12 @@ static JOBCELL: By = By::Jobcell;
 
 impl Refusal {
     #[cfg(test)]
-    pub const ALL: [Refusal; 4] = [
+    pub const ALL: [Refusal; 5] = [
         Refusal::QueueFull,
         Refusal::TenantQueueFull,
         Refusal::WebhooksPending,
         Refusal::TimeoutSecs,
+        Refusal::Query,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -234,6 +237,7 @@ impl Refusal {
             Refusal::TenantQueueFull => "jobcell.queue.tenant_full",
             Refusal::WebhooksPending => "jobcell.queue.webhooks_pending",
             Refusal::TimeoutSecs => "jobcell.submit.timeout_secs",
+            Refusal::Query => "jobcell.query.invalid",
         }
     }
 
@@ -242,7 +246,7 @@ impl Refusal {
         match self {
             Refusal::QueueFull | Refusal::WebhooksPending => 503,
             Refusal::TenantQueueFull => 429,
-            Refusal::TimeoutSecs => 400,
+            Refusal::TimeoutSecs | Refusal::Query => 400,
         }
     }
 
@@ -251,7 +255,7 @@ impl Refusal {
     pub fn retryable(self) -> bool {
         match self {
             Refusal::QueueFull | Refusal::TenantQueueFull | Refusal::WebhooksPending => true,
-            Refusal::TimeoutSecs => false,
+            Refusal::TimeoutSecs | Refusal::Query => false,
         }
     }
 
@@ -260,7 +264,7 @@ impl Refusal {
     pub fn retry_after(self) -> Option<&'static str> {
         match self {
             Refusal::QueueFull | Refusal::TenantQueueFull | Refusal::WebhooksPending => Some("60"),
-            Refusal::TimeoutSecs => None,
+            Refusal::TimeoutSecs | Refusal::Query => None,
         }
     }
 

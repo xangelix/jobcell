@@ -287,8 +287,9 @@ impl Spec {
 }
 
 /// A one-shot job that does what its params ask: `fail`, `slow` (writes
-/// progress, typed fields and one of its own, then sleeps), and otherwise
-/// writes a result (and `out.txt`, a declared output).
+/// progress, typed fields and one of its own, then sleeps), `tick` (counts
+/// up its progress every second), and otherwise writes a result (and
+/// `out.txt`, a declared output).
 const JOB: &str = r#"#!/bin/sh
 p=$(cat "$JOB_PARAMS")
 case "$p" in
@@ -299,6 +300,11 @@ case "$p" in
 *'"slow"'*)
   printf '{"message":"working","done":2,"total":4,"unit":"files","stage":"encode"}' > progress.tmp && mv progress.tmp "$JOB_PROGRESS"
   sleep 60 ;;
+*'"tick"'*)
+  i=0
+  while :; do
+    i=$((i+1)); printf '{"done":%d}' "$i" > progress.tmp && mv progress.tmp "$JOB_PROGRESS"; sleep 1
+  done ;;
 esac
 echo result > "$JOB_OUTPUT_DIR/result.txt"
 echo delivered > "$JOB_OUTPUT_DIR/out.txt"
@@ -545,6 +551,18 @@ impl<E: Debug + 'static> Api<E> {
     }
 }
 
+/// Wait until no job is queued or running (cancelled ones take a moment
+/// to leave).
+async fn idle<E: Debug + 'static>(api: &mut Api<E>) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while api.call(Call::new(Method::GET, "/status")).await.json["queued"].as_u64() != Some(0)
+        || crate::http::ENGINE.get().unwrap().status().running != 0
+    {
+        assert!(Instant::now() < deadline, "the cancelled jobs never left");
+        ntex::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 fn job_id(a: &Answer) -> String {
     a.json["id"].as_str().expect("a job id").to_string()
 }
@@ -776,6 +794,51 @@ async fn the_server_keeps_the_document() {
     api.expect(Call::new(M::DELETE, "/jobs/{id}").id(&slow_id), 202)
         .await;
 
+    // A long-poll that wakes on progress: back once the count moves, well
+    // within the wait; `wake` other than `state` or `progress` is refused.
+    let a = api
+        .expect(
+            Call::new(M::POST, "/jobs").json(json!({ "params": { "mode": "tick" } })),
+            202,
+        )
+        .await;
+    let tick_id = job_id(&a);
+    let seen = api
+        .until(&tick_id, |j| j["progress"]["done"].is_u64())
+        .await;
+    let started = Instant::now();
+    let woken = api
+        .expect(
+            Call {
+                query: &[("wait", "5".into()), ("wake", "progress".into())],
+                ..Call::new(M::GET, "/jobs/{id}").id(&tick_id)
+            },
+            200,
+        )
+        .await;
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_ne!(woken.json["progress"], seen["progress"]);
+    let bad = api
+        .expect(
+            Call {
+                query: &[("wake", "never".into())],
+                ..Call::new(M::GET, "/jobs/{id}").id(&tick_id)
+            },
+            400,
+        )
+        .await;
+    assert_eq!(bad.json["failure"]["code"], "jobcell.query.invalid");
+    assert_eq!(
+        bad.json["error"],
+        "wake must be state or progress, got \"never\""
+    );
+    api.expect(Call::new(M::DELETE, "/jobs/{id}").id(&tick_id), 202)
+        .await;
+
     api.expect(Call::new(M::GET, "/jobs"), 200).await;
 
     // Missing jobs.
@@ -786,7 +849,9 @@ async fn the_server_keeps_the_document() {
     }
 
     // A tenant's full share of the queue (one job waiting, both slots
-    // taken), then the full queue, with the other tenant's job.
+    // taken), then the full queue, with the other tenant's job; once the
+    // cancelled jobs have left.
+    idle(&mut api).await;
     let slow_job = |key| Call {
         key: Some(key),
         ..Call::new(M::POST, "/jobs").json(json!({ "params": { "mode": "slow" } }))
@@ -848,13 +913,7 @@ async fn the_server_keeps_the_document() {
         .await;
 
     // A submit the bucket refuses, once the cancelled jobs have left.
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while api.call(Call::new(M::GET, "/status")).await.json["queued"].as_u64() != Some(0)
-        || crate::http::ENGINE.get().unwrap().status().running != 0
-    {
-        assert!(Instant::now() < deadline, "the cancelled jobs never left");
-        ntex::time::sleep(Duration::from_millis(50)).await;
-    }
+    idle(&mut api).await;
     world.broken.store(true, Ordering::SeqCst);
     api.expect(Call::new(M::POST, "/jobs").json(json!({})), 502)
         .await;

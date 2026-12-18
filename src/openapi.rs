@@ -230,9 +230,10 @@ fn get(s: &mut Schemas) -> Value {
         "operationId": "getJob",
         "summary": "Get a job, long-polling for a change",
         "description": "A job still in progress is held for up to `wait` seconds \
-            (capped at `MAX_WAIT_SECS`) until its state changes. A succeeded job has \
-            presigned `files[].url`, minted on every call and valid until `urls_expire_at`; \
-            a failed one has `error`, and `failure` when it has one.",
+            (capped at `MAX_WAIT_SECS`) until its state changes, or, with `wake=progress`, \
+            its state or its progress. A succeeded job has presigned `files[].url`, minted \
+            on every call and valid until `urls_expire_at`; a failed one has `error`, and \
+            `failure` when it has one.",
         "parameters": [
             { "$ref": "#/components/parameters/JobId" },
             {
@@ -243,8 +244,18 @@ fn get(s: &mut Schemas) -> Value {
                     at once).",
                 "schema": { "type": "integer", "minimum": 0, "default": 0 },
             },
+            {
+                "name": "wake",
+                "in": "query",
+                "required": false,
+                "description": "What ends the long-poll: `state` (the default), a change of \
+                    the job's state; or `progress`, a change of its state or of its progress \
+                    (`progress_updated_at` moves). Any other value is a `400` \
+                    (`jobcell.query.invalid`).",
+                "schema": { "type": "string", "enum": ["state", "progress"], "default": "state" },
+            },
         ],
-        "responses": with(errors(&["401", "404", "500", "502"]), json!({
+        "responses": with(errors(&["400", "401", "404", "500", "502"]), json!({
             "200": { "description": "The job.", "content": json_body(s.response::<JobView>()) },
         })),
     })
@@ -389,8 +400,9 @@ pub fn document() -> Value {
                 "400": error("A body that isn't valid JSON or doesn't match the schema, or a \
                     submit the server refuses (an input or output URL it won't fetch from, \
                     duplicate names, webhooks off, a bad `Idempotency-Key`, a `timeout_secs` \
-                    above `JOB_TIMEOUT_SECS`). A refusal programs can tell apart has a \
-                    `failure` with its code (`jobcell.submit.timeout_secs`)."),
+                    above `JOB_TIMEOUT_SECS`), or a query parameter that isn't valid. A \
+                    refusal programs can tell apart has a `failure` with its code \
+                    (`jobcell.submit.timeout_secs`, `jobcell.query.invalid`)."),
                 "401": error("No `Authorization: Bearer <key>`, or a key the server doesn't know."),
                 "404": error("No such job: never one, another tenant's or instance's, \
                     expired, cancelled or deleted."),

@@ -30,7 +30,8 @@ use ntex::web::{self, HttpRequest, HttpResponse};
 use serde::Deserialize;
 
 use crate::config::{OpenApiEndpoint, hash_key};
-use crate::engine::{CancelResult, Engine, EngineError, Submission};
+use crate::engine::{CancelResult, Engine, EngineError, Submission, Wake};
+use crate::failure::Refusal;
 
 pub static ENGINE: OnceLock<Arc<Engine>> = OnceLock::new();
 pub static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -79,7 +80,7 @@ fn err(status: StatusCode, msg: &str) -> HttpResponse {
 
 /// A refusal: its status, its `error`, its `failure`, and its
 /// `Retry-After`, if it has one.
-fn refused(refusal: crate::failure::Refusal, msg: &str) -> HttpResponse {
+fn refused(refusal: Refusal, msg: &str) -> HttpResponse {
     let status = StatusCode::from_u16(refusal.status()).expect("a refusal's status is valid");
     let mut r = HttpResponse::builder(status).json(&ErrorBody {
         error: msg,
@@ -144,6 +145,27 @@ fn job_id(req: &HttpRequest) -> Result<String, HttpResponse> {
         .get("id")
         .and_then(|raw| crate::job::parse_id(&engine().cfg.instance, raw))
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "job not found"))
+}
+
+/// `wake`: what ends a long-poll, `state` (the default) or `progress`
+/// (the state or the progress). Any other value is a `400`.
+fn wake_param(req: &HttpRequest) -> Result<Wake, HttpResponse> {
+    let mut wake = Wake::State;
+    for (name, value) in url::form_urlencoded::parse(req.query_string().as_bytes()) {
+        if name == "wake" {
+            wake = match value.as_ref() {
+                "state" => Wake::State,
+                "progress" => Wake::Progress,
+                other => {
+                    return Err(refused(
+                        Refusal::Query,
+                        &format!("wake must be state or progress, got {other:?}"),
+                    ));
+                }
+            };
+        }
+    }
+    Ok(wake)
 }
 
 fn wait_param(req: &HttpRequest) -> Duration {
@@ -423,8 +445,9 @@ async fn get_job(req: HttpRequest) -> HttpResponse {
     let tenant = tri!(authenticate(&req));
     let id = tri!(job_id(&req));
     let wait = wait_param(&req);
+    let wake = tri!(wake_param(&req));
     let eng = engine().clone();
-    let view = tri!(on_engine(async move { eng.get(&tenant, &id, wait).await }).await);
+    let view = tri!(on_engine(async move { eng.get_waking(&tenant, &id, wait, wake).await }).await);
     HttpResponse::Ok().json(&view)
 }
 

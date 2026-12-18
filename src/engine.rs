@@ -199,6 +199,16 @@ struct TenantSlots {
     share: Semaphore,
 }
 
+/// What wakes a long-poll (`GET /jobs/{id}?wait=…&wake=…`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Wake {
+    /// A change of the job's state (the default).
+    #[default]
+    State,
+    /// A change of its state or of its progress.
+    Progress,
+}
+
 /// A `POST /jobs` body.
 #[derive(Default)]
 pub struct Submission {
@@ -878,11 +888,38 @@ impl Engine {
         id: &str,
         wait: Duration,
     ) -> Result<JobView, EngineError> {
-        if let Some(mut rx) = self.subscribe(tenant, id) {
+        self.get_waking(tenant, id, wait, Wake::State).await
+    }
+
+    /// [`Engine::get`], whose long-poll also ends when the job's progress
+    /// changes, with [`Wake::Progress`].
+    pub async fn get_waking(
+        &self,
+        tenant: &str,
+        id: &str,
+        wait: Duration,
+        wake: Wake,
+    ) -> Result<JobView, EngineError> {
+        if let Some(cell) = self.live_cell(tenant, id) {
+            let mut rx = cell.manifest.subscribe();
             let state = rx.borrow().state;
             if !wait.is_zero() && !state.is_terminal() {
+                // From now: a change before this is the view's already.
+                let mut progress = cell.progress.subscribe();
                 // The state, not just the manifest: webhook deliveries rewrite it too.
-                let _ = tokio::time::timeout(wait, rx.wait_for(|m| m.state != state)).await;
+                let state_changed = async {
+                    let _ = rx.wait_for(|m| m.state != state).await;
+                };
+                let woken = async {
+                    match wake {
+                        Wake::State => state_changed.await,
+                        Wake::Progress => tokio::select! {
+                            () = state_changed => {}
+                            _ = progress.changed() => {}
+                        },
+                    }
+                };
+                let _ = tokio::time::timeout(wait, woken).await;
             }
             let view = {
                 let m = rx.borrow();
@@ -1031,10 +1068,14 @@ impl Engine {
 
     /// The job's live manifest: running here, or delivering webhooks.
     fn subscribe(&self, tenant: &str, id: &str) -> Option<watch::Receiver<Manifest>> {
+        self.live_cell(tenant, id).map(|c| c.manifest.subscribe())
+    }
+
+    /// The job's live cell: running here, or delivering webhooks.
+    fn live_cell(&self, tenant: &str, id: &str) -> Option<Arc<JobCell>> {
         let running = self.active.lock().unwrap().get(id).map(|a| a.cell.clone());
         let cell = running.or_else(|| self.deliverers.lock().unwrap().get(id).cloned());
         cell.filter(|c| c.tenant == tenant)
-            .map(|c| c.manifest.subscribe())
     }
 
     fn queue_position(&self, id: &str) -> Option<usize> {
