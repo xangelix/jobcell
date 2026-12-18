@@ -128,7 +128,7 @@ pub enum Code {
 }
 
 impl Code {
-    #[cfg(test)]
+    /// Every code (the metrics' `code` labels, in this order).
     pub const ALL: [Code; 15] = [
         Code::Timeout,
         Code::Interrupted,

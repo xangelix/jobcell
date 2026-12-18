@@ -1445,6 +1445,31 @@
         "summary": "Get a job, long-polling for a change"
       }
     },
+    "/metrics": {
+      "get": {
+        "description": "Its counters, in the Prometheus text format (0.0.4): the queue's depth, the jobs running and the slots; jobs submitted, refused for want of room (by refusal code), finished (by state) and failed (by failure code: jobcell's own, `job` for any a job gave, `none`); how long jobs waited, ran and uploaded (histograms); webhook attempts (by result) and deliveries (delivered, failed); input and output bytes. No label holds a job's id, tenant or labels, or a code a job gave. The server's `METRICS_ENDPOINT` says who may get it: callers with an API key (`auth`, the default), anyone (`public`: no key is needed, and a key sent is not checked), or no one (`off`).",
+        "operationId": "getMetrics",
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "The metrics."
+          },
+          "401": {
+            "$ref": "#/components/responses/401"
+          },
+          "404": {
+            "description": "`METRICS_ENDPOINT=off`: the server has no such path, and answers as it does any path it doesn't know (no body)."
+          }
+        },
+        "summary": "This instance's metrics"
+      }
+    },
     "/openapi.json": {
       "get": {
         "description": "`openapi.json` as committed, built into the server. The server's `OPENAPI_ENDPOINT` says who may get it: callers with an API key (`auth`, the default), anyone (`public`: no key is needed, and a key sent is not checked), or no one (`off`).",

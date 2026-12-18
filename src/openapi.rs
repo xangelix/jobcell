@@ -11,8 +11,9 @@
 //!   rewrites it.
 //! - [`the_routes_are_the_documented_operations`]: the router's routes
 //!   ([`crate::http::routes`], from the same table as the router itself) are
-//!   exactly the document's operations, both ways, with each
-//!   `OPENAPI_ENDPOINT` setting (`off` has no `GET /openapi.json`).
+//!   exactly the document's operations, both ways, with each pair of
+//!   `OPENAPI_ENDPOINT` and `METRICS_ENDPOINT` settings (`off` has no
+//!   `GET /openapi.json`, or no `GET /metrics`).
 //! - `contract::the_server_keeps_the_document` (in `openapi/contract.rs`):
 //!   a run through the API, on the real router and engine, in which every
 //!   answer's status, headers and body must be ones the document declares
@@ -377,6 +378,30 @@ fn openapi_json() -> Value {
     })
 }
 
+fn metrics() -> Value {
+    json!({
+        "operationId": "getMetrics",
+        "summary": "This instance's metrics",
+        "description": "Its counters, in the Prometheus text format (0.0.4): the queue's \
+            depth, the jobs running and the slots; jobs submitted, refused for want of room \
+            (by refusal code), finished (by state) and failed (by failure code: jobcell's \
+            own, `job` for any a job gave, `none`); how long jobs waited, ran and uploaded \
+            (histograms); webhook attempts (by result) and deliveries (delivered, failed); \
+            input and output bytes. No label holds a job's id, tenant or labels, or a code a \
+            job gave. The server's `METRICS_ENDPOINT` says who may get it: callers with an \
+            API key (`auth`, the default), anyone (`public`: no key is needed, and a key sent \
+            is not checked), or no one (`off`).",
+        "responses": with(errors(&["401"]), json!({
+            "200": {
+                "description": "The metrics.",
+                "content": { "text/plain": { "schema": { "type": "string" } } },
+            },
+            "404": { "description": "`METRICS_ENDPOINT=off`: the server has no such path, \
+                and answers as it does any path it doesn't know (no body)." },
+        })),
+    })
+}
+
 /// A `traceparent`: version 00, or a later one (that may go on after a
 /// `-`); lowercase hex.
 const TRACEPARENT_PATTERN: &str = "^[0-9a-f]{2}-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}(-.*)?$";
@@ -452,6 +477,7 @@ pub fn document() -> Value {
         "/jobs": { "get": list(&mut s), "post": submit(&mut s) },
         "/jobs/{id}": { "get": get(&mut s), "delete": delete(&mut s) },
         "/openapi.json": { "get": openapi_json() },
+        "/metrics": { "get": metrics() },
     });
     let webhooks = json!({ "jobStateChanged": webhook(&mut s) });
     // Before the components: every schema named above is in `s` now.
@@ -582,30 +608,36 @@ fn operations(doc: &Value) -> Vec<(String, String)> {
 
 #[test]
 fn the_routes_are_the_documented_operations() {
-    use crate::config::OpenApiEndpoint::{Auth, Off, Public};
+    use crate::config::Endpoint::{Auth, Off, Public};
     let documented = operations(&document());
-    for setting in [Auth, Public, Off] {
-        // With `off`, the router has every documented operation but
-        // `GET /openapi.json`.
-        let expected: Vec<_> = documented
-            .iter()
-            .filter(|(m, p)| {
-                setting.served() || (m.as_str(), p.as_str()) != ("get", "/openapi.json")
-            })
-            .cloned()
-            .collect();
-        let mut routed: Vec<(String, String)> = crate::http::routes(setting)
-            .iter()
-            .map(|(m, p)| (m.to_string(), p.to_string()))
-            .collect();
-        routed.sort();
-        let undocumented: Vec<_> = routed.iter().filter(|r| !expected.contains(r)).collect();
-        let unrouted: Vec<_> = expected.iter().filter(|d| !routed.contains(d)).collect();
-        assert!(
-            undocumented.is_empty() && unrouted.is_empty(),
-            "OPENAPI_ENDPOINT {setting:?}: routes the document doesn't have: {undocumented:?}; \
-             operations the router doesn't have: {unrouted:?}"
-        );
+    // Every pair of settings.
+    for openapi in [Auth, Public, Off] {
+        for metrics in [Auth, Public, Off] {
+            let setting = crate::http::Endpoints { openapi, metrics };
+            // A route whose setting is `off` is the one documented operation
+            // the router doesn't have.
+            let expected: Vec<_> = documented
+                .iter()
+                .filter(|(m, p)| match (m.as_str(), p.as_str()) {
+                    ("get", "/openapi.json") => openapi.served(),
+                    ("get", "/metrics") => metrics.served(),
+                    _ => true,
+                })
+                .cloned()
+                .collect();
+            let mut routed: Vec<(String, String)> = crate::http::routes(setting)
+                .iter()
+                .map(|(m, p)| (m.to_string(), p.to_string()))
+                .collect();
+            routed.sort();
+            let undocumented: Vec<_> = routed.iter().filter(|r| !expected.contains(r)).collect();
+            let unrouted: Vec<_> = expected.iter().filter(|d| !routed.contains(d)).collect();
+            assert!(
+                undocumented.is_empty() && unrouted.is_empty(),
+                "{setting:?}: routes the document doesn't have: {undocumented:?}; operations \
+                 the router doesn't have: {unrouted:?}"
+            );
+        }
     }
 }
 

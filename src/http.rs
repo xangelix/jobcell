@@ -14,6 +14,7 @@
 //! GET    /jobs/{id}?wait=<secs>        -> job     (long-poll; presigned URLs when done)
 //! DELETE /jobs/{id}                    -> cancel if running, delete results if finished
 //! GET    /openapi.json                 -> the OpenAPI document (OPENAPI_ENDPOINT: auth, public, off)
+//! GET    /metrics                      -> Prometheus text (METRICS_ENDPOINT: auth, public, off)
 //! ```
 //!
 //! The API's OpenAPI document is `openapi.json` at the crate root, built
@@ -30,7 +31,7 @@ use ntex::http::StatusCode;
 use ntex::web::{self, HttpRequest, HttpResponse};
 use serde::Deserialize;
 
-use crate::config::{OpenApiEndpoint, hash_key};
+use crate::config::{Endpoint, hash_key};
 use crate::engine::{CancelResult, Engine, EngineError, Submission, Wake};
 use crate::failure::Refusal;
 
@@ -535,8 +536,8 @@ pub(crate) const OPENAPI_JSON: &str = include_str!("../openapi.json");
 /// `GET /openapi.json`, served unless `OPENAPI_ENDPOINT=off`: with `auth`
 /// (the default) for a caller with an API key, as every keyed route is;
 /// with `public` for anyone.
-fn openapi_json(req: &HttpRequest, setting: OpenApiEndpoint) -> HttpResponse {
-    if setting == OpenApiEndpoint::Auth {
+fn openapi_json(req: &HttpRequest, setting: Endpoint) -> HttpResponse {
+    if setting == Endpoint::Auth {
         tri!(authenticate(req));
     }
     HttpResponse::Ok()
@@ -549,16 +550,15 @@ fn openapi_json(req: &HttpRequest, setting: OpenApiEndpoint) -> HttpResponse {
 /// both the router (`configure`) and the list the OpenAPI document is
 /// checked against (`routes`), so the two can't differ. Paths use ntex's
 /// `{name}` segments, which OpenAPI spells the same. The table's first
-/// word names the `OPENAPI_ENDPOINT` setting for its conditions and
-/// handlers.
+/// word names the [`Endpoints`] settings for its conditions and handlers.
 macro_rules! routes {
     (@when) => { true };
     (@when $when:expr) => { $when };
     ($setting:ident; $($path:literal $(if $when:expr)? => { $($method:ident: $handler:expr),+ $(,)? }),+ $(,)?) => {
-        /// Every route the server answers with `OPENAPI_ENDPOINT` set to
+        /// Every route the server answers with the `*_ENDPOINT` settings
         /// `setting`, as (method, path).
         #[cfg_attr(not(test), allow(dead_code))]
-        pub(crate) fn routes($setting: OpenApiEndpoint) -> Vec<(&'static str, &'static str)> {
+        pub(crate) fn routes($setting: Endpoints) -> Vec<(&'static str, &'static str)> {
             let mut all = Vec::new();
             $(if routes!(@when $($when)?) {
                 $(all.push((stringify!($method), $path));)+
@@ -567,10 +567,10 @@ macro_rules! routes {
         }
 
         /// Adds every route to an app (the server's, or a test's), as the
-        /// `OPENAPI_ENDPOINT` setting has them. `POST /jobs` reads its body
+        /// `*_ENDPOINT` settings have them. `POST /jobs` reads its body
         /// itself, after authenticating (`read_body`); no other route takes
         /// one.
-        pub(crate) fn configure(cfg: &mut web::ServiceConfig, $setting: OpenApiEndpoint) {
+        pub(crate) fn configure(cfg: &mut web::ServiceConfig, $setting: Endpoints) {
             $(if routes!(@when $($when)?) {
                 cfg.service(web::resource($path)$(.route(web::$method().to($handler)))+);
             })+
@@ -578,15 +578,39 @@ macro_rules! routes {
     };
 }
 
-routes! { openapi;
+/// The settings of the routes only some servers serve.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Endpoints {
+    /// `OPENAPI_ENDPOINT`: `GET /openapi.json`.
+    pub openapi: Endpoint,
+    /// `METRICS_ENDPOINT`: `GET /metrics`.
+    pub metrics: Endpoint,
+}
+
+routes! { endpoints;
     "/healthz" => { get: async || "ok" },
     "/readyz" => { get: readyz },
     "/status" => { get: status },
     "/jobs" => { post: submit, get: list_jobs },
     "/jobs/{id}" => { get: get_job, delete: delete_job },
-    "/openapi.json" if openapi.served() => {
-        get: async move |req: HttpRequest| openapi_json(&req, openapi),
+    "/openapi.json" if endpoints.openapi.served() => {
+        get: async move |req: HttpRequest| openapi_json(&req, endpoints.openapi),
     },
+    "/metrics" if endpoints.metrics.served() => {
+        get: async move |req: HttpRequest| metrics(&req, endpoints.metrics),
+    },
+}
+
+/// `GET /metrics`, served unless `METRICS_ENDPOINT=off`: this instance's
+/// counters as Prometheus text (`metrics.rs`), with `auth` (the default)
+/// for a caller with an API key, with `public` for anyone.
+fn metrics(req: &HttpRequest, setting: Endpoint) -> HttpResponse {
+    if setting == Endpoint::Auth {
+        tri!(authenticate(req));
+    }
+    HttpResponse::Ok()
+        .content_type("text/plain; version=0.0.4; charset=utf-8")
+        .body(engine().metrics_text())
 }
 
 /// Drain on the signals that stop the server (`SIGTERM`, `SIGINT`,
@@ -607,8 +631,11 @@ async fn drain_on_signals() {
 pub async fn serve(listen: &str) -> std::io::Result<()> {
     ntex::rt::spawn_detached(drain_on_signals());
     let cfg = &engine().cfg;
-    let openapi = cfg.openapi_endpoint;
-    web::HttpServer::new(async move |_| web::App::new().configure(|c| configure(c, openapi)))
+    let endpoints = Endpoints {
+        openapi: cfg.openapi_endpoint,
+        metrics: cfg.metrics_endpoint,
+    };
+    web::HttpServer::new(async move |_| web::App::new().configure(|c| configure(c, endpoints)))
         .bind(listen, ntex::SharedCfg::default())?
         .workers(cfg.http_workers)
         .run()

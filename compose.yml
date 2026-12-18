@@ -59,6 +59,8 @@ services:
       INPUT_ALLOW_PRIVATE: ${INPUT_ALLOW_PRIVATE:-false}
       # Who may GET /openapi.json: auth (callers with an API key), public or off.
       OPENAPI_ENDPOINT: ${OPENAPI_ENDPOINT:-auth}
+      # Who may GET /metrics (Prometheus text): auth, public or off.
+      METRICS_ENDPOINT: ${METRICS_ENDPOINT:-auth}
       # Webhooks (`callback_url` on submit) need a signing key: create one with
       # `openssl rand -hex 32 > callback.key`, mount it below, and uncomment.
       # CALLBACK_KEY_FILE: /run/secrets/callback.key

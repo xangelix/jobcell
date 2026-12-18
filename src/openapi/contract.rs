@@ -12,7 +12,8 @@ use ntex::service::Pipeline;
 use ntex::web::test::{self, TestRequest};
 use serde_json::{Value, json};
 
-use crate::config::OpenApiEndpoint;
+use crate::config::Endpoint;
+use crate::http::Endpoints;
 use crate::testutil::{self, API_KEY, FakeS3, Receiver, TempDir};
 
 /// A second tenant's key: the per-tenant queue cap is one, and the queue
@@ -456,9 +457,14 @@ fn committed() -> Vec<u8> {
     }
 }
 
-/// The router as the server builds it with the setting `openapi`.
-async fn app(openapi: OpenApiEndpoint) -> Pipeline<Request, Response, impl Debug + 'static> {
-    test::init_service(ntex::web::App::new().configure(|c| crate::http::configure(c, openapi)))
+/// The router as the server builds it with the settings `openapi` and
+/// `metrics`.
+async fn app(
+    openapi: Endpoint,
+    metrics: Endpoint,
+) -> Pipeline<Request, Response, impl Debug + 'static> {
+    let endpoints = Endpoints { openapi, metrics };
+    test::init_service(ntex::web::App::new().configure(|c| crate::http::configure(c, endpoints)))
         .await
 }
 
@@ -601,7 +607,7 @@ async fn the_server_keeps_the_document() {
     let world = std::thread::spawn(World::start).join().unwrap();
     // The default setting: a key is needed.
     let mut api = Api {
-        app: app(OpenApiEndpoint::Auth).await,
+        app: app(Endpoint::Auth, Endpoint::Auth).await,
         spec: Spec::new(super::document()),
         drift: Vec::new(),
     };
@@ -639,6 +645,7 @@ async fn the_server_keeps_the_document() {
         (M::GET, "/jobs/{id}"),
         (M::DELETE, "/jobs/{id}"),
         (M::GET, "/openapi.json"),
+        (M::GET, "/metrics"),
     ] {
         for key in [None, Some(WRONG_KEY)] {
             let c = Call {
@@ -653,7 +660,7 @@ async fn the_server_keeps_the_document() {
     let committed = committed();
     let a = api.expect(Call::new(M::GET, "/openapi.json"), 200).await;
     served_the_committed_file(&a, &committed, "auth, a good key");
-    let auth = std::mem::replace(&mut api.app, app(OpenApiEndpoint::Public).await);
+    let auth = std::mem::replace(&mut api.app, app(Endpoint::Public, Endpoint::Auth).await);
     // `public`: without a key, and a key sent isn't checked.
     for (key, what) in [
         (None, "public, no key"),
@@ -668,7 +675,7 @@ async fn the_server_keeps_the_document() {
     }
     // `off`: no such route; the path answers exactly what a path the server
     // doesn't know answers, with a key or without.
-    api.app = app(OpenApiEndpoint::Off).await;
+    api.app = app(Endpoint::Off, Endpoint::Auth).await;
     for key in [None, Some(API_KEY)] {
         let unknown = api
             .send(&Call {
@@ -690,6 +697,49 @@ async fn the_server_keeps_the_document() {
             unknown.status,
             unknown.headers,
             unknown.body
+        );
+    }
+    // The metrics, with each `METRICS_ENDPOINT` setting: `auth`, a key
+    // gets them (no key or a wrong one is a 401, above); `public`, anyone;
+    // `off`, the path is unknown.
+    let a = api.expect(Call::new(M::GET, "/metrics"), 200).await;
+    assert_eq!(
+        a.header("content-type"),
+        Some("text/plain; version=0.0.4; charset=utf-8")
+    );
+    assert!(String::from_utf8_lossy(&a.body).contains("\njobcell_jobs_queued 0\n"));
+    api.app = app(Endpoint::Auth, Endpoint::Public).await;
+    for key in [None, Some(WRONG_KEY)] {
+        let c = Call {
+            key,
+            ..Call::new(M::GET, "/metrics")
+        };
+        api.expect(c, 200).await;
+    }
+    api.app = app(Endpoint::Auth, Endpoint::Off).await;
+    for key in [None, Some(API_KEY)] {
+        let unknown = api
+            .send(&Call {
+                key,
+                ..Call::new(M::GET, "/no-such-path")
+            })
+            .await;
+        let a = api
+            .expect(
+                Call {
+                    key,
+                    ..Call::new(M::GET, "/metrics")
+                },
+                unknown.status,
+            )
+            .await;
+        assert!(
+            (a.status, &a.headers, &a.body) == (404, &unknown.headers, &unknown.body),
+            "GET /metrics with METRICS_ENDPOINT=off: {} {:?}, an unknown path: {} {:?}",
+            a.status,
+            a.headers,
+            unknown.status,
+            unknown.headers
         );
     }
     api.app = auth;
@@ -1103,6 +1153,57 @@ async fn the_server_keeps_the_document() {
                     .push(format!("webhook {}: no {h} header", body["type"]));
             }
         }
+    }
+
+    // The run's own counts, in the metrics: no job id, tenant or label in
+    // them.
+    let a = api.expect(Call::new(M::GET, "/metrics"), 200).await;
+    let text = String::from_utf8_lossy(&a.body).into_owned();
+    let value = |series: &str| -> u64 {
+        text.lines()
+            .find_map(|l| {
+                l.strip_prefix(series)?
+                    .strip_prefix(' ')?
+                    .parse::<f64>()
+                    .ok()
+            })
+            .unwrap_or_else(|| panic!("no {series} in the metrics:\n{text}")) as u64
+    };
+    for (series, at_least) in [
+        ("jobcell_jobs_submitted_total", 8),
+        ("jobcell_jobs_finished_total{state=\"succeeded\"}", 4),
+        ("jobcell_jobs_finished_total{state=\"failed\"}", 1),
+        ("jobcell_jobs_finished_total{state=\"cancelled\"}", 4),
+        ("jobcell_jobs_failed_total{code=\"job\"}", 1),
+        (
+            "jobcell_submits_refused_total{code=\"jobcell.queue.full\"}",
+            1,
+        ),
+        (
+            "jobcell_submits_refused_total{code=\"jobcell.queue.tenant_full\"}",
+            1,
+        ),
+        ("jobcell_webhook_attempts_total{result=\"delivered\"}", 3),
+        ("jobcell_webhook_deliveries_total{status=\"delivered\"}", 3),
+        ("jobcell_output_bytes_total{to=\"caller\"}", 1),
+        ("jobcell_output_bytes_total{to=\"bucket\"}", 1),
+        ("jobcell_job_queue_wait_seconds_count", 8),
+        ("jobcell_job_run_seconds_count", 4),
+        ("jobcell_job_upload_seconds_count", 4),
+    ] {
+        assert!(
+            value(series) >= at_least,
+            "{series} is {}, not {at_least} or more",
+            value(series)
+        );
+    }
+    for absent in [
+        failed_id.as_str(),
+        "tenant-a",
+        "contract-2",
+        "input.invalid",
+    ] {
+        assert!(!text.contains(absent), "{absent} is in the metrics");
     }
 
     // Every declared status was seen, but those UNSEEN names.

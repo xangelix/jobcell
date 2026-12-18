@@ -253,7 +253,7 @@ pub fn redact(url: &str) -> String {
 /// Download every input into `root/dir` (an existing directory), writing
 /// progress to `root/progress` (best effort). Both are paths below `root`,
 /// the scratch dir, created through `safefs` with `perms`. `limit` caps the
-/// total bytes (0 = none). A failure carries its code
+/// total bytes (0 = none). The bytes fetched, or a failure with its code
 /// (`jobcell.input.*`).
 pub async fn fetch_all(
     client: &reqwest::Client,
@@ -262,7 +262,7 @@ pub async fn fetch_all(
     dir: &Path,
     limit: u64,
     progress: &Path,
-) -> Result<(), Cause> {
+) -> Result<u64, Cause> {
     let progress = (root, progress, perms);
     let mut total = 0u64;
     for (i, input) in inputs.iter().enumerate() {
@@ -298,7 +298,7 @@ pub async fn fetch_all(
             redact(&input.url)
         );
     }
-    Ok(())
+    Ok(total)
 }
 
 /// A delivered output: its size, and the parts of a multipart one.

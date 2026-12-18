@@ -78,7 +78,9 @@ pub struct Config {
     pub max_wait: Duration,
 
     /// `OPENAPI_ENDPOINT`: who may `GET /openapi.json`, if anyone.
-    pub openapi_endpoint: OpenApiEndpoint,
+    pub openapi_endpoint: Endpoint,
+    /// `METRICS_ENDPOINT`: who may `GET /metrics`, if anyone.
+    pub metrics_endpoint: Endpoint,
 
     /// How long `GET /readyz` reuses its last check of the object store
     /// (not a setting: [`READY_CACHE`]; tests make it shorter).
@@ -129,10 +131,11 @@ pub enum JobMode {
     Worker,
 }
 
-/// `OPENAPI_ENDPOINT`: who may `GET /openapi.json`, the API's OpenAPI
-/// document, if anyone.
+/// Who may get a route only some servers serve: `OPENAPI_ENDPOINT` (`GET
+/// /openapi.json`, the API's OpenAPI document) and `METRICS_ENDPOINT`
+/// (`GET /metrics`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OpenApiEndpoint {
+pub enum Endpoint {
     /// `auth` (the default): callers with an API key, checked as on every
     /// other keyed route.
     Auth,
@@ -143,22 +146,20 @@ pub enum OpenApiEndpoint {
     Off,
 }
 
-impl OpenApiEndpoint {
-    /// The setting, from `OPENAPI_ENDPOINT` (`None` when unset or empty).
-    pub fn parse(raw: Option<&str>) -> Result<Self, String> {
+impl Endpoint {
+    /// The setting `name`, from its value (`None` when unset or empty).
+    pub fn parse(name: &str, raw: Option<&str>) -> Result<Self, String> {
         match raw.map(str::trim) {
-            None | Some("auth") => Ok(OpenApiEndpoint::Auth),
-            Some("public") => Ok(OpenApiEndpoint::Public),
-            Some("off") => Ok(OpenApiEndpoint::Off),
-            Some(other) => Err(format!(
-                "OPENAPI_ENDPOINT must be auth, public or off, got {other:?}"
-            )),
+            None | Some("auth") => Ok(Endpoint::Auth),
+            Some("public") => Ok(Endpoint::Public),
+            Some("off") => Ok(Endpoint::Off),
+            Some(other) => Err(format!("{name} must be auth, public or off, got {other:?}")),
         }
     }
 
     /// Whether the server has the route at all.
     pub fn served(self) -> bool {
-        self != OpenApiEndpoint::Off
+        self != Endpoint::Off
     }
 }
 
@@ -426,7 +427,14 @@ impl Config {
             janitor_interval: Duration::from_secs(num("JANITOR_INTERVAL_SECS", 900)?.max(10)),
             max_wait: Duration::from_secs(num("MAX_WAIT_SECS", 60)?),
 
-            openapi_endpoint: OpenApiEndpoint::parse(var("OPENAPI_ENDPOINT").as_deref())?,
+            openapi_endpoint: Endpoint::parse(
+                "OPENAPI_ENDPOINT",
+                var("OPENAPI_ENDPOINT").as_deref(),
+            )?,
+            metrics_endpoint: Endpoint::parse(
+                "METRICS_ENDPOINT",
+                var("METRICS_ENDPOINT").as_deref(),
+            )?,
             ready_cache: READY_CACHE,
 
             webhooks: webhooks(job_user)?,
@@ -464,27 +472,27 @@ mod tests {
     }
 
     #[test]
-    fn openapi_endpoint_is_auth_public_or_off() {
-        use OpenApiEndpoint::{Auth, Off, Public};
-        // Unset (or empty, which `var` reads as unset): a key is needed.
-        assert_eq!(OpenApiEndpoint::parse(None), Ok(Auth));
-        for (raw, want) in [
-            ("auth", Auth),
-            ("public", Public),
-            ("off", Off),
-            (" off ", Off),
-        ] {
-            assert_eq!(OpenApiEndpoint::parse(Some(raw)), Ok(want), "{raw:?}");
+    fn an_endpoint_setting_is_auth_public_or_off() {
+        use Endpoint::{Auth, Off, Public};
+        for name in ["OPENAPI_ENDPOINT", "METRICS_ENDPOINT"] {
+            // Unset (or empty, which `var` reads as unset): a key is needed.
+            assert_eq!(Endpoint::parse(name, None), Ok(Auth));
+            for (raw, want) in [
+                ("auth", Auth),
+                ("public", Public),
+                ("off", Off),
+                (" off ", Off),
+            ] {
+                assert_eq!(Endpoint::parse(name, Some(raw)), Ok(want), "{raw:?}");
+            }
+            // Anything else refuses to start, naming the setting and its values.
+            for raw in ["Public", "none", "true", "keyed"] {
+                assert_eq!(
+                    Endpoint::parse(name, Some(raw)),
+                    Err(format!("{name} must be auth, public or off, got {raw:?}")),
+                );
+            }
         }
         assert!(Auth.served() && Public.served() && !Off.served());
-        // Anything else refuses to start, naming the setting and its values.
-        for raw in ["Public", "none", "true", "keyed"] {
-            assert_eq!(
-                OpenApiEndpoint::parse(Some(raw)),
-                Err(format!(
-                    "OPENAPI_ENDPOINT must be auth, public or off, got {raw:?}"
-                )),
-            );
-        }
     }
 }

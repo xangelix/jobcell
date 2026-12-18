@@ -7,6 +7,7 @@ mod isolation;
 mod job;
 mod labels;
 mod listing;
+mod metrics;
 mod multipart;
 #[cfg(test)]
 mod openapi;

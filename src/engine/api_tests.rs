@@ -800,3 +800,78 @@ async fn readiness_says_why_not() {
         json!({"ready": false, "reason": "draining"})
     );
 }
+
+// --------------------------------------------------------------- metrics
+
+/// The engine counts what it does: a job's input bytes, its result bytes,
+/// its waits and its run, its final state; a refused submit; a cancel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_metrics_count_jobs() {
+    let input = testutil::Server::start(Arc::new(|_: &testutil::Request| {
+        testutil::Response::status(200).body(vec![b'x'; 1234])
+    }));
+    let (s3, bin, scratch) = (FakeS3::start(), TempDir::new(), TempDir::new());
+    let cmd = script(
+        &bin,
+        "copy",
+        "#!/bin/sh\ncase \"$(cat \"$JOB_PARAMS\")\" in *slow*) exec sleep 30;; esac\n\
+         cp \"$JOB_INPUT_DIR/in.bin\" \"$JOB_OUTPUT_DIR/out.bin\"\n",
+    );
+    let mut cfg = config(&s3, &scratch, &cmd);
+    cfg.input_allow_private = true;
+    (cfg.max_concurrent_jobs, cfg.max_queued_jobs) = (1, 1);
+    let engine = start_with(cfg).await;
+    let sub = Submission {
+        inputs: vec![Input {
+            name: "in.bin".into(),
+            url: format!("http://{}/in.bin", input.addr),
+        }],
+        ..Submission::default()
+    };
+    let job = engine.submit(TENANT, sub, None).await.unwrap().view;
+    let done = until(&engine, TENANT, &job.id, 20, |v| v.state.is_terminal())
+        .await
+        .unwrap();
+    assert_eq!(done.state, JobState::Succeeded, "{done:?}");
+    // One slot, one place in the queue: a third submit is refused.
+    let running = submit(&engine, TENANT, json!("slow")).await;
+    let queued = submit(&engine, TENANT, json!("slow")).await;
+    assert!(
+        engine
+            .submit(TENANT, Submission::default(), None)
+            .await
+            .is_err()
+    );
+    engine.cancel(TENANT, &queued.id).await.unwrap();
+    engine.cancel(TENANT, &running.id).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while engine.status().running + engine.status().queued > 0 {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let text = engine.metrics_text();
+    for line in [
+        "jobcell_jobs_submitted_total 3",
+        "jobcell_submits_refused_total{code=\"jobcell.queue.full\"} 1",
+        "jobcell_jobs_finished_total{state=\"succeeded\"} 1",
+        "jobcell_jobs_finished_total{state=\"cancelled\"} 2",
+        "jobcell_input_bytes_total 1234",
+        "jobcell_output_bytes_total{to=\"bucket\"} 1234",
+        "jobcell_job_upload_seconds_count 1",
+        "jobcell_jobs_queued 0",
+        "jobcell_slots 1",
+        "jobcell_queue_capacity 1",
+    ] {
+        assert!(text.contains(&format!("\n{line}\n")), "{line}:\n{text}");
+    }
+    // The first two took a slot (the queued one was cancelled waiting);
+    // both ran, one until its cancel.
+    assert!(
+        text.contains("\njobcell_job_queue_wait_seconds_count 2\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("\njobcell_job_run_seconds_count 2\n"),
+        "{text}"
+    );
+}

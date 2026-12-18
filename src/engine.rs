@@ -196,6 +196,8 @@ pub struct Engine {
     callback_share: usize,
     /// Schedules webhook retries.
     clock: Clock,
+    /// `GET /metrics`' counters.
+    metrics: crate::metrics::Metrics,
 }
 
 /// One tenant's webhook slots: one reserved for it alone, and the permits
@@ -531,6 +533,7 @@ impl Engine {
             tenant_callback_slots: Mutex::new(HashMap::new()),
             callback_share,
             clock,
+            metrics: crate::metrics::Metrics::default(),
         });
         engine
             .recover()
@@ -776,8 +779,13 @@ impl Engine {
             labels,
             trace,
         } = job;
-        let reserved = self.room_in_the_queue(tenant)?;
+        let reserved = self.room_in_the_queue(tenant).inspect_err(|e| {
+            if let EngineError::Refused(refusal, _) = e {
+                self.metrics.record_refused(*refusal);
+            }
+        })?;
         if callback.is_some() && !self.room_for_a_webhook(tenant) {
+            self.metrics.record_refused(Refusal::WebhooksPending);
             return Err(EngineError::Refused(
                 Refusal::WebhooksPending,
                 "too many jobs wait for their webhooks to be delivered, retry later".into(),
@@ -820,6 +828,7 @@ impl Engine {
         self.enqueue(m);
         // Queued now, it counts as itself.
         drop(reserved);
+        self.metrics.record_submitted();
         self.get(tenant, &id, Duration::ZERO).await
     }
 
@@ -878,6 +887,18 @@ impl Engine {
             }
         }
         all < self.pending_cap.0 && mine < self.pending_cap.1
+    }
+
+    /// `GET /metrics`: the counters, and the queue and slots as they are.
+    pub fn metrics_text(&self) -> String {
+        let s = self.status();
+        self.metrics.render(&crate::metrics::Gauges {
+            queued: s.queued,
+            running: s.running,
+            slots: s.slots,
+            max_queued: s.max_queued,
+            idle_workers: s.idle_workers,
+        })
     }
 
     /// Capacity, for clients choosing between instances.
@@ -1401,10 +1422,12 @@ impl Engine {
     }
 
     async fn run(self: Arc<Self>, id: String, mut cancel: watch::Receiver<bool>) {
+        let queued = tokio::time::Instant::now();
         let permit = tokio::select! {
             p = self.slots.clone().acquire_owned() => p.expect("semaphore is never closed"),
             _ = cancelled(&mut cancel) => return self.finish(&id, Outcome::Cancelled).await,
         };
+        self.metrics.record_queue_wait(queued.elapsed());
         let started = self.update(&id, |m| {
             let t = now();
             set_state(m, JobState::Running, t);
@@ -1449,6 +1472,11 @@ impl Engine {
         cancel: &mut watch::Receiver<bool>,
     ) -> Outcome {
         let m = self.snapshot(id);
+        // How long it ran: until its command ended, or its run did first.
+        let mut run = RunTimer {
+            metrics: &self.metrics,
+            started: Some(tokio::time::Instant::now()),
+        };
         // Everything the server creates, reads or uploads in the work dir
         // goes through `safefs`: one level at a time from the scratch dir,
         // never through a link the job (or another one) left there.
@@ -1485,7 +1513,10 @@ impl Engine {
             .await
         };
         tokio::select! {
-            r = prepared => if let Err(e) = r { return e.into() },
+            r = prepared => match r {
+                Ok(bytes) => self.metrics.record_input_bytes(bytes),
+                Err(e) => return e.into(),
+            },
             _ = tokio::time::sleep_until(deadline) => return self.timed_out(&m),
             _ = cancelled(cancel) => return Outcome::Cancelled,
         }
@@ -1517,7 +1548,9 @@ impl Engine {
         };
         // The command has ended: the upload phase's deadline runs from here,
         // for the results and the log alike.
-        let upload_deadline = tokio::time::Instant::now() + self.cfg.upload_timeout;
+        run.stop();
+        let uploading = tokio::time::Instant::now();
+        let upload_deadline = uploading + self.cfg.upload_timeout;
         let outcome = match ran {
             Err(outcome @ (Outcome::Cancelled | Outcome::Interrupted)) => return outcome,
             Err(outcome) => outcome,
@@ -1529,8 +1562,13 @@ impl Engine {
         if let Outcome::Cancelled = outcome {
             return outcome;
         }
-        self.with_log(id, &paths.log, outcome, upload_deadline, cancel)
-            .await
+        let outcome = self
+            .with_log(id, &paths.log, outcome, upload_deadline, cancel)
+            .await;
+        if !matches!(outcome, Outcome::Cancelled) {
+            self.metrics.record_upload(uploading.elapsed());
+        }
+        outcome
     }
 
     /// The results and declared outputs, within the upload phase's
@@ -1566,6 +1604,8 @@ impl Engine {
                     self.cell(id).began.lock().unwrap().push(name.clone());
                     let done =
                         fetch::deliver(&self.outputs_http, file, output, self.pace()).await?;
+                    self.metrics
+                        .record_output_bytes(crate::metrics::Output::Caller, done.size);
                     self.cell(id).delivered.lock().unwrap().push(name.clone());
                     let parts = done
                         .parts
@@ -1587,6 +1627,8 @@ impl Engine {
                         self.store.upload_file(file, &key).await.map_err(|e| {
                             store_code(&e).because(format!("uploading {name}: {e}"))
                         })?;
+                    self.metrics
+                        .record_output_bytes(crate::metrics::Output::Bucket, size);
                     tracing::info!("uploaded {name} ({size} bytes)");
                     files.push(FileEntry {
                         name,
@@ -2054,6 +2096,7 @@ impl Engine {
                 .map(|e| format!(": {e}"))
                 .unwrap_or_default()
         );
+        self.metrics.record_finished(state, failure.as_ref());
         let apply = move |m: &mut Manifest| {
             m.aborts = aborts;
             m.error = error;
@@ -2094,6 +2137,7 @@ impl Engine {
     /// already expired, until the deliverer is done; everything else goes now.
     async fn finish_cancelled(&self, id: &str, cell: &Arc<JobCell>) {
         tracing::info!("cancelled, deleting");
+        self.metrics.record_finished(JobState::Cancelled, None);
         let write = cell.persist.lock().await;
         cell.manifest.send_modify(|m| {
             let t = now();
@@ -2170,6 +2214,8 @@ impl Engine {
                 ));
                 m.failure = Some(cause.failure());
                 m.error = Some(cause.message);
+                self.metrics
+                    .record_finished(JobState::Failed, m.failure.as_ref());
                 m.finished_at = Some(t);
                 m.expires_at = Some(t + self.cfg.result_ttl.as_secs());
                 set_state(&mut m, JobState::Failed, t);
@@ -2233,6 +2279,13 @@ impl Engine {
                 continue;
             }
             given_up += 1;
+            let pending = m
+                .callback
+                .iter()
+                .flat_map(|cb| &cb.deliveries)
+                .filter(|d| d.status == DeliveryStatus::Pending)
+                .count();
+            self.metrics.record_deliveries(0, pending as u64);
             if m.state == JobState::Cancelled {
                 // Kept only for its webhooks.
                 self.delete_job(&m).await?;
@@ -2377,6 +2430,12 @@ impl Engine {
             }
         };
         let attempt = d.attempts + u32::from(!matches!(answer, Answer::Refused(_)));
+        self.metrics.record_attempt(match &answer {
+            Answer::Delivered => crate::metrics::Attempt::Delivered,
+            Answer::Gone => crate::metrics::Attempt::Gone,
+            Answer::Failed { .. } => crate::metrics::Attempt::Failed,
+            Answer::Refused(_) => crate::metrics::Attempt::Refused,
+        });
         match &answer {
             Answer::Delivered => {
                 tracing::info!(event = d.event.as_str(), attempt, "webhook delivered");
@@ -2399,10 +2458,28 @@ impl Engine {
             max_age: wh.max_age.as_secs(),
         };
         let (now, jitter) = (self.clock.now(), webhook::jitter());
+        let metrics = &self.metrics;
         let recorded = cell
             .modify(&self.store, |m| {
                 if let Some(cb) = m.callback.as_mut() {
+                    let pending = |cb: &Callback| {
+                        cb.deliveries
+                            .iter()
+                            .map(|d| d.status == DeliveryStatus::Pending)
+                            .collect::<Vec<_>>()
+                    };
+                    let before = pending(cb);
                     webhook::record(cb, index, &answer, now, limits, jitter);
+                    // The deliveries this attempt ended, each counted once.
+                    let (mut delivered, mut failed) = (0, 0);
+                    for (d, was) in cb.deliveries.iter().zip(before) {
+                        match d.status {
+                            DeliveryStatus::Delivered if was => delivered += 1,
+                            DeliveryStatus::Failed if was => failed += 1,
+                            _ => {}
+                        }
+                    }
+                    metrics.record_deliveries(delivered, failed);
                 }
             })
             .await;
@@ -2527,6 +2604,28 @@ fn cut_log(
     )?;
     copy(len - half, half, &mut out)?;
     Ok(out)
+}
+
+/// Times a job's run (`jobcell_job_run_seconds`): from its start to
+/// `stop`, at the end of its command, or to its drop, if the run ended
+/// first (an input it couldn't fetch, a timeout, a cancel).
+struct RunTimer<'a> {
+    metrics: &'a crate::metrics::Metrics,
+    started: Option<tokio::time::Instant>,
+}
+
+impl RunTimer<'_> {
+    fn stop(&mut self) {
+        if let Some(started) = self.started.take() {
+            self.metrics.record_run(started.elapsed());
+        }
+    }
+}
+
+impl Drop for RunTimer<'_> {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 /// Move a job to `state` at `at`, queueing a webhook delivery if its

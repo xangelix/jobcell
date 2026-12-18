@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use crate::config::{Config, JobMode, OpenApiEndpoint, Webhooks, hash_key};
+use crate::config::{Config, Endpoint, JobMode, Webhooks, hash_key};
 use crate::webhook::{ServerKey, Targets};
 
 pub const TENANT: &str = "tenant-a";
@@ -1007,7 +1007,8 @@ pub fn config_for(
         presign_ttl: Duration::from_secs(600),
         janitor_interval: Duration::from_secs(3600),
         max_wait: Duration::from_secs(5),
-        openapi_endpoint: OpenApiEndpoint::Auth,
+        openapi_endpoint: Endpoint::Auth,
+        metrics_endpoint: Endpoint::Auth,
         ready_cache: Duration::ZERO,
         webhooks,
     }
