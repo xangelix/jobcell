@@ -34,7 +34,7 @@ All endpoints except `/healthz` require `Authorization: Bearer <api key>` (`/ope
 
 | Method | Path | Description |
 |---|---|---|
-| `POST` | `/jobs` | Body `{"params": <any JSON>, "inputs": [{"name": "audio.flac", "url": "https://…"}], "outputs": [{"name": "clip.mp4", "url": "https://…"}], "callback_url": "https://…", "callback_events": ["succeeded", "failed"], "timeout_secs": 3600}`, all optional (params max `MAX_PARAMS_BYTES`, at most `MAX_INPUTS` inputs). An output may carry a `multipart` upload instead of its `url`: see [Large outputs](#large-outputs). `timeout_secs` gives the job a timeout of its own, 1 to `JOB_TIMEOUT_SECS` (the timeout of a job without one), shown in its view; above that it is a `400` (see [Refusals](#refusals)). Returns `202` with the job, or `503` + `Retry-After` when the queue is full, or `429` + `Retry-After` when the caller's tenant has `MAX_QUEUED_JOBS_PER_TENANT` jobs queued (see [Refusals](#refusals)). With an `Idempotency-Key` header, see [Idempotency](#idempotency). With a `callback_url`, see [Webhooks](#webhooks): the response carries the job's `callback_secret`. A body must arrive within 60 s. Bodies being read and handled are bounded the way webhook slots are: each tenant has room of its own for one body at the size limit, and a share of room for four more shared by all tenants, so no tenant or group of tenants can keep another from submitting, and all bodies together are at most (tenants + 4) at the limit. One that doesn't fit now is a `503` with `Retry-After`. |
+| `POST` | `/jobs` | Body `{"params": <any JSON>, "inputs": [{"name": "audio.flac", "url": "https://…"}], "outputs": [{"name": "clip.mp4", "url": "https://…"}], "callback_url": "https://…", "callback_events": ["succeeded", "failed"], "timeout_secs": 3600, "labels": {"env": "prod"}}`, all optional (params max `MAX_PARAMS_BYTES`, at most `MAX_INPUTS` inputs). An output may carry a `multipart` upload instead of its `url`: see [Large outputs](#large-outputs). `timeout_secs` gives the job a timeout of its own, 1 to `JOB_TIMEOUT_SECS` (the timeout of a job without one), shown in its view; above that it is a `400` (see [Refusals](#refusals)). `labels` are the caller's own (see [Labels](#labels)). Returns `202` with the job, or `503` + `Retry-After` when the queue is full, or `429` + `Retry-After` when the caller's tenant has `MAX_QUEUED_JOBS_PER_TENANT` jobs queued (see [Refusals](#refusals)). With an `Idempotency-Key` header, see [Idempotency](#idempotency). With a `callback_url`, see [Webhooks](#webhooks): the response carries the job's `callback_secret`. A body must arrive within 60 s. Bodies being read and handled are bounded the way webhook slots are: each tenant has room of its own for one body at the size limit, and a share of room for four more shared by all tenants, so no tenant or group of tenants can keep another from submitting, and all bodies together are at most (tenants + 4) at the limit. One that doesn't fit now is a `503` with `Retry-After`. |
 | `GET` | `/jobs/{id}?wait=N` | Job status. If the job is still in progress, `wait` long-polls for up to N seconds (capped at `MAX_WAIT_SECS`) until the state changes; with `&wake=progress`, until the state or the progress changes (`wake=state` is the default; any other value is a `400`). A running job shows its `progress`, and when that last changed (see [Progress](#progress)). Once `succeeded`, the response contains presigned `files[].url`. A `failed` job has `error`, and `failure` when it has one (see [Failures](#failures)). Both have `log_url`. A job with a `callback_url` shows its `callback_events` and each webhook delivery's status under `deliveries`. |
 | `GET` | `/status` | This instance's capacity: `{"instance", "slots", "running", "queued", "max_queued"}`. For clients choosing between instances. |
 | `GET` | `/jobs` | The caller's unexpired jobs, newest first. No URLs. |
@@ -96,7 +96,7 @@ When the job succeeds, the object is in your bucket and `GET /jobs/{id}` lists `
 
 ### Idempotency
 
-Send `Idempotency-Key: <any string up to 255 chars>` with `POST /jobs` to make retries safe. If a job submitted with the same key is queued, running, or succeeded (and not expired), that job is returned with `200` and `Idempotent-Replayed: true` instead of starting another. If it failed or was cancelled, the key starts a new job. Reusing a key with different `params`, input or output *names*, or `callback_events` is a `409` (URLs may differ, since presigned links change on every request, and so may a multipart output's part size). Keys are per tenant and per instance. A replayed job with a webhook carries its `callback_secret` again, from the key it was submitted under: a replay is the same submit (see [rotating the key](#webhooks)).
+Send `Idempotency-Key: <any string up to 255 chars>` with `POST /jobs` to make retries safe. If a job submitted with the same key is queued, running, or succeeded (and not expired), that job is returned with `200` and `Idempotent-Replayed: true` instead of starting another. If it failed or was cancelled, the key starts a new job. Reusing a key with different `params`, input or output *names*, `callback_events`, `timeout_secs` or `labels` is a `409` (URLs may differ, since presigned links change on every request, and so may a multipart output's part size). Keys are per tenant and per instance. A replayed job with a webhook carries its `callback_secret` again, from the key it was submitted under: a replay is the same submit (see [rotating the key](#webhooks)).
 
 A typical client derives the key from what the job is for (`video:ABCD:asr:run-3`), so a client that crashes between submitting and recording the job id can simply submit again.
 
@@ -124,6 +124,19 @@ The progress is the job's own JSON, but for these fields of an object, which are
 - A typed field that is `null` counts as absent. One that isn't what its type says is left out (with `done` above `total`, both are), and the server logs one line that says which field and why, never any of the progress. The job never fails over its progress. A file that isn't valid JSON shows no progress.
 - `GET /jobs/{id}?wait=60&wake=progress` ends its long-poll as soon as the progress changes (as soon as `progress_updated_at` moves), not only the state, so a client can follow it with one request open at a time. Without `wake`, a long-poll waits for the state, as ever.
 - While the server fetches a job's inputs, before its command runs, the progress is the fetch's, in bytes: `{"message": "fetching input 1/2 (audio.flac)", "done": 52428800, "total": 209715200, "unit": "bytes", "fraction": 0.25}` (`total` once the input's length is known).
+
+### Labels
+
+A submit may give the job `labels`, the caller's own short strings by key, to find and tell its jobs apart:
+
+```json
+{"params": {}, "labels": {"customer": "acme-7", "pipeline.stage": "asr"}}
+```
+
+- At most 16 labels; each key 1 to 63 of `[a-z0-9_.-]`, each value a string of at most 128 characters, none of them a control character. Anything else is a `400` (`jobcell.submit.labels`, see [Refusals](#refusals)) that names the key, never the value.
+- They are kept with the job and shown in its view and in `GET /jobs`, and every webhook of the job carries them (`data.labels`). jobcell never reads them otherwise.
+- A job without labels has no `labels` key in its view, its manifest or its webhooks, so those are as they were.
+- An idempotent replay must give the same labels (see [Idempotency](#idempotency)).
 
 ### Failures
 
@@ -213,7 +226,7 @@ webhook-signature: v1,ZYYR1niOt83WJp6s+YWFu50XiImg+5wzQKTzKvm7Xz0=
 {"type":"job.succeeded","timestamp":"2026-12-12T03:41:40Z","data":{"id":"default.0193f2a4-7c1e-7b3a-9e55-2f0d4c8b6a11","state":"succeeded","error":null,"created_at":1797046800,"updated_at":1797046900}}
 ```
 
-The body is a thin envelope: `type` is `job.<state>`, `timestamp` (RFC 3339) is when the job reached the state, and `data` holds the job's `id`, `state`, `error` (set for `failed`), `failure` (only for `failed`, and only if the job has one: its `by`, `code` and `retryable`, as in `"failure":{"by":"job","code":"input.invalid","retryable":false}`; see [Failures](#failures)), `created_at` and `updated_at` (unix seconds, like the rest of the API). It has no outputs, no URLs, and no failure's message or details: call `GET /jobs/{id}` for those. `webhook-timestamp` is the time of the attempt, so a retry carries a new one; the body and the `webhook-id` stay the same.
+The body is a thin envelope: `type` is `job.<state>`, `timestamp` (RFC 3339) is when the job reached the state, and `data` holds the job's `id`, `state`, `error` (set for `failed`), `failure` (only for `failed`, and only if the job has one: its `by`, `code` and `retryable`, as in `"failure":{"by":"job","code":"input.invalid","retryable":false}`; see [Failures](#failures)), `created_at` and `updated_at` (unix seconds, like the rest of the API), and `labels` (only if the job has some; see [Labels](#labels)). It has no outputs, no URLs, and no failure's message or details: call `GET /jobs/{id}` for those. `webhook-timestamp` is the time of the attempt, so a retry carries a new one; the body and the `webhook-id` stay the same.
 
 **Verifying a delivery** (any Standard Webhooks library does all of this):
 
