@@ -15,6 +15,10 @@ use serde_json::{Value, json};
 use crate::config::OpenApiEndpoint;
 use crate::testutil::{self, API_KEY, FakeS3, Receiver, TempDir};
 
+/// A second tenant's key: the per-tenant queue cap is one, and the queue
+/// is filled by two tenants.
+const OTHER_KEY: &str = "contract-other-key-0123456789";
+
 /// Where the document is, for the validator (never fetched).
 const BASE: &str = "https://jobcell.invalid/openapi.json";
 
@@ -338,6 +342,9 @@ impl World {
         // Declared outputs go to the fake caller store on loopback.
         cfg.input_allow_private = true;
         (cfg.max_concurrent_jobs, cfg.max_queued_jobs) = (2, 2);
+        cfg.max_queued_jobs_per_tenant = Some(1);
+        cfg.api_keys
+            .insert(crate::config::hash_key(OTHER_KEY), "tenant-b".into());
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -778,31 +785,51 @@ async fn the_server_keeps_the_document() {
             .await;
     }
 
-    // A full queue.
+    // A tenant's full share of the queue (one job waiting, both slots
+    // taken), then the full queue, with the other tenant's job.
+    let slow_job = |key| Call {
+        key: Some(key),
+        ..Call::new(M::POST, "/jobs").json(json!({ "params": { "mode": "slow" } }))
+    };
     let mut slow = Vec::new();
-    let full = loop {
-        let a = api
-            .call(Call::new(M::POST, "/jobs").json(json!({ "params": { "mode": "slow" } })))
-            .await;
+    let tenant_full = loop {
+        let a = api.call(slow_job(API_KEY)).await;
         if a.status != 202 {
             break a;
         }
-        slow.push(job_id(&a));
-        assert!(slow.len() <= 8, "the queue never filled");
+        slow.push((API_KEY, job_id(&a)));
+        assert!(slow.len() <= 8, "the tenant's queue never filled");
     };
-    if full.status != 503 {
-        api.drift.push(format!(
-            "a full queue answered {}, where the run expected 503",
-            full.status
-        ));
-        panic!(
-            "the server and openapi.json differ:\n- {}",
-            api.drift.join("\n- ")
-        );
+    let other = api.expect(slow_job(OTHER_KEY), 202).await;
+    slow.push((OTHER_KEY, job_id(&other)));
+    let full = api.call(slow_job(OTHER_KEY)).await;
+    for (a, status, code) in [
+        (&tenant_full, 429, "jobcell.queue.tenant_full"),
+        (&full, 503, "jobcell.queue.full"),
+    ] {
+        if (a.status, a.json["failure"]["code"].as_str()) != (status, Some(code)) {
+            api.drift.push(format!(
+                "a full queue answered {} {}, where the run expected {status} {code}",
+                a.status, a.json
+            ));
+            panic!(
+                "the server and openapi.json differ:\n- {}",
+                api.drift.join("\n- ")
+            );
+        }
+        assert_eq!(a.header("retry-after"), Some("60"));
     }
-    for id in &slow {
-        api.expect(Call::new(M::DELETE, "/jobs/{id}").id(id), 202)
-            .await;
+    assert_eq!(
+        slow.len(),
+        4,
+        "two running and one waiting, and the other tenant's"
+    );
+    for (key, id) in &slow {
+        let c = Call {
+            key: Some(key),
+            ..Call::new(M::DELETE, "/jobs/{id}").id(id)
+        };
+        api.expect(c, 202).await;
     }
 
     // The bucket fails.

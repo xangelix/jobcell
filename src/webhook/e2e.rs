@@ -1011,7 +1011,7 @@ fn slow_job(bin: &TempDir) -> String {
 async fn submit_and_cancel(engine: &Arc<Engine>, tenant: &str, sub: Submission) -> Option<JobView> {
     let view = match engine.submit(tenant, sub, None).await {
         Ok(s) => s.view,
-        Err(EngineError::QueueFull) => return None,
+        Err(EngineError::Refused(crate::failure::Refusal::WebhooksPending, _)) => return None,
         Err(e) => panic!("{e:?}"),
     };
     engine.cancel(tenant, &view.id).await.unwrap();

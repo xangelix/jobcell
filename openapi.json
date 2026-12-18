@@ -83,6 +83,21 @@
         },
         "description": "The body is larger than the server's limit."
       },
+      "429": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        },
+        "description": "The caller's tenant has `MAX_QUEUED_JOBS_PER_TENANT` jobs waiting for a slot already (`jobcell.queue.tenant_full`). Retry after `Retry-After`.",
+        "headers": {
+          "Retry-After": {
+            "$ref": "#/components/headers/Retry-After"
+          }
+        }
+      },
       "500": {
         "content": {
           "application/json": {
@@ -111,7 +126,7 @@
             }
           }
         },
-        "description": "No room now: the queue is full, too many submit bodies are in flight, or too many jobs wait for their webhooks. Retry after `Retry-After`, or submit to another instance.",
+        "description": "No room now: the queue is full (`jobcell.queue.full`), too many submit bodies are in flight, or too many jobs wait for their webhooks (`jobcell.queue.webhooks_pending`). Retry after `Retry-After`, or submit to another instance.",
         "headers": {
           "Retry-After": {
             "$ref": "#/components/headers/Retry-After"
@@ -1090,6 +1105,9 @@
           },
           "413": {
             "$ref": "#/components/responses/413"
+          },
+          "429": {
+            "$ref": "#/components/responses/429"
           },
           "500": {
             "$ref": "#/components/responses/500"

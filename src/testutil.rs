@@ -993,6 +993,7 @@ pub fn config_for(
         jobs_as_server: true,
         max_concurrent_jobs: 4,
         max_queued_jobs: 16,
+        max_queued_jobs_per_tenant: None,
         max_attempts: 3,
         job_timeout: Duration::from_secs(60),
         upload_timeout: Duration::from_secs(60),

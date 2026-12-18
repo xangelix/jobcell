@@ -77,13 +77,21 @@ fn err(status: StatusCode, msg: &str) -> HttpResponse {
     })
 }
 
-/// A refusal: its status, its `error`, and its `failure`.
+/// A refusal: its status, its `error`, its `failure`, and its
+/// `Retry-After`, if it has one.
 fn refused(refusal: crate::failure::Refusal, msg: &str) -> HttpResponse {
     let status = StatusCode::from_u16(refusal.status()).expect("a refusal's status is valid");
-    HttpResponse::builder(status).json(&ErrorBody {
+    let mut r = HttpResponse::builder(status).json(&ErrorBody {
         error: msg,
         failure: Some(refusal.summary()),
-    })
+    });
+    if let Some(secs) = refusal.retry_after() {
+        r.headers_mut().insert(
+            ntex::http::header::RETRY_AFTER,
+            ntex::http::header::HeaderValue::from_static(secs),
+        );
+    }
+    r
 }
 
 /// The answer to `DELETE /jobs/{id}` for a queued or running job: it is
@@ -107,14 +115,6 @@ fn error_response(e: EngineError) -> HttpResponse {
         EngineError::BadRequest(msg) => err(StatusCode::BAD_REQUEST, &msg),
         EngineError::Conflict(msg) => err(StatusCode::CONFLICT, &msg),
         EngineError::Refused(refusal, msg) => refused(refusal, &msg),
-        EngineError::QueueFull => {
-            let mut r = err(StatusCode::SERVICE_UNAVAILABLE, "queue full, retry later");
-            r.headers_mut().insert(
-                ntex::http::header::RETRY_AFTER,
-                ntex::http::header::HeaderValue::from_static("60"),
-            );
-            r
-        }
         EngineError::Storage(e) => {
             tracing::error!("storage error: {e}");
             err(StatusCode::BAD_GATEWAY, "storage unavailable")

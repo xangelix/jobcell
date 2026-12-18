@@ -177,6 +177,9 @@ Some refused requests say why for programs too: beside `error`, the error's body
 
 | `code` | Status | `retryable` | When |
 |---|---|---|---|
+| `jobcell.queue.full` | `503` | `true` | The queue is full: `MAX_QUEUED_JOBS` jobs wait beyond the running ones. With `Retry-After`. |
+| `jobcell.queue.tenant_full` | `429` | `true` | The caller's tenant has `MAX_QUEUED_JOBS_PER_TENANT` jobs waiting for a slot already. With `Retry-After`. |
+| `jobcell.queue.webhooks_pending` | `503` | `true` | A submit with a `callback_url` while too many jobs wait for their webhooks (`CALLBACK_MAX_PENDING`, or the tenant's share of it). With `Retry-After`. |
 | `jobcell.submit.timeout_secs` | `400` | `false` | A submit's `timeout_secs` is 0, or above `JOB_TIMEOUT_SECS`. |
 
 `retryable` says whether the same request, unchanged, may be taken later; `false`, that it has to change. Every other error has `error` alone, as before.

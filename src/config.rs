@@ -46,6 +46,10 @@ pub struct Config {
     pub jobs_as_server: bool,
     pub max_concurrent_jobs: usize,
     pub max_queued_jobs: usize,
+    /// `MAX_QUEUED_JOBS_PER_TENANT`: the most jobs one tenant may have
+    /// waiting for a slot (`None`: no cap of its own, only
+    /// `MAX_QUEUED_JOBS`).
+    pub max_queued_jobs_per_tenant: Option<usize>,
     pub max_attempts: u32,
     pub job_timeout: Duration,
     /// The upload phase's own deadline (results, logs aside, and declared
@@ -222,6 +226,16 @@ fn max_output_parts(n: usize) -> Result<usize, String> {
     }
 }
 
+/// `MAX_QUEUED_JOBS_PER_TENANT`: at least 1, if set (unset is no cap).
+fn per_tenant_cap(n: Option<usize>) -> Result<Option<usize>, String> {
+    match n {
+        Some(0) => {
+            Err("MAX_QUEUED_JOBS_PER_TENANT must be at least 1 (unset it for no cap)".into())
+        }
+        n => Ok(n),
+    }
+}
+
 /// A number, if the variable is set.
 fn opt_num<T: std::str::FromStr>(name: &str) -> Result<Option<T>, String> {
     var(name)
@@ -387,6 +401,7 @@ impl Config {
             jobs_as_server,
             max_concurrent_jobs: num("MAX_CONCURRENT_JOBS", 2)?.max(1),
             max_queued_jobs: num("MAX_QUEUED_JOBS", 100)?,
+            max_queued_jobs_per_tenant: per_tenant_cap(opt_num("MAX_QUEUED_JOBS_PER_TENANT")?)?,
             max_attempts: num("MAX_ATTEMPTS", 3)?.max(1),
             job_timeout: Duration::from_secs(job_timeout),
             upload_timeout: Duration::from_secs(num("UPLOAD_TIMEOUT_SECS", job_timeout)?.max(1)),
@@ -429,6 +444,14 @@ mod tests {
         assert_eq!(max_output_parts(1), Ok(1));
         assert_eq!(max_output_parts(10_000), Ok(10_000));
         assert!(max_output_parts(0).is_err() && max_output_parts(10_001).is_err());
+    }
+
+    #[test]
+    fn the_per_tenant_cap_is_at_least_one_or_none() {
+        assert_eq!(per_tenant_cap(None), Ok(None));
+        assert_eq!(per_tenant_cap(Some(1)), Ok(Some(1)));
+        assert_eq!(per_tenant_cap(Some(50)), Ok(Some(50)));
+        assert!(per_tenant_cap(Some(0)).is_err());
     }
 
     #[test]

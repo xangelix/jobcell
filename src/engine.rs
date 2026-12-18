@@ -66,7 +66,6 @@ const CALLBACK_CONCURRENCY: usize = 16;
 #[derive(Debug)]
 pub enum EngineError {
     NotFound,
-    QueueFull,
     BadRequest(String),
     /// An `Idempotency-Key` reused for a different request.
     Conflict(String),
@@ -169,6 +168,9 @@ pub struct Engine {
     /// Serializes submits that carry an `Idempotency-Key`, so two racing
     /// submits with one key create one job.
     keyed_submits: tokio::sync::Mutex<()>,
+    /// With `MAX_QUEUED_JOBS_PER_TENANT`: each tenant's jobs being created,
+    /// which count as queued until they are. Locked after `active`.
+    creating: Mutex<HashMap<String, usize>>,
     /// `JOB_MODE=worker` only.
     workers: Option<WorkerPool>,
     /// Jobs with a webhook deliverer running: in flight, or finished with
@@ -304,6 +306,25 @@ impl WorkerPool {
         let mut rx = self.idle_rx.lock().await;
         while let Ok(mut worker) = rx.try_recv() {
             worker.kill().await;
+        }
+    }
+}
+
+/// A tenant's room for a job being created (`Engine::room_in_the_queue`),
+/// given back when dropped.
+struct Reserved<'a> {
+    creating: &'a Mutex<HashMap<String, usize>>,
+    tenant: String,
+}
+
+impl Drop for Reserved<'_> {
+    fn drop(&mut self) {
+        let mut creating = self.creating.lock().unwrap();
+        if let Some(n) = creating.get_mut(&self.tenant) {
+            *n -= 1;
+            if *n == 0 {
+                creating.remove(&self.tenant);
+            }
         }
     }
 }
@@ -471,6 +492,7 @@ impl Engine {
             http: fetch::client(cfg.input_allow_private),
             outputs_http: fetch::output_client(cfg.input_allow_private),
             keyed_submits: tokio::sync::Mutex::new(()),
+            creating: Mutex::default(),
             slots: Arc::new(Semaphore::new(cfg.max_concurrent_jobs)),
             cfg,
             store,
@@ -719,12 +741,12 @@ impl Engine {
             callback,
             timeout_secs,
         } = job;
-        let limit = self.cfg.max_queued_jobs + self.cfg.max_concurrent_jobs;
-        if self.active.lock().unwrap().len() >= limit {
-            return Err(EngineError::QueueFull);
-        }
+        let reserved = self.room_in_the_queue(tenant)?;
         if callback.is_some() && !self.room_for_a_webhook(tenant) {
-            return Err(EngineError::QueueFull);
+            return Err(EngineError::Refused(
+                Refusal::WebhooksPending,
+                "too many jobs wait for their webhooks to be delivered, retry later".into(),
+            ));
         }
         let mut m = Manifest {
             // `{instance}.{uuid}`: any job id says which instance owns it.
@@ -755,7 +777,47 @@ impl Engine {
         self.store.put_manifest(&m).await?;
         let id = m.id.clone();
         self.enqueue(m);
+        // Queued now, it counts as itself.
+        drop(reserved);
         self.get(tenant, &id, Duration::ZERO).await
+    }
+
+    /// Room for one more job in the queue: fewer than `MAX_QUEUED_JOBS`
+    /// beyond the running ones, and with `MAX_QUEUED_JOBS_PER_TENANT`,
+    /// fewer of the tenant's own jobs waiting for a slot than that. The
+    /// tenant's room is reserved until the job is queued (the guard
+    /// returned), so submits made at once can't all take the last of it.
+    fn room_in_the_queue(&self, tenant: &str) -> Result<Option<Reserved<'_>>, EngineError> {
+        let active = self.active.lock().unwrap();
+        if active.len() >= self.cfg.max_queued_jobs + self.cfg.max_concurrent_jobs {
+            return Err(EngineError::Refused(
+                Refusal::QueueFull,
+                "queue full, retry later".into(),
+            ));
+        }
+        let Some(cap) = self.cfg.max_queued_jobs_per_tenant else {
+            return Ok(None);
+        };
+        let mut creating = self.creating.lock().unwrap();
+        let queued = active
+            .values()
+            .filter(|a| a.tenant == tenant && a.cell.manifest.borrow().state == JobState::Queued)
+            .count();
+        let reserved = creating.get(tenant).copied().unwrap_or(0);
+        if queued + reserved >= cap {
+            return Err(EngineError::Refused(
+                Refusal::TenantQueueFull,
+                format!(
+                    "this tenant has {cap} jobs queued already (MAX_QUEUED_JOBS_PER_TENANT), \
+                     retry later"
+                ),
+            ));
+        }
+        *creating.entry(tenant.to_string()).or_default() += 1;
+        Ok(Some(Reserved {
+            creating: &self.creating,
+            tenant: tenant.to_string(),
+        }))
     }
 
     /// Whether a new job with a webhook may be accepted. Jobs that only wait

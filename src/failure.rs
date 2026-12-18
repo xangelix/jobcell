@@ -205,6 +205,13 @@ impl Code {
 /// none), and they share the reserved `jobcell.` prefix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
+    /// The queue is full (`MAX_QUEUED_JOBS`).
+    QueueFull,
+    /// The tenant has `MAX_QUEUED_JOBS_PER_TENANT` jobs queued already.
+    TenantQueueFull,
+    /// Too many jobs wait for their webhooks (`CALLBACK_MAX_PENDING`, or
+    /// the tenant's share of it): a submit with a `callback_url`.
+    WebhooksPending,
     /// A submit's `timeout_secs` is 0, or above `JOB_TIMEOUT_SECS`.
     TimeoutSecs,
 }
@@ -214,10 +221,18 @@ static JOBCELL: By = By::Jobcell;
 
 impl Refusal {
     #[cfg(test)]
-    pub const ALL: [Refusal; 1] = [Refusal::TimeoutSecs];
+    pub const ALL: [Refusal; 4] = [
+        Refusal::QueueFull,
+        Refusal::TenantQueueFull,
+        Refusal::WebhooksPending,
+        Refusal::TimeoutSecs,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Refusal::QueueFull => "jobcell.queue.full",
+            Refusal::TenantQueueFull => "jobcell.queue.tenant_full",
+            Refusal::WebhooksPending => "jobcell.queue.webhooks_pending",
             Refusal::TimeoutSecs => "jobcell.submit.timeout_secs",
         }
     }
@@ -225,6 +240,8 @@ impl Refusal {
     /// The HTTP status it is answered with.
     pub fn status(self) -> u16 {
         match self {
+            Refusal::QueueFull | Refusal::WebhooksPending => 503,
+            Refusal::TenantQueueFull => 429,
             Refusal::TimeoutSecs => 400,
         }
     }
@@ -233,7 +250,17 @@ impl Refusal {
     /// a request that must change.
     pub fn retryable(self) -> bool {
         match self {
+            Refusal::QueueFull | Refusal::TenantQueueFull | Refusal::WebhooksPending => true,
             Refusal::TimeoutSecs => false,
+        }
+    }
+
+    /// The `Retry-After` it is answered with, in seconds, if any: a full
+    /// queue's.
+    pub fn retry_after(self) -> Option<&'static str> {
+        match self {
+            Refusal::QueueFull | Refusal::TenantQueueFull | Refusal::WebhooksPending => Some("60"),
+            Refusal::TimeoutSecs => None,
         }
     }
 
@@ -610,6 +637,8 @@ mod tests {
                 serde_json::json!({"by": "jobcell", "code": s, "retryable": refusal.retryable()})
             );
             assert!(matches!(refusal.status(), 400..=599), "{s}");
+            // A refusal to retry later says when; one to change, never.
+            assert_eq!(refusal.retry_after().is_some(), refusal.retryable(), "{s}");
         }
     }
 

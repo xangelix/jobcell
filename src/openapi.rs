@@ -195,7 +195,7 @@ fn submit(s: &mut Schemas) -> Value {
                 },
             } },
         },
-        "responses": with(errors(&["400", "401", "408", "409", "413", "500", "502", "503"]), json!({
+        "responses": with(errors(&["400", "401", "408", "409", "413", "429", "500", "502", "503"]), json!({
             "202": { "description": "Accepted: the job, queued. With a `callback_url`, it \
                 carries the job's `callback_secret`, which no later call shows again.",
                 "content": json_body(job.clone()) },
@@ -399,10 +399,18 @@ pub fn document() -> Value {
                 "413": error("The body is larger than the server's limit."),
                 "500": error("An internal error."),
                 "502": error("The server's bucket failed."),
+                "429": {
+                    "description": "The caller's tenant has `MAX_QUEUED_JOBS_PER_TENANT` jobs \
+                        waiting for a slot already (`jobcell.queue.tenant_full`). Retry after \
+                        `Retry-After`.",
+                    "headers": { "Retry-After": { "$ref": "#/components/headers/Retry-After" } },
+                    "content": json_body(json!({ "$ref": "#/components/schemas/Error" })),
+                },
                 "503": {
-                    "description": "No room now: the queue is full, too many submit bodies are \
-                        in flight, or too many jobs wait for their webhooks. Retry after \
-                        `Retry-After`, or submit to another instance.",
+                    "description": "No room now: the queue is full (`jobcell.queue.full`), too \
+                        many submit bodies are in flight, or too many jobs wait for their \
+                        webhooks (`jobcell.queue.webhooks_pending`). Retry after `Retry-After`, \
+                        or submit to another instance.",
                     "headers": { "Retry-After": { "$ref": "#/components/headers/Retry-After" } },
                     "content": json_body(json!({ "$ref": "#/components/schemas/Error" })),
                 },

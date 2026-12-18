@@ -224,3 +224,98 @@ async fn a_job_s_own_timeout() {
     ));
     engine.cancel(TENANT, &first.view.id).await.unwrap();
 }
+
+// ----------------------------------------------------- per-tenant queue
+
+/// The tenant whose queue is capped in these tests' second half.
+const OTHER: &str = "tenant-b";
+
+/// `MAX_QUEUED_JOBS_PER_TENANT`: a tenant with that many jobs waiting for
+/// a slot is refused (`jobcell.queue.tenant_full`, a `429`), however many
+/// submits it makes at once; another tenant is not; and room comes back
+/// as its jobs start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_per_tenant_queue_cap() {
+    let (s3, bin, scratch) = (FakeS3::start(), TempDir::new(), TempDir::new());
+    let cmd = script(&bin, "sleepy", "#!/bin/sh\nexec sleep 30\n");
+    let mut cfg = config(&s3, &scratch, &cmd);
+    (cfg.max_concurrent_jobs, cfg.max_queued_jobs) = (1, 16);
+    cfg.max_queued_jobs_per_tenant = Some(2);
+    let engine = start_with(cfg).await;
+    // One job holds the slot.
+    let first = submit(&engine, TENANT, json!({})).await;
+    until(&engine, TENANT, &first.id, 20, |v| {
+        v.state == JobState::Running
+    })
+    .await
+    .unwrap();
+    // Ten submits at once: two are queued, eight refused.
+    let all: Vec<_> = (0..10)
+        .map(|_| {
+            let engine = engine.clone();
+            tokio::spawn(async move { engine.submit(TENANT, Submission::default(), None).await })
+        })
+        .collect();
+    let (mut queued, mut refused) = (Vec::new(), 0);
+    for job in all {
+        match job.await.unwrap() {
+            Ok(s) => queued.push(s.view.id),
+            Err(EngineError::Refused(Refusal::TenantQueueFull, msg)) => {
+                refused += 1;
+                assert_eq!(
+                    msg,
+                    "this tenant has 2 jobs queued already (MAX_QUEUED_JOBS_PER_TENANT), retry later"
+                );
+            }
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+    assert_eq!((queued.len(), refused), (2, 8), "{queued:?}");
+    assert_eq!(engine.status().queued, 2);
+    // Another tenant still submits.
+    let other = submit(&engine, OTHER, json!({})).await;
+    assert_eq!(other.state, JobState::Queued);
+    // The running job ends: the next queued (one of the two) starts, and
+    // one more fits.
+    assert_eq!(engine.status().queued, 3);
+    engine.cancel(TENANT, &first.id).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while (engine.status().running, engine.status().queued) != (1, 2) {
+        assert!(Instant::now() < deadline, "{:?}", engine.status());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let more = submit(&engine, TENANT, json!({})).await;
+    assert!(matches!(
+        engine.submit(TENANT, Submission::default(), None).await,
+        Err(EngineError::Refused(Refusal::TenantQueueFull, _))
+    ));
+    for id in queued.iter().chain([&more.id]) {
+        engine.cancel(TENANT, id).await.unwrap();
+    }
+    engine.cancel(OTHER, &other.id).await.unwrap();
+}
+
+/// Without `MAX_QUEUED_JOBS_PER_TENANT` (the default), one tenant may fill
+/// the whole queue, as before; past `MAX_QUEUED_JOBS` it is refused with
+/// the queue's own code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_a_per_tenant_cap_the_queue_is_the_bound() {
+    let (s3, bin, scratch) = (FakeS3::start(), TempDir::new(), TempDir::new());
+    let cmd = script(&bin, "sleepy", "#!/bin/sh\nexec sleep 30\n");
+    let mut cfg = config(&s3, &scratch, &cmd);
+    (cfg.max_concurrent_jobs, cfg.max_queued_jobs) = (1, 3);
+    let engine = start_with(cfg).await;
+    let mut ids = Vec::new();
+    for _ in 0..4 {
+        ids.push(submit(&engine, TENANT, json!({})).await.id);
+    }
+    match engine.submit(TENANT, Submission::default(), None).await {
+        Err(EngineError::Refused(Refusal::QueueFull, msg)) => {
+            assert_eq!(msg, "queue full, retry later");
+        }
+        other => panic!("{:?}", other.map(|s| s.view)),
+    }
+    for id in &ids {
+        engine.cancel(TENANT, id).await.unwrap();
+    }
+}
