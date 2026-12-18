@@ -7,6 +7,7 @@ use crate::failure::Failure;
 /// A job's state. In the order a job moves through them, which is also the
 /// order its webhooks are sent in.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum JobState {
     Queued,
@@ -43,6 +44,7 @@ impl JobState {
 /// never returned by the API.
 // The URL is kept in the manifest for that second fetch.
 #[derive(Serialize, Deserialize, Clone, Debug)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct Input {
     /// `[A-Za-z0-9._-]`, at most 128 bytes, not starting with a dot.
     pub name: String,
@@ -57,6 +59,7 @@ pub struct Input {
 /// upload the caller started (`multipart`, up to 5 TiB). Exactly one of the
 /// two. Like input URLs, none of its URLs is ever returned by the API.
 #[derive(Serialize, Deserialize, Clone, Debug)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct Output {
     /// The file `$JOB_OUTPUT_DIR/{name}`, named as an input is.
     pub name: String,
@@ -72,12 +75,14 @@ pub struct Output {
         serialize_with = "url_or_empty",
         deserialize_with = "empty_is_none"
     )]
+    #[cfg_attr(test, schemars(with = "Option<String>"))]
     pub url: Option<String>,
     /// A multipart upload the caller started, for a file over 5 GiB.
     // Shared: a copy of the manifest (the runner's, a webhook's) shares
     // the part URLs rather than copying them, and only the runner reads
     // them.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "shared")]
+    #[cfg_attr(test, schemars(with = "Option<MultipartOutput>"))]
     pub multipart: Option<Arc<MultipartOutput>>,
 }
 
@@ -127,6 +132,7 @@ impl Output {
 /// in order, then completes the upload; when the job ends without completing
 /// it (it fails, or is cancelled), it aborts it through `abort_url`.
 #[derive(Serialize, Deserialize, Clone, Debug)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct MultipartOutput {
     /// Every part's size but the last one's: 5 MiB to 5 GiB.
@@ -143,6 +149,7 @@ pub struct MultipartOutput {
 /// What becomes of a multipart output's upload in the caller's bucket when
 /// its job fails without completing it.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum AbortStatus {
     /// Its abort is queued: it goes out with the tenant's others, one at a
@@ -161,6 +168,7 @@ pub enum AbortStatus {
 /// A multipart output a failed job didn't complete, and what becomes of
 /// its upload.
 #[derive(Serialize, Deserialize, Clone, Debug)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct AbortEntry {
     /// The output's name.
     pub name: String,
@@ -169,6 +177,7 @@ pub struct AbortEntry {
 
 /// A file a job wrote: its name and size.
 #[derive(Serialize, Deserialize, Clone, Debug)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct FileEntry {
     pub name: String,
     /// In bytes.
@@ -256,6 +265,7 @@ pub struct Callback {
 
 /// Where a webhook delivery stands.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryStatus {
     /// Not delivered yet: attempts go on.
@@ -309,6 +319,7 @@ impl Manifest {
 
 /// A job, as the API shows it.
 #[derive(Serialize, Debug)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct JobView {
     /// `{instance}.{uuid}`: the id says which instance owns the job.
     pub id: String,
@@ -372,6 +383,7 @@ pub struct JobView {
 
 /// One webhook delivery: the notification that the job reached `event`.
 #[derive(Serialize, Debug)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct DeliveryView {
     /// The `webhook-id` header: stable across retries, for receivers to dedupe.
     pub id: String,
@@ -389,6 +401,7 @@ pub struct DeliveryView {
 
 /// A result in the server's bucket.
 #[derive(Serialize, Debug)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct FileView {
     /// Its path under `$JOB_OUTPUT_DIR` (`a/b.txt`).
     pub name: String,
@@ -426,6 +439,7 @@ pub fn now() -> u64 {
 /// What `GET /status` returns: enough for a client to pick the least busy
 /// instance from a list.
 #[derive(Serialize, Debug)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct StatusView {
     /// The instance's id (`INSTANCE_ID`), the first part of its job ids.
     pub instance: String,

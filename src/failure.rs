@@ -24,6 +24,7 @@ pub const RESERVED: &str = "jobcell.";
 
 /// Who gave a job's failure. Set by the server, never taken from a job.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum By {
     /// The job's own, given when it failed on its own.
@@ -42,6 +43,7 @@ pub enum By {
 /// for people).
 // Stored in the job's manifest as it is shown.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct Failure {
     pub by: By,
     /// Lowercase ASCII segments joined by dots, at most 64 characters.
@@ -63,6 +65,11 @@ pub struct Failure {
 /// What a webhook carries of a failure: `by`, `code` and `retryable`. The
 /// rest (its message and details) is for `GET /jobs/{id}`.
 #[derive(Serialize, Debug)]
+#[cfg_attr(
+    test,
+    derive(schemars::JsonSchema),
+    schemars(rename = "FailureSummary")
+)]
 pub struct Summary<'a> {
     pub by: &'a By,
     pub code: &'a str,

@@ -417,17 +417,20 @@ pub fn client(targets: &Targets, timeout: Duration) -> reqwest::Client {
 
 /// A webhook's body. No outputs or URLs: get the job for the rest.
 #[derive(Serialize)]
-struct Envelope<'a> {
+#[cfg_attr(test, derive(schemars::JsonSchema), schemars(rename = "WebhookEvent"))]
+pub(crate) struct Envelope<'a> {
     /// `job.<state>`.
     #[serde(rename = "type")]
     kind: String,
     /// When the job reached the state (RFC 3339).
+    #[cfg_attr(test, schemars(extend("format" = "date-time")))]
     timestamp: String,
     data: EnvelopeData<'a>,
 }
 
 /// The job a webhook is about.
 #[derive(Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema), schemars(rename = "WebhookJob"))]
 struct EnvelopeData<'a> {
     /// The job's id.
     id: &'a str,

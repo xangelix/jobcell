@@ -6,6 +6,8 @@ mod http;
 mod isolation;
 mod job;
 mod multipart;
+#[cfg(test)]
+mod openapi;
 mod s3;
 mod safefs;
 mod store;

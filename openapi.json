@@ -1,0 +1,1191 @@
+{
+  "components": {
+    "headers": {
+      "Retry-After": {
+        "description": "Seconds to wait before trying again.",
+        "required": true,
+        "schema": {
+          "pattern": "^[0-9]+$",
+          "type": "string"
+        }
+      }
+    },
+    "parameters": {
+      "JobId": {
+        "description": "`{instance}.{uuid}`: the id says which instance owns the job.",
+        "example": "default.0193f2a4-7c1e-7b3a-9e55-2f0d4c8b6a11",
+        "in": "path",
+        "name": "id",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      }
+    },
+    "responses": {
+      "400": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        },
+        "description": "A body that isn't valid JSON or doesn't match the schema, or a submit the server refuses (an input or output URL it won't fetch from, duplicate names, webhooks off, a bad `Idempotency-Key`)."
+      },
+      "401": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        },
+        "description": "No `Authorization: Bearer <key>`, or a key the server doesn't know."
+      },
+      "404": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        },
+        "description": "No such job: never one, another tenant's or instance's, expired, cancelled or deleted."
+      },
+      "408": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        },
+        "description": "The body didn't arrive within 60 s."
+      },
+      "409": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        },
+        "description": "The `Idempotency-Key` was used for a different request."
+      },
+      "413": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        },
+        "description": "The body is larger than the server's limit."
+      },
+      "500": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        },
+        "description": "An internal error."
+      },
+      "502": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        },
+        "description": "The server's bucket failed."
+      },
+      "503": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        },
+        "description": "No room now: the queue is full, too many submit bodies are in flight, or too many jobs wait for their webhooks. Retry after `Retry-After`, or submit to another instance.",
+        "headers": {
+          "Retry-After": {
+            "$ref": "#/components/headers/Retry-After"
+          }
+        }
+      }
+    },
+    "schemas": {
+      "AbortEntry": {
+        "description": "A multipart output a failed job didn't complete, and what becomes of its upload.",
+        "properties": {
+          "abort": {
+            "$ref": "#/components/schemas/AbortStatus"
+          },
+          "name": {
+            "description": "The output's name.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "abort"
+        ],
+        "type": "object"
+      },
+      "AbortStatus": {
+        "description": "What becomes of a multipart output's upload in the caller's bucket when its job fails without completing it.",
+        "oneOf": [
+          {
+            "const": "queued",
+            "description": "Its abort is queued: it goes out with the tenant's others, one at a time (and may still fail at the store).",
+            "type": "string"
+          },
+          {
+            "const": "queue_full",
+            "description": "Not sent: the tenant's abort queue was full.",
+            "type": "string"
+          },
+          {
+            "const": "not_begun",
+            "description": "Not sent: this run never began delivering it (the job failed before its upload phase, or before this output, or was given up after restarts; an earlier run may have sent parts).",
+            "type": "string"
+          },
+          {
+            "const": "no_abort_url",
+            "description": "Not sent: it has no `abort_url`.",
+            "type": "string"
+          }
+        ]
+      },
+      "By": {
+        "anyOf": [
+          {
+            "const": "job",
+            "description": "The job's own, given when it failed on its own.",
+            "type": "string"
+          },
+          {
+            "const": "jobcell",
+            "description": "jobcell's: it ended the job itself.",
+            "type": "string"
+          },
+          {
+            "description": "A value a later version may set: treat it as unknown.",
+            "type": "string"
+          }
+        ],
+        "description": "Who gave a job's failure. Set by the server, never taken from a job."
+      },
+      "CancelStatus": {
+        "enum": [
+          "cancelling"
+        ],
+        "type": "string"
+      },
+      "CancelView": {
+        "description": "The answer to `DELETE /jobs/{id}` for a queued or running job: it is being stopped, and ends cancelled.",
+        "properties": {
+          "status": {
+            "$ref": "#/components/schemas/CancelStatus"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "type": "object"
+      },
+      "DeliveryStatus": {
+        "description": "Where a webhook delivery stands.",
+        "oneOf": [
+          {
+            "const": "pending",
+            "description": "Not delivered yet: attempts go on.",
+            "type": "string"
+          },
+          {
+            "const": "delivered",
+            "description": "The receiver answered a `2xx`.",
+            "type": "string"
+          },
+          {
+            "const": "failed",
+            "description": "Given up: out of attempts or time, refused, or `410 Gone`.",
+            "type": "string"
+          }
+        ]
+      },
+      "DeliveryView": {
+        "description": "One webhook delivery: the notification that the job reached `event`.",
+        "properties": {
+          "attempts": {
+            "description": "Attempts made so far.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "event": {
+            "$ref": "#/components/schemas/JobState"
+          },
+          "id": {
+            "description": "The `webhook-id` header: stable across retries, for receivers to dedupe.",
+            "type": "string"
+          },
+          "last_error": {
+            "description": "Why the last attempt failed. Never contains the URL.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "next_attempt_at": {
+            "description": "While pending: when the next attempt is due (unix seconds).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/DeliveryStatus"
+          }
+        },
+        "required": [
+          "id",
+          "event",
+          "status",
+          "attempts"
+        ],
+        "type": "object"
+      },
+      "Error": {
+        "description": "An error's body, whatever the status: `{\"error\": \"…\"}`.",
+        "properties": {
+          "error": {
+            "description": "What went wrong, for people.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "type": "object"
+      },
+      "Failure": {
+        "description": "A failed job's `failure`: what went wrong, for programs (`error` says it for people).",
+        "properties": {
+          "by": {
+            "$ref": "#/components/schemas/By"
+          },
+          "code": {
+            "description": "Lowercase ASCII segments joined by dots, at most 64 characters. A code under `jobcell.` is jobcell's own; any other is the job's.",
+            "type": "string"
+          },
+          "details": {
+            "additionalProperties": true,
+            "description": "The job's, if it gave any: shown as given, never interpreted.",
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "message": {
+            "description": "The job's message, if it gave one (jobcell's own failures have none: `error` says it).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "retryable": {
+            "default": null,
+            "description": "Whether the same submit, unchanged, may succeed; `null` when that isn't known. Always written.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "by",
+          "code",
+          "retryable"
+        ],
+        "type": "object"
+      },
+      "FailureSummary": {
+        "description": "What a webhook carries of a failure: `by`, `code` and `retryable`. The rest (its message and details) is for `GET /jobs/{id}`.",
+        "properties": {
+          "by": {
+            "$ref": "#/components/schemas/By"
+          },
+          "code": {
+            "type": "string"
+          },
+          "retryable": {
+            "description": "Always written; `null` when that isn't known.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "by",
+          "code",
+          "retryable"
+        ],
+        "type": "object"
+      },
+      "FileEntry": {
+        "description": "A file a job wrote: its name and size.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "parts": {
+            "description": "A multipart output: how many parts it went up in.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "size": {
+            "description": "In bytes.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "size"
+        ],
+        "type": "object"
+      },
+      "FileView": {
+        "description": "A result in the server's bucket.",
+        "properties": {
+          "name": {
+            "description": "Its path under `$JOB_OUTPUT_DIR` (`a/b.txt`).",
+            "type": "string"
+          },
+          "size": {
+            "description": "In bytes.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "url": {
+            "description": "A presigned download URL, until `urls_expire_at`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "size",
+          "url"
+        ],
+        "type": "object"
+      },
+      "Input": {
+        "description": "A file the job needs, fetched (`GET`) into `$JOB_INPUT_DIR/{name}` before it runs, and again if the job is run again after a restart. Its URL is never returned by the API.",
+        "properties": {
+          "name": {
+            "description": "`[A-Za-z0-9._-]`, at most 128 bytes, not starting with a dot.",
+            "type": "string"
+          },
+          "url": {
+            "description": "Where to fetch it from (often presigned), at most 8 KiB.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "url"
+        ],
+        "type": "object"
+      },
+      "JobState": {
+        "description": "A job's state. In the order a job moves through them, which is also the order its webhooks are sent in.",
+        "enum": [
+          "queued",
+          "running",
+          "uploading",
+          "succeeded",
+          "failed",
+          "cancelled"
+        ],
+        "type": "string"
+      },
+      "JobView": {
+        "description": "A job, as the API shows it.",
+        "properties": {
+          "aborts": {
+            "description": "A failed job: each multipart output it didn't complete, and whether the server aborts its upload.",
+            "items": {
+              "$ref": "#/components/schemas/AbortEntry"
+            },
+            "type": "array"
+          },
+          "callback_events": {
+            "description": "With a `callback_url`: the states it is notified of.",
+            "items": {
+              "$ref": "#/components/schemas/JobState"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "callback_secret": {
+            "description": "The job's webhook signing secret (`whsec_…`). Only in the response to the submit that created the job (and its idempotent replays).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "description": "When the job was submitted (unix seconds).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "delivered": {
+            "description": "Declared outputs uploaded to the caller's URLs (no download URL here).",
+            "items": {
+              "$ref": "#/components/schemas/FileEntry"
+            },
+            "type": "array"
+          },
+          "deliveries": {
+            "description": "With a `callback_url`: each delivery so far (no URL).",
+            "items": {
+              "$ref": "#/components/schemas/DeliveryView"
+            },
+            "type": "array"
+          },
+          "error": {
+            "description": "A failed job: what went wrong, for people.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expires_at": {
+            "description": "When the job and its results are deleted (unix seconds); `null` until it finishes.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "failure": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Failure"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A failed job's failure, if it has one: what went wrong, for programs."
+          },
+          "files": {
+            "description": "A succeeded job's results in the server's bucket, each with a presigned download URL. Only in `GET /jobs/{id}`.",
+            "items": {
+              "$ref": "#/components/schemas/FileView"
+            },
+            "type": "array"
+          },
+          "finished_at": {
+            "description": "When it finished (unix seconds); `null` until then.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "`{instance}.{uuid}`: the id says which instance owns the job.",
+            "type": "string"
+          },
+          "log_url": {
+            "description": "A finished job's log (its stdout and stderr), presigned. Only in `GET /jobs/{id}`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "progress": {
+            "description": "While running: the latest JSON the job wrote to `$JOB_PROGRESS`."
+          },
+          "queue_position": {
+            "description": "While queued: its place in the queue, `1` for the next to run.",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "started_at": {
+            "description": "When it began running (unix seconds); `null` until then, and again if a restart puts it back in the queue.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/JobState"
+          },
+          "urls_expire_at": {
+            "description": "When the presigned URLs (`files[].url`, `log_url`) stop working (unix seconds). Get the job again for fresh ones.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "state",
+          "created_at",
+          "started_at",
+          "finished_at",
+          "expires_at"
+        ],
+        "type": "object"
+      },
+      "MultipartOutput": {
+        "additionalProperties": false,
+        "description": "A multipart upload the caller created in its own bucket (`CreateMultipartUpload`), with each request the server makes presigned. The server sends exactly `ceil(size / part_size)` parts (one for an empty file), every one `part_size` bytes but the last, to the first part URLs in order, then completes the upload; when the job ends without completing it (it fails, or is cancelled), it aborts it through `abort_url`.",
+        "properties": {
+          "abort_url": {
+            "description": "Presigned `AbortMultipartUpload` (`DELETE`), optional.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "complete_url": {
+            "description": "Presigned `CompleteMultipartUpload` (`POST`).",
+            "type": "string"
+          },
+          "part_size": {
+            "description": "Every part's size but the last one's: 5 MiB to 5 GiB.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "part_urls": {
+            "description": "Presigned `UploadPart` URLs (`PUT`), part 1 first.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "part_size",
+          "part_urls",
+          "complete_url"
+        ],
+        "type": "object"
+      },
+      "Output": {
+        "description": "A result the caller wants somewhere else: when the job succeeds, the file `$JOB_OUTPUT_DIR/{name}` is uploaded to the caller's storage instead of being kept in the server's bucket, either with one `PUT` to `url` (typically presigned, at most 5 GiB) or as the parts of a multipart upload the caller started (`multipart`, up to 5 TiB). Exactly one of the two. Like input URLs, none of its URLs is ever returned by the API.",
+        "properties": {
+          "multipart": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MultipartOutput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A multipart upload the caller started, for a file over 5 GiB."
+          },
+          "name": {
+            "description": "The file `$JOB_OUTPUT_DIR/{name}`, named as an input is.",
+            "type": "string"
+          },
+          "url": {
+            "default": "",
+            "description": "Where to `PUT` the file, in one request, so at most 5 GiB (typically presigned). Exactly one of `url` and `multipart`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "StatusView": {
+        "description": "What `GET /status` returns: enough for a client to pick the least busy instance from a list.",
+        "properties": {
+          "idle_workers": {
+            "description": "`JOB_MODE=worker`: workers loaded and waiting for a job.",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "instance": {
+            "description": "The instance's id (`INSTANCE_ID`), the first part of its job ids.",
+            "type": "string"
+          },
+          "max_queued": {
+            "description": "Queued jobs accepted beyond the running ones before `POST /jobs` says 503.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "queued": {
+            "description": "Jobs waiting for a slot.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "running": {
+            "description": "Jobs running now (or uploading their results).",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "slots": {
+            "description": "Jobs that can run at once.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "instance",
+          "slots",
+          "running",
+          "queued",
+          "max_queued"
+        ],
+        "type": "object"
+      },
+      "SubmitBody": {
+        "additionalProperties": false,
+        "description": "A submit's body. Every field is optional, and an unknown one is a `400`.",
+        "properties": {
+          "callback_events": {
+            "default": null,
+            "description": "The states to notify on; by default the terminal ones (`succeeded`, `failed`, `cancelled`). An unknown state is a `400`.",
+            "items": {
+              "$ref": "#/components/schemas/JobState"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "callback_url": {
+            "default": null,
+            "description": "Where to `POST` the job's webhooks, at most 2048 bytes: https (plain http only to targets the server allows it for). Only when the server has webhooks on; a `400` otherwise.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "inputs": {
+            "default": [],
+            "description": "Files to fetch into `$JOB_INPUT_DIR` before the job runs, at most `MAX_INPUTS`.",
+            "items": {
+              "$ref": "#/components/schemas/Input"
+            },
+            "type": "array"
+          },
+          "outputs": {
+            "default": [],
+            "description": "Results to upload to these URLs instead of the server's bucket.",
+            "items": {
+              "$ref": "#/components/schemas/Output"
+            },
+            "type": "array"
+          },
+          "params": {
+            "default": null,
+            "description": "Any JSON, handed to the job as it is (`$JOB_PARAMS`). At most `MAX_PARAMS_BYTES`."
+          }
+        },
+        "type": "object"
+      },
+      "WebhookEvent": {
+        "description": "A webhook's body. No outputs or URLs: get the job for the rest.",
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/WebhookJob"
+          },
+          "timestamp": {
+            "description": "When the job reached the state (RFC 3339).",
+            "format": "date-time",
+            "type": "string"
+          },
+          "type": {
+            "description": "`job.<state>`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "timestamp",
+          "data"
+        ],
+        "type": "object"
+      },
+      "WebhookJob": {
+        "description": "The job a webhook is about.",
+        "properties": {
+          "created_at": {
+            "description": "When the job was submitted (unix seconds).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "error": {
+            "description": "For `failed`: what went wrong, for people; `null` otherwise.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "failure": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FailureSummary"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For `failed`, if the job has one: its failure's `by`, `code` and `retryable`. Absent otherwise."
+          },
+          "id": {
+            "description": "The job's id.",
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/JobState"
+          },
+          "updated_at": {
+            "description": "When the job reached the state (unix seconds).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "state",
+          "error",
+          "created_at",
+          "updated_at"
+        ],
+        "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "apiKey": {
+        "description": "An API key from `API_KEYS`: `Authorization: Bearer <key>`. The key names the tenant; another tenant's job looks exactly like a missing one (`404`).",
+        "scheme": "bearer",
+        "type": "http"
+      }
+    }
+  },
+  "info": {
+    "license": {
+      "identifier": "MIT OR Apache-2.0",
+      "name": "MIT OR Apache-2.0"
+    },
+    "summary": "A small job server whose only state is an S3 bucket",
+    "title": "jobcell",
+    "version": "0.2.0"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/healthz": {
+      "get": {
+        "operationId": "healthz",
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "const": "ok",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Alive."
+          }
+        },
+        "security": [],
+        "summary": "Liveness"
+      }
+    },
+    "/jobs": {
+      "get": {
+        "description": "The caller's unexpired jobs, newest first, without presigned URLs.",
+        "operationId": "listJobs",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/JobView"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "The jobs."
+          },
+          "401": {
+            "$ref": "#/components/responses/401"
+          },
+          "500": {
+            "$ref": "#/components/responses/500"
+          },
+          "502": {
+            "$ref": "#/components/responses/502"
+          }
+        },
+        "summary": "List the caller's jobs"
+      },
+      "post": {
+        "description": "Queues a job. Every field of the body is optional, and an empty body is the same as `{}`. The body is read only once the request is authenticated, must arrive within 60 s, and is at most a limit reckoned from `MAX_PARAMS_BYTES`, `MAX_INPUTS` and `MAX_OUTPUT_PARTS` (about 8.7 MB with the defaults).",
+        "operationId": "submitJob",
+        "parameters": [
+          {
+            "description": "Makes retries safe: while a job submitted with the same key is queued, running or succeeded (and not expired), that job is returned (`200`) instead of starting another. Reusing a key for a different request (other `params`, input or output names, or `callback_events`) is a `409`. Keys are per tenant and per instance.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "maxLength": 255,
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "examples": {
+                "files": {
+                  "value": {
+                    "inputs": [
+                      {
+                        "name": "audio.flac",
+                        "url": "https://store.example.com/in/audio.flac?X-Amz-Signature=…"
+                      }
+                    ],
+                    "outputs": [
+                      {
+                        "name": "clip.mp4",
+                        "url": "https://store.example.com/out/clip.mp4?X-Amz-Signature=…"
+                      }
+                    ],
+                    "params": {
+                      "lang": "en"
+                    }
+                  }
+                },
+                "multipart": {
+                  "value": {
+                    "outputs": [
+                      {
+                        "multipart": {
+                          "abort_url": "https://store.example.com/image.raw?uploadId=…",
+                          "complete_url": "https://store.example.com/image.raw?uploadId=…",
+                          "part_size": 536870912,
+                          "part_urls": [
+                            "https://store.example.com/image.raw?partNumber=1&uploadId=…"
+                          ]
+                        },
+                        "name": "image.raw"
+                      }
+                    ]
+                  }
+                },
+                "params": {
+                  "value": {
+                    "params": {
+                      "files": 3,
+                      "size_mb": 100
+                    }
+                  }
+                },
+                "webhook": {
+                  "value": {
+                    "callback_events": [
+                      "running",
+                      "succeeded",
+                      "failed"
+                    ],
+                    "callback_url": "https://hooks.example.com/jobcell",
+                    "params": {}
+                  }
+                }
+              },
+              "schema": {
+                "$ref": "#/components/schemas/SubmitBody"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobView"
+                }
+              }
+            },
+            "description": "An idempotent replay: the job first submitted with this `Idempotency-Key` (and its `callback_secret`, if it has one).",
+            "headers": {
+              "Idempotent-Replayed": {
+                "required": true,
+                "schema": {
+                  "const": "true",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobView"
+                }
+              }
+            },
+            "description": "Accepted: the job, queued. With a `callback_url`, it carries the job's `callback_secret`, which no later call shows again."
+          },
+          "400": {
+            "$ref": "#/components/responses/400"
+          },
+          "401": {
+            "$ref": "#/components/responses/401"
+          },
+          "408": {
+            "$ref": "#/components/responses/408"
+          },
+          "409": {
+            "$ref": "#/components/responses/409"
+          },
+          "413": {
+            "$ref": "#/components/responses/413"
+          },
+          "500": {
+            "$ref": "#/components/responses/500"
+          },
+          "502": {
+            "$ref": "#/components/responses/502"
+          },
+          "503": {
+            "$ref": "#/components/responses/503"
+          }
+        },
+        "summary": "Submit a job"
+      }
+    },
+    "/jobs/{id}": {
+      "delete": {
+        "operationId": "deleteJob",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/JobId"
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CancelView"
+                }
+              }
+            },
+            "description": "The job was queued or running: it is being stopped and deleted, and ends cancelled."
+          },
+          "204": {
+            "description": "The job had finished: its results are deleted."
+          },
+          "401": {
+            "$ref": "#/components/responses/401"
+          },
+          "404": {
+            "$ref": "#/components/responses/404"
+          },
+          "500": {
+            "$ref": "#/components/responses/500"
+          },
+          "502": {
+            "$ref": "#/components/responses/502"
+          }
+        },
+        "summary": "Cancel a job, or delete a finished one's results"
+      },
+      "get": {
+        "description": "A job still in progress is held for up to `wait` seconds (capped at `MAX_WAIT_SECS`) until its state changes. A succeeded job has presigned `files[].url`, minted on every call and valid until `urls_expire_at`; a failed one has `error`, and `failure` when it has one.",
+        "operationId": "getJob",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/JobId"
+          },
+          {
+            "description": "Seconds to long-poll for a state change (default 0: answer at once).",
+            "in": "query",
+            "name": "wait",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobView"
+                }
+              }
+            },
+            "description": "The job."
+          },
+          "401": {
+            "$ref": "#/components/responses/401"
+          },
+          "404": {
+            "$ref": "#/components/responses/404"
+          },
+          "500": {
+            "$ref": "#/components/responses/500"
+          },
+          "502": {
+            "$ref": "#/components/responses/502"
+          }
+        },
+        "summary": "Get a job, long-polling for a change"
+      }
+    },
+    "/status": {
+      "get": {
+        "description": "For clients choosing the least busy of several instances.",
+        "operationId": "getStatus",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StatusView"
+                }
+              }
+            },
+            "description": "Capacity."
+          },
+          "401": {
+            "$ref": "#/components/responses/401"
+          }
+        },
+        "summary": "This instance's capacity"
+      }
+    }
+  },
+  "security": [
+    {
+      "apiKey": []
+    }
+  ],
+  "webhooks": {
+    "jobStateChanged": {
+      "post": {
+        "description": "Sent to the job's `callback_url`, signed as Standard Webhooks specifies, with the job's `callback_secret`. Delivery is at least once: dedupe by `webhook-id`. Treat a delivery as a cue to `GET /jobs/{id}`, which stays the source of truth.",
+        "operationId": "jobStateChanged",
+        "parameters": [
+          {
+            "description": "`msg_` + the job id with its `.` turned into `_` + `_` + the state: the same on every attempt.",
+            "in": "header",
+            "name": "webhook-id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "When this attempt was made (unix seconds).",
+            "in": "header",
+            "name": "webhook-timestamp",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "`v1,<base64 HMAC-SHA256>` of `{webhook-id}.{webhook-timestamp}.{body}`; during a key rotation, two of them, space-separated.",
+            "in": "header",
+            "name": "webhook-signature",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WebhookEvent"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "description": "Delivered."
+          },
+          "410": {
+            "description": "Stop: this delivery and every later one for the job fail, and nothing more is sent."
+          },
+          "default": {
+            "description": "Anything else (another status, a redirect, a timeout) is retried, with exponential backoff, up to `CALLBACK_MAX_ATTEMPTS` attempts or `CALLBACK_MAX_AGE_SECS`."
+          }
+        },
+        "security": [],
+        "summary": "A job reached a state listed in its `callback_events`"
+      }
+    }
+  }
+}

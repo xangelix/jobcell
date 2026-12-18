@@ -13,6 +13,9 @@
 //! GET    /jobs/{id}?wait=<secs>        -> job     (long-poll; presigned URLs when done)
 //! DELETE /jobs/{id}                    -> cancel if running, delete results if finished
 //! ```
+//!
+//! The API's OpenAPI document is `openapi.json` at the crate root, built
+//! and checked by the tests in `openapi.rs`.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -54,7 +57,8 @@ where
 
 /// An error's body, whatever the status: `{"error": "…"}`.
 #[derive(serde::Serialize)]
-struct ErrorBody<'a> {
+#[cfg_attr(test, derive(schemars::JsonSchema), schemars(rename = "Error"))]
+pub(crate) struct ErrorBody<'a> {
     /// What went wrong, for people.
     error: &'a str,
 }
@@ -66,11 +70,13 @@ fn err(status: StatusCode, msg: &str) -> HttpResponse {
 /// The answer to `DELETE /jobs/{id}` for a queued or running job: it is
 /// being stopped, and ends cancelled.
 #[derive(serde::Serialize)]
-struct CancelView {
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub(crate) struct CancelView {
     status: CancelStatus,
 }
 
 #[derive(serde::Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 enum CancelStatus {
     Cancelling,
@@ -132,8 +138,9 @@ fn wait_param(req: &HttpRequest) -> Duration {
 
 /// A submit's body. Every field is optional, and an unknown one is a `400`.
 #[derive(Deserialize, Default)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
-struct SubmitBody {
+pub(crate) struct SubmitBody {
     /// Any JSON, handed to the job as it is (`$JOB_PARAMS`). At most
     /// `MAX_PARAMS_BYTES`.
     #[serde(default)]
@@ -414,9 +421,15 @@ async fn delete_job(req: HttpRequest) -> HttpResponse {
 }
 
 /// The routes, as one table: each path with its methods and their handlers.
-/// Paths use ntex's `{name}` segments.
+/// It makes both the router (`configure`) and the list the OpenAPI document
+/// is checked against (`ROUTES`), so the two can't differ. Paths use ntex's
+/// `{name}` segments, which OpenAPI spells the same.
 macro_rules! routes {
     ($($path:literal => { $($method:ident: $handler:expr),+ $(,)? }),+ $(,)?) => {
+        /// Every route the server answers, as (method, path).
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) const ROUTES: &[(&str, &str)] = &[$($((stringify!($method), $path)),+),+];
+
         /// Adds every route to an app: the server's, or a test's.
         /// `POST /jobs` reads its body itself, after authenticating
         /// (`read_body`); no other route takes one.

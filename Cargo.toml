@@ -30,6 +30,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 uuid = { version = "1.29.3", features = ["v7"] }
 [dev-dependencies]
+# The API's OpenAPI document (src/openapi.rs, tests only): its schemas come
+# from the API's own types.
+schemars = { version = "1.2.3", default-features = false, features = ["derive", "std"] }
 # A TLS receiver for the webhook tests (aws-lc-rs is on in the graph already).
 rustls = { version = "0.23", default-features = false, features = ["std", "aws-lc-rs"] }
 
