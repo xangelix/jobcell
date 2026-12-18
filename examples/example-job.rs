@@ -6,7 +6,8 @@
 //!   $JOB_PARAMS          path to params.json (the "params" from POST /jobs)
 //!   $JOB_INPUT_DIR       the submitted "inputs", fetched before the job starts
 //!   $JOB_OUTPUT_DIR      everything written here (recursively) is uploaded as a result
-//!   $JOB_PROGRESS        write JSON here (atomically) to report progress
+//!   $JOB_PROGRESS        write JSON here (atomically) to report progress, e.g.
+//!                        {"message": ..., "done": 2, "total": 5, "unit": "seconds"}
 //!   $JOB_ERROR_FILE      on failure, a one-line explanation for the API's `error`
 //!   $JOB_FAILURE         on failure, JSON for the API's `failure`: a code of the job's
 //!                        own, whether submitting again may help, and details
@@ -177,11 +178,7 @@ fn run(job: &Job) -> Result<(), Failed> {
 
     say!("simulating work for {sleep}s");
     for s in 0..sleep {
-        progress(
-            &job.progress,
-            &format!("working ({s}/{sleep}s)"),
-            s as f64 / sleep as f64,
-        );
+        progress(&job.progress, "simulating work", s, sleep);
         std::thread::sleep(Duration::from_secs(1));
     }
 
@@ -215,10 +212,13 @@ fn run(job: &Job) -> Result<(), Failed> {
     Ok(())
 }
 
-/// Report progress: write the JSON beside, then rename over, the progress file.
-fn progress(path: &std::path::Path, message: &str, fraction: f64) {
+/// Report progress, `done` of `total` seconds (jobcell works out the
+/// fraction): write the JSON beside, then rename over, the progress file.
+fn progress(path: &std::path::Path, message: &str, done: u64, total: u64) {
     let tmp = path.with_extension("tmp");
-    let body = serde_json::json!({ "message": message, "fraction": fraction });
+    let body = serde_json::json!({
+        "message": message, "done": done, "total": total, "unit": "seconds",
+    });
     if std::fs::write(&tmp, body.to_string()).is_ok() {
         let _ = std::fs::rename(&tmp, path);
     }

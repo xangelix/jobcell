@@ -29,6 +29,7 @@ use crate::job::{
     AbortEntry, AbortStatus, Callback, DeliveryStatus, DeliveryView, FileEntry, FileView, Input,
     JobState, JobView, Manifest, Output, StatusView, now,
 };
+use crate::progress;
 use crate::safefs;
 use crate::store::{KeyRecord, S3Error, Store};
 use crate::webhook::{self, Answer, Clock};
@@ -107,6 +108,9 @@ struct JobCell {
     /// began and didn't complete, and no others.
     began: Mutex<Vec<String>>,
     delivered: Mutex<Vec<String>>,
+    /// While it runs: the job's progress, as last read from its
+    /// `$JOB_PROGRESS` (see `watch_progress`), and when that changed.
+    progress: watch::Sender<Option<progress::Tracked>>,
 }
 
 impl JobCell {
@@ -119,6 +123,7 @@ impl JobCell {
             deleted: AtomicBool::new(false),
             began: Mutex::default(),
             delivered: Mutex::default(),
+            progress: watch::channel(None).0,
         })
     }
 
@@ -965,6 +970,7 @@ impl Engine {
             expires_at: m.expires_at,
             queue_position: None,
             progress: None,
+            progress_updated_at: None,
             error: m.error.clone(),
             failure: m.failure.clone(),
             files: vec![],
@@ -1034,19 +1040,60 @@ impl Engine {
     }
 
     /// A view with what [`Engine::view_of`] leaves out, with no manifest
-    /// borrowed: a queued job's place in the queue, a running job's latest
-    /// `$JOB_PROGRESS` (read from the job's own file).
+    /// borrowed: a queued job's place in the queue, a running job's
+    /// progress (as `watch_progress` last read it) and when it changed.
     async fn completed(&self, mut v: JobView) -> JobView {
         if v.state == JobState::Queued {
             v.queue_position = self.queue_position(&v.id);
         }
         if v.state == JobState::Running {
-            v.progress = self
-                .side_file(&v.id, "progress.json")
-                .await
-                .and_then(|text| serde_json::from_str(&text).ok());
+            let cell = self
+                .active
+                .lock()
+                .unwrap()
+                .get(&v.id)
+                .map(|a| a.cell.clone());
+            if let Some(tracked) = cell.and_then(|c| c.progress.borrow().clone()) {
+                v.progress = Some(tracked.value);
+                v.progress_updated_at = Some(tracked.updated_at);
+            }
         }
         v
+    }
+
+    /// Read the job's `$JOB_PROGRESS` every [`progress::POLL`] until `stop`
+    /// (its sender dropped), as a side file is read (a regular file of at
+    /// most `SIDE_FILE_MAX`, never through a link), and keep what it holds
+    /// ([`progress::read`]) in the job's cell, with when that changed: a
+    /// file rewritten with the same progress is no change.
+    async fn watch_progress(
+        self: Arc<Self>,
+        id: String,
+        cell: Arc<JobCell>,
+        mut stop: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let mut last: Option<Vec<u8>> = None;
+        loop {
+            let bytes = self.side_bytes(&id, "progress.json").await.ok().flatten();
+            if bytes != last {
+                let value = bytes.as_deref().and_then(progress::read);
+                last = bytes;
+                cell.progress.send_if_modified(|tracked| {
+                    if tracked.as_ref().map(|t| &t.value) == value.as_ref() {
+                        return false;
+                    }
+                    *tracked = value.map(|value| progress::Tracked {
+                        value,
+                        updated_at: now(),
+                    });
+                    true
+                });
+            }
+            tokio::select! {
+                () = tokio::time::sleep(progress::POLL) => {}
+                _ = &mut stop => return,
+            }
+        }
     }
 
     fn enqueue(self: &Arc<Self>, m: Manifest) {
@@ -1109,7 +1156,14 @@ impl Engine {
                 .await;
         }
         let workdir = self.cfg.scratch_dir.join(&id);
+        // Its progress is read while it runs: until `execute` is done.
+        let (stop_watching, stopped) = tokio::sync::oneshot::channel::<()>();
+        let watcher = self
+            .clone()
+            .watch_progress(id.clone(), self.cell(&id), stopped);
+        tokio::spawn(watcher.in_current_span());
         let outcome = self.execute(&id, &workdir, &mut cancel).await;
+        drop(stop_watching);
         if let Err(e) = remove_work_dir(&workdir, self.cfg.job_user).await {
             tracing::warn!("cleaning {}: {e}", workdir.display());
         }
@@ -2291,6 +2345,8 @@ impl Engine {
     }
 }
 
+#[cfg(test)]
+mod api_tests;
 #[cfg(test)]
 mod failure_tests;
 #[cfg(test)]

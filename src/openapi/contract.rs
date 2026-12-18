@@ -283,8 +283,8 @@ impl Spec {
 }
 
 /// A one-shot job that does what its params ask: `fail`, `slow` (writes
-/// progress, then sleeps), and otherwise writes a result (and `out.txt`, a
-/// declared output).
+/// progress, typed fields and one of its own, then sleeps), and otherwise
+/// writes a result (and `out.txt`, a declared output).
 const JOB: &str = r#"#!/bin/sh
 p=$(cat "$JOB_PARAMS")
 case "$p" in
@@ -293,7 +293,7 @@ case "$p" in
   printf '{"code":"input.invalid","retryable":false,"message":"line 3: not a WAV header","details":{"line":3}}' > "$JOB_FAILURE"
   exit 3 ;;
 *'"slow"'*)
-  printf '{"message":"working","fraction":0.5}' > progress.tmp && mv progress.tmp "$JOB_PROGRESS"
+  printf '{"message":"working","done":2,"total":4,"unit":"files","stage":"encode"}' > progress.tmp && mv progress.tmp "$JOB_PROGRESS"
   sleep 60 ;;
 esac
 echo result > "$JOB_OUTPUT_DIR/result.txt"
@@ -736,8 +736,16 @@ async fn the_server_keeps_the_document() {
         )
         .await;
     let slow_id = job_id(&a);
-    api.until(&slow_id, |j| j["progress"]["fraction"] == 0.5)
+    let running = api
+        .until(&slow_id, |j| j["progress"]["fraction"] == 0.5)
         .await;
+    assert_eq!(
+        running["progress"],
+        json!({"message": "working", "done": 2, "total": 4, "unit": "files",
+               "stage": "encode", "fraction": 0.5}),
+        "the fraction from done and total, the job's own field passed through"
+    );
+    assert!(running["progress_updated_at"].is_u64(), "{running}");
     api.expect(Call::new(M::DELETE, "/jobs/{id}").id(&slow_id), 202)
         .await;
 

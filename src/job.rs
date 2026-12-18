@@ -337,9 +337,19 @@ pub struct JobView {
     /// While queued: its place in the queue, `1` for the next to run.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queue_position: Option<usize>,
-    /// While running: the latest JSON the job wrote to `$JOB_PROGRESS`.
+    /// While running: what the job last wrote to `$JOB_PROGRESS`, read
+    /// once a second. An object's typed fields are checked (`Progress`:
+    /// one that isn't valid is left out), and with `done` and `total` the
+    /// server works out `fraction`; everything else the job wrote is passed
+    /// through as it is.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, schemars(with = "crate::progress::ProgressValue"))]
     pub progress: Option<serde_json::Value>,
+    /// With `progress`: when it last changed (unix seconds), as the server
+    /// saw it. A job whose progress stays the same for long is slow or
+    /// stalled; one that keeps changing it is working.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress_updated_at: Option<u64>,
     /// A failed job: what went wrong, for people.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,

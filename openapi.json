@@ -526,7 +526,29 @@
             ]
           },
           "progress": {
-            "description": "While running: the latest JSON the job wrote to `$JOB_PROGRESS`."
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Progress"
+              },
+              {
+                "type": [
+                  "array",
+                  "boolean",
+                  "number",
+                  "string"
+                ]
+              }
+            ],
+            "description": "While running: what the job last wrote to `$JOB_PROGRESS`, read once a second. An object's typed fields are checked (`Progress`: one that isn't valid is left out), and with `done` and `total` the server works out `fraction`; everything else the job wrote is passed through as it is."
+          },
+          "progress_updated_at": {
+            "description": "With `progress`: when it last changed (unix seconds), as the server saw it. A job whose progress stays the same for long is slow or stalled; one that keeps changing it is working.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "queue_position": {
             "description": "While queued: its place in the queue, `1` for the next to run.",
@@ -635,6 +657,41 @@
         "required": [
           "name"
         ],
+        "type": "object"
+      },
+      "Progress": {
+        "additionalProperties": true,
+        "description": "A running job's progress, as it wrote it to `$JOB_PROGRESS`: a JSON object, with these fields typed. A typed field that isn't valid is left out (the server logs why); every other field is the job's own, passed through as it is.",
+        "properties": {
+          "done": {
+            "description": "How much is done, in `unit`s: a non-negative integer, at most `total`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "fraction": {
+            "description": "How far along the job is, from 0 to 1. With `done` and `total` (`total` above 0), jobcell works it out, `done / total`, whatever the job gave.",
+            "format": "double",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "message": {
+            "description": "What the job is doing, for people.",
+            "type": "string"
+          },
+          "total": {
+            "description": "How much there is to do, in `unit`s: a non-negative integer.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unit": {
+            "description": "What `done` and `total` count: a short token such as `bytes`, `files` or `items` (1 to 32 of `[A-Za-z0-9_.-]`).",
+            "pattern": "^[A-Za-z0-9_.-]{1,32}$",
+            "type": "string"
+          }
+        },
         "type": "object"
       },
       "StatusView": {

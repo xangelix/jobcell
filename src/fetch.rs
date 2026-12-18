@@ -267,7 +267,7 @@ pub async fn fetch_all(
     let mut total = 0u64;
     for (i, input) in inputs.iter().enumerate() {
         let label = format!("fetching input {}/{} ({})", i + 1, inputs.len(), input.name);
-        write_progress(progress, &label, None).await;
+        write_progress(progress, &label, 0, None).await;
         let mut attempt = 0;
         let got = loop {
             attempt += 1;
@@ -669,8 +669,7 @@ async fn fetch_one(
         file.write_all(&chunk).await.map_err(io)?;
         if reported.elapsed() >= Duration::from_secs(1) {
             reported = Instant::now();
-            let fraction = length.filter(|&l| l > 0).map(|l| got as f64 / l as f64);
-            write_progress(progress, label, fraction).await;
+            write_progress(progress, label, got, length).await;
         }
     }
     file.flush().await.map_err(io)?;
@@ -683,16 +682,28 @@ async fn fetch_one(
     Ok(got)
 }
 
-/// Write `{"message": ..., "fraction": ...}` to the job's progress file
+/// An input's progress, in bytes: `done` of `total` (its length, when it
+/// has one; the server works out the fraction).
+fn progress_body(message: &str, done: u64, total: Option<u64>) -> serde_json::Value {
+    let mut body = serde_json::json!({ "message": message, "done": done, "unit": "bytes" });
+    // A body that runs past its declared length fails its fetch; until it
+    // does, it has no total, rather than a `done` over it.
+    if let Some(total) = total.filter(|&t| done <= t) {
+        body["total"] = total.into();
+    }
+    body
+}
+
+/// Write an input's progress ([`progress_body`]) to the job's progress file
 /// `root/rel`, atomically (temp file + rename) so a reader never sees half a
 /// file, and never through a link.
 async fn write_progress(
     (root, rel, perms): (&Path, &Path, safefs::Perms),
     message: &str,
-    fraction: Option<f64>,
+    done: u64,
+    total: Option<u64>,
 ) {
-    let body = serde_json::json!({ "message": message, "fraction": fraction });
-    let body = serde_json::to_vec(&body).expect("json");
+    let body = serde_json::to_vec(&progress_body(message, done, total)).expect("json");
     let (root, rel) = (root.to_path_buf(), rel.to_path_buf());
     let shown = rel.display().to_string();
     let written = safefs::blocking(move || safefs::replace_file(&root, &rel, &body, perms)).await;
@@ -847,6 +858,31 @@ pub(crate) fn is_public(ip: IpAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An input's progress counts its bytes: `done`, `total` once its
+    /// length is known (never under `done`), and the server's reading of it
+    /// gives the fraction.
+    #[test]
+    fn an_input_s_progress_is_in_bytes() {
+        use serde_json::json;
+        let read = |v: serde_json::Value| crate::progress::read(&serde_json::to_vec(&v).unwrap());
+        assert_eq!(
+            progress_body("fetching input 1/2 (a.bin)", 0, None),
+            json!({"message": "fetching input 1/2 (a.bin)", "done": 0, "unit": "bytes"})
+        );
+        let mid = progress_body("fetching input 1/2 (a.bin)", 25, Some(100));
+        assert_eq!(
+            read(mid),
+            Some(
+                json!({"message": "fetching input 1/2 (a.bin)", "done": 25, "total": 100,
+                        "unit": "bytes", "fraction": 0.25})
+            )
+        );
+        assert_eq!(
+            progress_body("x", 101, Some(100)),
+            json!({"message": "x", "done": 101, "unit": "bytes"})
+        );
+    }
 
     #[test]
     fn public_addresses() {
