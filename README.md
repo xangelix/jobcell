@@ -30,7 +30,7 @@ curl -s -H "Authorization: Bearer $KEY" "localhost:8080/jobs/default.7c0f…?wai
 
 ## API
 
-All endpoints except `/healthz` require `Authorization: Bearer <api key>`.
+All endpoints except `/healthz` require `Authorization: Bearer <api key>`. The API, its webhook included, is described in [`openapi.json`](openapi.json) (OpenAPI 3.1; see [OpenAPI document](#openapi-document)).
 
 | Method | Path | Description |
 |---|---|---|
@@ -212,6 +212,18 @@ Callback URLs come from tenants, so the server guards them more strictly than in
 **Internal receivers** need an explicit allowlist, `CALLBACK_ALLOW`, separate from `INPUT_ALLOW_PRIVATE`: comma- or space-separated CIDRs (`10.0.0.0/8`, `fd00::/8`), single addresses (`192.168.1.5`) and host names (`hooks.internal`, matched exactly). A listed CIDR allows those addresses for any host name. A listed host name allows the private addresses it resolves to (RFC 1918, the shared `100.64.0.0/10`, unique local `fc00::/7`), but never loopback, link-local or a cloud metadata address (169.254.169.254, 100.100.100.200, `fd00:ec2::254`, `fd20:ce::254`): a receiver on one of those needs its address or CIDR listed. List only names whose DNS you control. Every entry applies to every tenant, and an attempt's `last_error` (a refused connection, a timeout, an HTTP status) tells the tenant something about what answers there, so list only what any tenant may reach. Listing `0.0.0.0/0` or `::/0` turns the guard off.
 
 **Plain http** goes only to allowlisted targets (a listed host name, or an address literal in a listed CIDR), and only with `CALLBACK_ALLOW_HTTP=true`. The tradeoff: the signature still stops forged or altered deliveries, but anyone on the network path can read them (job ids, states, error text, the URL's token) and replay one within the receiver's timestamp tolerance (dedupe by `webhook-id` defeats that). Use it only on a network you trust, such as the same host or a private overlay.
+
+### OpenAPI document
+
+[`openapi.json`](openapi.json) describes the whole API: the Bearer scheme; every operation, with its parameters (`wait`, `Idempotency-Key`), each status it answers, and that answer's headers (`Retry-After`, `Idempotent-Replayed`) and body (every error is `{"error": "…"}`); and the webhook, under `webhooks`, with its signature headers and body. Generate clients and types, or browse it, with tools that read OpenAPI 3.1: openapi-typescript, openapi-generator, openapi-python-client, Swagger UI, Redoc. It is 3.1 only, so tools that read only 3.0 (progenitor, and others built on the `openapiv3` crate) can't read it. CI keeps each run's file as its `openapi.json` artifact.
+
+The file is built from the code, in tests only: the schemas come from the API's own types (with schemars, a dev-dependency) and the operations are written in `src/openapi.rs`. It is committed, so every change to the API shows up as a diff of `openapi.json` in its pull request. `cargo test` fails, and so does CI, when the committed file isn't what the code builds, when the routes aren't exactly the document's operations, or when a run through the API (`src/openapi/contract.rs`) gets a status, header or body the document doesn't declare, or never sees a status it declares. After changing the API, regenerate it and commit it with the change:
+
+```sh
+JOBCELL_WRITE_OPENAPI=1 cargo test openapi
+```
+
+`info.version` is the crate's version, so a version bump regenerates the file too, in the same commit (the test fails until it does).
 
 ## The job contract
 
