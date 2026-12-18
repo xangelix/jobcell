@@ -769,9 +769,13 @@ impl Engine {
                 "too many jobs wait for their webhooks to be delivered, retry later".into(),
             ));
         }
+        // `{instance}.{uuid}`: any job id says which instance owns it. A
+        // UUIDv7 holds its creation time, so the ids sort in the order jobs
+        // were created (see `listing.rs`); `created_at` is that time, to
+        // the second.
+        let uuid = uuid::Uuid::now_v7();
         let mut m = Manifest {
-            // `{instance}.{uuid}`: any job id says which instance owns it.
-            id: format!("{}.{}", self.cfg.instance, uuid::Uuid::now_v7()),
+            id: format!("{}.{uuid}", self.cfg.instance),
             tenant: tenant.to_string(),
             state: JobState::Queued,
             params,
@@ -780,7 +784,7 @@ impl Engine {
             delivered: vec![],
             idempotency_key,
             attempts: 0,
-            created_at: now(),
+            created_at: crate::listing::uuid_secs(uuid).unwrap_or_else(now),
             started_at: None,
             finished_at: None,
             expires_at: None,
@@ -970,9 +974,20 @@ impl Engine {
         Ok(self.completed(self.view_of(&m, true)).await)
     }
 
-    pub async fn list(&self, tenant: &str) -> Result<Vec<JobView>, EngineError> {
+    /// The tenant's unexpired jobs that match `q`, newest first (by id:
+    /// see `listing.rs`), all of them or a page. Only the jobs that may be
+    /// on the page are read (`Query::may_list`, from their ids alone), and
+    /// only until it is full; a live job is viewed from memory, borrowed,
+    /// so its manifest in the bucket (all of its URLs) is never read for a
+    /// listing.
+    pub async fn list_jobs(
+        &self,
+        tenant: &str,
+        q: &crate::listing::Query,
+    ) -> Result<crate::listing::Listing, EngineError> {
+        use crate::listing::{Listing, encode, uuid_of};
         let now = now();
-        let mut out = Vec::new();
+        let mut ids: Vec<(uuid::Uuid, String)> = Vec::new();
         for obj in self
             .store
             .list(&format!("{}{tenant}/", self.store.jobs_root()))
@@ -984,26 +999,45 @@ impl Engine {
             if owner != tenant {
                 continue;
             }
+            if let Some(uuid) = uuid_of(id).filter(|u| q.may_list(*u)) {
+                ids.push((uuid, id.to_string()));
+            }
+        }
+        ids.sort_unstable_by_key(|(uuid, _)| std::cmp::Reverse(*uuid));
+        let mut out = Vec::new();
+        let mut rest = ids.into_iter();
+        let mut last = None;
+        for (uuid, id) in rest.by_ref() {
             let shown = |m: &Manifest| {
                 (!m.is_expired(now) && m.state != JobState::Cancelled)
                     .then(|| self.view_of(m, false))
             };
-            // A live job is viewed from memory, borrowed: its manifest in
-            // the bucket (all of its URLs) is never read for a listing.
-            let live = self.subscribe(tenant, id).map(|rx| shown(&rx.borrow()));
+            let live = self.subscribe(tenant, &id).map(|rx| shown(&rx.borrow()));
             let view = match live {
                 Some(view) => view,
-                None => match self.store.get_manifest(tenant, id).await? {
+                None => match self.store.get_manifest(tenant, &id).await? {
                     Some(m) => shown(&m),
                     None => continue,
                 },
             };
-            if let Some(view) = view {
+            if let Some(view) = view.filter(|v| q.matches(v)) {
                 out.push(self.completed(view).await);
+                last = Some(uuid);
+                if q.limit.is_some_and(|limit| out.len() >= limit) {
+                    break;
+                }
             }
         }
-        out.sort_by_key(|v| std::cmp::Reverse(v.created_at));
-        Ok(out)
+        let Some(_) = q.limit else {
+            return Ok(Listing::All(out));
+        };
+        // Full, with jobs left that may match: the next page starts after
+        // the last job of this one.
+        let more = rest.next().is_some();
+        Ok(Listing::Page(crate::job::JobPage {
+            jobs: out,
+            next_cursor: last.filter(|_| more).map(encode),
+        }))
     }
 
     pub async fn cancel(&self, tenant: &str, id: &str) -> Result<CancelResult, EngineError> {
@@ -2495,6 +2529,17 @@ impl Engine {
     /// Jobs with a webhook deliverer (running ones included).
     pub fn deliverer_count(&self) -> usize {
         self.deliverers.lock().unwrap().len()
+    }
+
+    /// Every unexpired job of the tenant, newest first (`GET /jobs`).
+    pub async fn list(&self, tenant: &str) -> Result<Vec<JobView>, EngineError> {
+        match self
+            .list_jobs(tenant, &crate::listing::Query::default())
+            .await?
+        {
+            crate::listing::Listing::All(jobs) => Ok(jobs),
+            crate::listing::Listing::Page(page) => Ok(page.jobs),
+        }
     }
 }
 

@@ -849,4 +849,4 @@ impl Clock {
 #[cfg(test)]
 mod e2e;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

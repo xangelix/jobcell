@@ -30,7 +30,7 @@ use schemars::{JsonSchema, Schema};
 use serde_json::{Map, Value, json};
 
 use crate::http::{CancelView, ErrorBody, SubmitBody};
-use crate::job::{JobView, StatusView};
+use crate::job::{JobPage, JobView, StatusView};
 
 /// Where the committed document lives.
 const PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/openapi.json");
@@ -218,14 +218,55 @@ fn submit(s: &mut Schemas) -> Value {
 }
 
 fn list(s: &mut Schemas) -> Value {
+    let query = |name: &str, description: &str, schema: Value| {
+        json!({ "name": name, "in": "query", "required": false,
+                "description": description, "schema": schema })
+    };
+    let state = s.response::<crate::job::JobState>();
     json!({
         "operationId": "listJobs",
         "summary": "List the caller's jobs",
-        "description": "The caller's unexpired jobs, newest first, without presigned URLs.",
-        "responses": with(errors(&["401", "500", "502"]), json!({
-            "200": { "description": "The jobs.", "content": json_body(json!({
-                "type": "array", "items": s.response::<JobView>(),
-            })) },
+        "description": "The caller's unexpired jobs that match the filters, newest first \
+            (by id: the order they were created in), without presigned URLs. Without \
+            `limit`, every one of them, in an array, as before; with it, a page \
+            (`JobPage`), whose `next_cursor` gives the next. A job created after the first \
+            page is never on a later one, and one that expires or is deleted meanwhile only \
+            leaves its page shorter: every job there throughout is listed once.",
+        "parameters": [
+            {
+                "name": "state", "in": "query", "required": false,
+                "style": "form", "explode": false,
+                "description": "Only jobs in one of these states, comma-separated (or the \
+                    parameter repeated).",
+                "schema": { "type": "array", "items": state },
+            },
+            query("created_after", "Only jobs created after this (unix seconds, \
+                exclusive).", json!({ "type": "integer", "minimum": 0 })),
+            query("created_before", "Only jobs created before this (unix seconds, \
+                exclusive).", json!({ "type": "integer", "minimum": 0 })),
+            {
+                "name": "label", "in": "query", "required": false,
+                "style": "form", "explode": true,
+                "description": "Only jobs with this label, `key:value`; repeated, jobs \
+                    with every one of them.",
+                "schema": { "type": "array", "items": {
+                    "type": "string", "pattern": "^[a-z0-9_.-]{1,63}:",
+                } },
+            },
+            query("limit", "A page of at most this many jobs, rather than every one.",
+                json!({ "type": "integer", "minimum": 1, "maximum": crate::listing::MAX_LIMIT })),
+            query("cursor", "The page after the last: the previous page's `next_cursor`, \
+                as it is (with `limit`, and the same filters). One the server didn't give is \
+                a `400` (`jobcell.query.cursor`).", json!({ "type": "string" })),
+        ],
+        "responses": with(errors(&["400", "401", "500", "502"]), json!({
+            "200": {
+                "description": "The jobs: an array without `limit`, a page with it.",
+                "content": json_body(json!({ "oneOf": [
+                    { "type": "array", "items": s.response::<JobView>() },
+                    s.response::<JobPage>(),
+                ] })),
+            },
         })),
     })
 }
@@ -408,7 +449,8 @@ pub fn document() -> Value {
                     above `JOB_TIMEOUT_SECS`, `labels` that aren't valid), or a query \
                     parameter that isn't valid. A refusal programs can tell apart has a \
                     `failure` with its code (`jobcell.submit.timeout_secs`, \
-                    `jobcell.submit.labels`, `jobcell.query.invalid`)."),
+                    `jobcell.submit.labels`, `jobcell.query.invalid`, \
+                    `jobcell.query.cursor`)."),
                 "401": error("No `Authorization: Bearer <key>`, or a key the server doesn't know."),
                 "404": error("No such job: never one, another tenant's or instance's, \
                     expired, cancelled or deleted."),

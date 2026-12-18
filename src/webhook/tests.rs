@@ -291,7 +291,7 @@ fn timestamps_are_rfc3339() {
     assert_eq!(rfc3339(1_614_265_330), "2021-02-25T15:02:10Z");
 }
 
-fn manifest(callback: Option<Callback>) -> Manifest {
+pub(crate) fn manifest(callback: Option<Callback>) -> Manifest {
     Manifest {
         id: JOB_A.into(),
         tenant: "tenant-a".into(),

@@ -31,7 +31,7 @@
             }
           }
         },
-        "description": "A body that isn't valid JSON or doesn't match the schema, or a submit the server refuses (an input or output URL it won't fetch from, duplicate names, webhooks off, a bad `Idempotency-Key`, a `timeout_secs` above `JOB_TIMEOUT_SECS`, `labels` that aren't valid), or a query parameter that isn't valid. A refusal programs can tell apart has a `failure` with its code (`jobcell.submit.timeout_secs`, `jobcell.submit.labels`, `jobcell.query.invalid`)."
+        "description": "A body that isn't valid JSON or doesn't match the schema, or a submit the server refuses (an input or output URL it won't fetch from, duplicate names, webhooks off, a bad `Idempotency-Key`, a `timeout_secs` above `JOB_TIMEOUT_SECS`, `labels` that aren't valid), or a query parameter that isn't valid. A refusal programs can tell apart has a `failure` with its code (`jobcell.submit.timeout_secs`, `jobcell.submit.labels`, `jobcell.query.invalid`, `jobcell.query.cursor`)."
       },
       "401": {
         "content": {
@@ -438,6 +438,30 @@
         ],
         "type": "object"
       },
+      "JobPage": {
+        "description": "A page of `GET /jobs?limit=…`: the caller's jobs, newest first.",
+        "properties": {
+          "jobs": {
+            "description": "At most `limit` jobs, without presigned URLs.",
+            "items": {
+              "$ref": "#/components/schemas/JobView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass it as `cursor` (with the same `limit` and filters) for the next page; `null` on the last one. Opaque: its form may change. A next page may be empty.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "jobs",
+          "next_cursor"
+        ],
+        "type": "object"
+      },
       "JobState": {
         "description": "A job's state. In the order a job moves through them, which is also the order its webhooks are sent in.",
         "enum": [
@@ -837,7 +861,7 @@
               }
             ],
             "default": null,
-            "description": "The caller's labels, kept with the job: shown in its view and in `GET /jobs`, and sent in its webhooks. Labels that aren't valid are a `400` (`jobcell.submit.labels`)."
+            "description": "The caller's labels, kept with the job: shown in its view and in `GET /jobs`, matched by `GET /jobs?label=key:value`, and sent in its webhooks. Labels that aren't valid are a `400` (`jobcell.submit.labels`)."
           },
           "outputs": {
             "default": [],
@@ -983,21 +1007,102 @@
     },
     "/jobs": {
       "get": {
-        "description": "The caller's unexpired jobs, newest first, without presigned URLs.",
+        "description": "The caller's unexpired jobs that match the filters, newest first (by id: the order they were created in), without presigned URLs. Without `limit`, every one of them, in an array, as before; with it, a page (`JobPage`), whose `next_cursor` gives the next. A job created after the first page is never on a later one, and one that expires or is deleted meanwhile only leaves its page shorter: every job there throughout is listed once.",
         "operationId": "listJobs",
+        "parameters": [
+          {
+            "description": "Only jobs in one of these states, comma-separated (or the parameter repeated).",
+            "explode": false,
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "items": {
+                "$ref": "#/components/schemas/JobState"
+              },
+              "type": "array"
+            },
+            "style": "form"
+          },
+          {
+            "description": "Only jobs created after this (unix seconds, exclusive).",
+            "in": "query",
+            "name": "created_after",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Only jobs created before this (unix seconds, exclusive).",
+            "in": "query",
+            "name": "created_before",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Only jobs with this label, `key:value`; repeated, jobs with every one of them.",
+            "explode": true,
+            "in": "query",
+            "name": "label",
+            "required": false,
+            "schema": {
+              "items": {
+                "pattern": "^[a-z0-9_.-]{1,63}:",
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "style": "form"
+          },
+          {
+            "description": "A page of at most this many jobs, rather than every one.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "maximum": 1000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The page after the last: the previous page's `next_cursor`, as it is (with `limit`, and the same filters). One the server didn't give is a `400` (`jobcell.query.cursor`).",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
               "application/json": {
                 "schema": {
-                  "items": {
-                    "$ref": "#/components/schemas/JobView"
-                  },
-                  "type": "array"
+                  "oneOf": [
+                    {
+                      "items": {
+                        "$ref": "#/components/schemas/JobView"
+                      },
+                      "type": "array"
+                    },
+                    {
+                      "$ref": "#/components/schemas/JobPage"
+                    }
+                  ]
                 }
               }
             },
-            "description": "The jobs."
+            "description": "The jobs: an array without `limit`, a page with it."
+          },
+          "400": {
+            "$ref": "#/components/responses/400"
           },
           "401": {
             "$ref": "#/components/responses/401"

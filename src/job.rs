@@ -411,6 +411,18 @@ pub struct JobView {
     pub callback_key_id: Option<String>,
 }
 
+/// A page of `GET /jobs?limit=…`: the caller's jobs, newest first.
+#[derive(Serialize, Debug)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct JobPage {
+    /// At most `limit` jobs, without presigned URLs.
+    pub jobs: Vec<JobView>,
+    /// Pass it as `cursor` (with the same `limit` and filters) for the next
+    /// page; `null` on the last one. Opaque: its form may change. A next
+    /// page may be empty.
+    pub next_cursor: Option<String>,
+}
+
 /// One webhook delivery: the notification that the job reached `event`.
 #[derive(Serialize, Debug)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -464,6 +476,37 @@ pub fn now() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    /// A view with every field empty (a queued job created at 0).
+    pub fn view() -> super::JobView {
+        super::JobView {
+            id: "test.00000000-0000-0000-0000-000000000000".into(),
+            state: super::JobState::Queued,
+            created_at: 0,
+            started_at: None,
+            finished_at: None,
+            expires_at: None,
+            queue_position: None,
+            timeout_secs: None,
+            labels: Default::default(),
+            progress: None,
+            progress_updated_at: None,
+            error: None,
+            failure: None,
+            files: vec![],
+            delivered: vec![],
+            aborts: vec![],
+            log_url: None,
+            urls_expire_at: None,
+            callback_secret: None,
+            callback_events: None,
+            deliveries: vec![],
+            callback_key_id: None,
+        }
+    }
 }
 
 /// What `GET /status` returns: enough for a client to pick the least busy

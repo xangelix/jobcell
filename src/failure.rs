@@ -218,6 +218,8 @@ pub enum Refusal {
     Query,
     /// A submit's `labels` aren't valid.
     Labels,
+    /// A `cursor` that isn't one the server gave.
+    Cursor,
 }
 
 /// `by` in every refusal: jobcell's.
@@ -225,13 +227,14 @@ static JOBCELL: By = By::Jobcell;
 
 impl Refusal {
     #[cfg(test)]
-    pub const ALL: [Refusal; 6] = [
+    pub const ALL: [Refusal; 7] = [
         Refusal::QueueFull,
         Refusal::TenantQueueFull,
         Refusal::WebhooksPending,
         Refusal::TimeoutSecs,
         Refusal::Labels,
         Refusal::Query,
+        Refusal::Cursor,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -242,6 +245,7 @@ impl Refusal {
             Refusal::TimeoutSecs => "jobcell.submit.timeout_secs",
             Refusal::Query => "jobcell.query.invalid",
             Refusal::Labels => "jobcell.submit.labels",
+            Refusal::Cursor => "jobcell.query.cursor",
         }
     }
 
@@ -250,7 +254,7 @@ impl Refusal {
         match self {
             Refusal::QueueFull | Refusal::WebhooksPending => 503,
             Refusal::TenantQueueFull => 429,
-            Refusal::TimeoutSecs | Refusal::Labels | Refusal::Query => 400,
+            Refusal::TimeoutSecs | Refusal::Labels | Refusal::Query | Refusal::Cursor => 400,
         }
     }
 
@@ -259,7 +263,7 @@ impl Refusal {
     pub fn retryable(self) -> bool {
         match self {
             Refusal::QueueFull | Refusal::TenantQueueFull | Refusal::WebhooksPending => true,
-            Refusal::TimeoutSecs | Refusal::Labels | Refusal::Query => false,
+            Refusal::TimeoutSecs | Refusal::Labels | Refusal::Query | Refusal::Cursor => false,
         }
     }
 
@@ -268,7 +272,7 @@ impl Refusal {
     pub fn retry_after(self) -> Option<&'static str> {
         match self {
             Refusal::QueueFull | Refusal::TenantQueueFull | Refusal::WebhooksPending => Some("60"),
-            Refusal::TimeoutSecs | Refusal::Labels | Refusal::Query => None,
+            Refusal::TimeoutSecs | Refusal::Labels | Refusal::Query | Refusal::Cursor => None,
         }
     }
 

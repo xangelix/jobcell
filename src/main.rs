@@ -6,6 +6,7 @@ mod http;
 mod isolation;
 mod job;
 mod labels;
+mod listing;
 mod multipart;
 #[cfg(test)]
 mod openapi;

@@ -857,6 +857,73 @@ async fn the_server_keeps_the_document() {
 
     api.expect(Call::new(M::GET, "/jobs"), 200).await;
 
+    // Filtered and paged: the webhook job, by its label and state, as a
+    // page of one with a cursor (older jobs may match), then the empty
+    // last page; and every refused parameter.
+    let filters = [
+        ("label", "run:contract-2".to_string()),
+        ("state", "failed,succeeded".to_string()),
+        ("created_after", "0".to_string()),
+        ("limit", "1".to_string()),
+    ];
+    let page = api
+        .expect(
+            Call {
+                query: &filters,
+                ..Call::new(M::GET, "/jobs")
+            },
+            200,
+        )
+        .await;
+    assert_eq!(
+        page.json["jobs"][0]["id"],
+        failed_id.as_str(),
+        "{}",
+        page.json
+    );
+    let cursor = page.json["next_cursor"]
+        .as_str()
+        .expect("a cursor")
+        .to_string();
+    let mut next = filters.to_vec();
+    next.push(("cursor", cursor));
+    let last = api
+        .expect(
+            Call {
+                query: &next,
+                ..Call::new(M::GET, "/jobs")
+            },
+            200,
+        )
+        .await;
+    assert_eq!(last.json, json!({"jobs": [], "next_cursor": null}));
+    for (name, value, code) in [
+        ("state", "done", "jobcell.query.invalid"),
+        ("limit", "0", "jobcell.query.invalid"),
+        ("created_before", "soon", "jobcell.query.invalid"),
+        ("label", "no-colon", "jobcell.query.invalid"),
+        ("cursor", "not-a-cursor", "jobcell.query.cursor"),
+    ] {
+        let mut query = vec![(name, value.to_string())];
+        if name == "cursor" {
+            query.push(("limit", "5".into()));
+        }
+        let bad = api
+            .expect(
+                Call {
+                    query: &query,
+                    ..Call::new(M::GET, "/jobs")
+                },
+                400,
+            )
+            .await;
+        assert_eq!(
+            bad.json["failure"]["code"], code,
+            "{name}={value}: {}",
+            bad.json
+        );
+    }
+
     // Missing jobs.
     let gone = format!("test.{}", uuid::Uuid::now_v7());
     for id in ["nonsense", gone.as_str()] {

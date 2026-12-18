@@ -449,3 +449,204 @@ async fn labels_are_kept_and_shown() {
     .await
     .unwrap();
 }
+
+// --------------------------------------------------------------- listing
+
+/// A finished job made at `ms` (unix milliseconds) in the bucket, as an
+/// earlier run of the server left it: its id's time is `ms`, its
+/// `created_at` that second.
+async fn finished_at(engine: &Engine, ms: u64, state: JobState, labels: &[(&str, &str)]) -> String {
+    let uuid = uuid::Uuid::new_v7(uuid::Timestamp::from_unix(
+        uuid::NoContext,
+        ms / 1000,
+        (ms % 1000) as u32 * 1_000_000,
+    ));
+    let mut m = crate::webhook::tests::manifest(None);
+    m.id = format!("test.{uuid}");
+    m.tenant = TENANT.into();
+    m.created_at = ms / 1000;
+    m.state = state;
+    m.finished_at = Some(ms / 1000 + 1);
+    m.expires_at = Some(now() + 3600);
+    m.labels = labels
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    engine.store.put_manifest(&m).await.unwrap();
+    m.id
+}
+
+async fn page(engine: &Engine, query: &str) -> (Vec<String>, Option<String>) {
+    let q = crate::listing::parse(query).unwrap();
+    match engine.list_jobs(TENANT, &q).await.unwrap() {
+        crate::listing::Listing::Page(p) => {
+            (p.jobs.into_iter().map(|v| v.id).collect(), p.next_cursor)
+        }
+        crate::listing::Listing::All(_) => panic!("{query}: not a page"),
+    }
+}
+
+async fn all(engine: &Engine, query: &str) -> Vec<String> {
+    let q = crate::listing::parse(query).unwrap();
+    match engine.list_jobs(TENANT, &q).await.unwrap() {
+        crate::listing::Listing::All(jobs) => jobs.into_iter().map(|v| v.id).collect(),
+        crate::listing::Listing::Page(_) => panic!("{query}: a page"),
+    }
+}
+
+/// Filters: by state (any of several), by `created_at` (exclusive bounds),
+/// and by labels (all of them); without `limit`, every match in one list,
+/// newest first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_listing_filters() {
+    let (s3, scratch) = (FakeS3::start(), TempDir::new());
+    let engine = start_with(config(&s3, &scratch, "true")).await;
+    let base = 1_790_000_000_000u64;
+    let a = finished_at(&engine, base, JobState::Succeeded, &[("env", "prod")]).await;
+    let b = finished_at(
+        &engine,
+        base + 10_000,
+        JobState::Failed,
+        &[("env", "prod"), ("team", "asr")],
+    )
+    .await;
+    let c = finished_at(
+        &engine,
+        base + 20_000,
+        JobState::Succeeded,
+        &[("env", "dev")],
+    )
+    .await;
+    let d = finished_at(&engine, base + 30_000, JobState::Failed, &[]).await;
+    let secs = base / 1000;
+    assert_eq!(
+        all(&engine, "").await,
+        [d.as_str(), c.as_str(), b.as_str(), a.as_str()]
+    );
+    assert_eq!(all(&engine, "state=failed").await, [d.as_str(), b.as_str()]);
+    assert_eq!(
+        all(&engine, "state=failed,succeeded").await,
+        [d.as_str(), c.as_str(), b.as_str(), a.as_str()]
+    );
+    assert_eq!(all(&engine, "state=running").await, Vec::<&str>::new());
+    assert_eq!(
+        all(&engine, &format!("created_after={}", secs + 10)).await,
+        [d.as_str(), c.as_str()]
+    );
+    assert_eq!(
+        all(&engine, &format!("created_before={}", secs + 10)).await,
+        [a.as_str()]
+    );
+    assert_eq!(
+        all(
+            &engine,
+            &format!("created_after={secs}&created_before={}", secs + 30)
+        )
+        .await,
+        [c.as_str(), b.as_str()]
+    );
+    assert_eq!(
+        all(&engine, "label=env:prod").await,
+        [b.as_str(), a.as_str()]
+    );
+    assert_eq!(
+        all(&engine, "label=env:prod&label=team:asr").await,
+        [b.as_str()]
+    );
+    assert_eq!(
+        all(&engine, "label=env:prod&state=succeeded").await,
+        [a.as_str()]
+    );
+    assert_eq!(all(&engine, "label=env:qa").await, Vec::<&str>::new());
+    // A job of another tenant is never listed.
+    let mut theirs = crate::webhook::tests::manifest(None);
+    theirs.id = format!("test.{}", uuid::Uuid::now_v7());
+    theirs.tenant = "tenant-b".into();
+    theirs.expires_at = Some(now() + 3600);
+    engine.store.put_manifest(&theirs).await.unwrap();
+    assert_eq!(all(&engine, "").await.len(), 4);
+}
+
+/// Pages: newest first, `limit` at a time, each starting just after the
+/// last one's cursor. Jobs made meanwhile (newer) never show up on a later
+/// page, and jobs that expire or are deleted meanwhile only leave theirs
+/// short: every job there throughout is listed exactly once, in order.
+/// Jobs made in the same second keep their order (by their ids' ms).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pages_are_stable_under_inserts_and_expiry() {
+    let (s3, scratch) = (FakeS3::start(), TempDir::new());
+    let engine = start_with(config(&s3, &scratch, "true")).await;
+    let base = 1_790_000_000_000u64;
+    // j[0] oldest .. j[7] newest; j[4..8] in one second.
+    let mut j = Vec::new();
+    for ms in [0, 2_000, 4_000, 6_000, 8_100, 8_200, 8_300, 8_400] {
+        j.push(finished_at(&engine, base + ms, JobState::Succeeded, &[]).await);
+    }
+    let (first, cursor) = page(&engine, "limit=3").await;
+    assert_eq!(first, [j[7].as_str(), j[6].as_str(), j[5].as_str()]);
+    let cursor = cursor.expect("more to come");
+    assert!(
+        !cursor.contains(&j[5][5..13]),
+        "the cursor is opaque: {cursor}"
+    );
+
+    // Meanwhile: two newer jobs, one expires, one is deleted.
+    let newer = [
+        finished_at(&engine, base + 9_000, JobState::Succeeded, &[]).await,
+        submit(&engine, TENANT, json!({})).await.id,
+    ];
+    let mut expired = engine
+        .store
+        .get_manifest(TENANT, &j[4])
+        .await
+        .unwrap()
+        .unwrap();
+    expired.expires_at = Some(now() - 1);
+    engine.store.put_manifest(&expired).await.unwrap();
+    assert!(matches!(
+        engine.cancel(TENANT, &j[2]).await,
+        Ok(CancelResult::Deleted)
+    ));
+
+    let (second, cursor) = page(&engine, &format!("limit=3&cursor={cursor}")).await;
+    assert_eq!(
+        second,
+        [j[3].as_str(), j[1].as_str(), j[0].as_str()],
+        "after the cursor, the expired and deleted left out"
+    );
+    assert_eq!(cursor, None, "the last page");
+    // The same pages again, from the start, list the new ones first.
+    let (again, cursor) = page(&engine, "limit=2").await;
+    assert_eq!(again, [newer[1].as_str(), newer[0].as_str()]);
+    let (rest, _) = page(&engine, &format!("limit=1000&cursor={}", cursor.unwrap())).await;
+    assert_eq!(
+        rest,
+        [
+            j[7].as_str(),
+            j[6].as_str(),
+            j[5].as_str(),
+            j[3].as_str(),
+            j[1].as_str(),
+            j[0].as_str()
+        ]
+    );
+    // A full page with nothing after it has no cursor; nothing matching,
+    // no cursor either.
+    let (exact, cursor) = page(&engine, "limit=8").await;
+    assert_eq!((exact.len(), cursor), (8, None));
+    let (none, cursor) = page(&engine, "limit=1&label=x:y").await;
+    assert_eq!((none.len(), cursor), (0, None));
+    // Filtered pages: a page full with jobs left that may match has a
+    // cursor, even if they turn out not to: the last page is then empty.
+    let after = format!("limit=1&created_after={}", base / 1000 + 8);
+    let (p1, c1) = page(&engine, &after).await;
+    assert_eq!(p1, [newer[1].as_str()]);
+    let (p2, c2) = page(&engine, &format!("{after}&cursor={}", c1.unwrap())).await;
+    assert_eq!(p2, [newer[0].as_str()]);
+    let (p3, c3) = page(&engine, &format!("{after}&cursor={}", c2.unwrap())).await;
+    assert_eq!(
+        (p3.len(), c3),
+        (0, None),
+        "j[4..8] were made at the bound's second: not after it"
+    );
+}

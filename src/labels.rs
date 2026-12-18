@@ -1,6 +1,7 @@
 //! A job's labels: the caller's own short `key: value` strings, given at
-//! submit, kept with the job, shown in its view and its listing, and sent
-//! in its webhooks. jobcell never reads them otherwise.
+//! submit, kept with the job, shown in its view and its listing, matched
+//! by `GET /jobs?label=key:value`, and sent in its webhooks. jobcell never
+//! reads them otherwise.
 
 use std::collections::BTreeMap;
 

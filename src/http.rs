@@ -211,8 +211,9 @@ pub(crate) struct SubmitBody {
     #[cfg_attr(test, schemars(range(min = 1)))]
     timeout_secs: Option<u64>,
     /// The caller's labels, kept with the job: shown in its view and in
-    /// `GET /jobs`, and sent in its webhooks. Labels that aren't valid are a
-    /// `400` (`jobcell.submit.labels`).
+    /// `GET /jobs`, matched by `GET /jobs?label=key:value`, and sent in its
+    /// webhooks. Labels that aren't valid are a `400`
+    /// (`jobcell.submit.labels`).
     // Any JSON here, so every way they can be wrong is that refusal.
     #[serde(default)]
     #[cfg_attr(test, schemars(with = "Option<crate::labels::LabelsSchema>"))]
@@ -465,9 +466,16 @@ async fn get_job(req: HttpRequest) -> HttpResponse {
 
 async fn list_jobs(req: HttpRequest) -> HttpResponse {
     let tenant = tri!(authenticate(&req));
+    let query = match crate::listing::parse(req.query_string()) {
+        Ok(q) => q,
+        Err((refusal, msg)) => return refused(refusal, &msg),
+    };
     let eng = engine().clone();
-    let jobs = tri!(on_engine(async move { eng.list(&tenant).await }).await);
-    HttpResponse::Ok().json(&jobs)
+    let listing = tri!(on_engine(async move { eng.list_jobs(&tenant, &query).await }).await);
+    match listing {
+        crate::listing::Listing::All(jobs) => HttpResponse::Ok().json(&jobs),
+        crate::listing::Listing::Page(page) => HttpResponse::Ok().json(&page),
+    }
 }
 
 async fn delete_job(req: HttpRequest) -> HttpResponse {
