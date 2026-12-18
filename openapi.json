@@ -31,7 +31,7 @@
             }
           }
         },
-        "description": "A body that isn't valid JSON or doesn't match the schema, or a submit the server refuses (an input or output URL it won't fetch from, duplicate names, webhooks off, a bad `Idempotency-Key`, a `timeout_secs` above `JOB_TIMEOUT_SECS`), or a query parameter that isn't valid. A refusal programs can tell apart has a `failure` with its code (`jobcell.submit.timeout_secs`, `jobcell.query.invalid`)."
+        "description": "A body that isn't valid JSON or doesn't match the schema, or a submit the server refuses (an input or output URL it won't fetch from, duplicate names, webhooks off, a bad `Idempotency-Key`, a `timeout_secs` above `JOB_TIMEOUT_SECS`, `labels` that aren't valid), or a query parameter that isn't valid. A refusal programs can tell apart has a `failure` with its code (`jobcell.submit.timeout_secs`, `jobcell.submit.labels`, `jobcell.query.invalid`)."
       },
       "401": {
         "content": {
@@ -544,6 +544,10 @@
             "description": "`{instance}.{uuid}`: the id says which instance owns the job.",
             "type": "string"
           },
+          "labels": {
+            "$ref": "#/components/schemas/Labels",
+            "description": "The labels it was submitted with, if any."
+          },
           "log_url": {
             "description": "A finished job's log (its stdout and stderr), presigned. Only in `GET /jobs/{id}`.",
             "type": [
@@ -624,6 +628,19 @@
           "finished_at",
           "expires_at"
         ],
+        "type": "object"
+      },
+      "Labels": {
+        "additionalProperties": {
+          "maxLength": 128,
+          "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*$",
+          "type": "string"
+        },
+        "description": "The caller's labels: at most 16 keys of 1 to 63 of `[a-z0-9_.-]`, each to a string of at most 128 characters, none of them a control character. jobcell keeps them with the job and never reads them otherwise.",
+        "maxProperties": 16,
+        "propertyNames": {
+          "pattern": "^[a-z0-9_.-]{1,63}$"
+        },
         "type": "object"
       },
       "MultipartOutput": {
@@ -810,6 +827,18 @@
             },
             "type": "array"
           },
+          "labels": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Labels"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "The caller's labels, kept with the job: shown in its view and in `GET /jobs`, and sent in its webhooks. Labels that aren't valid are a `400` (`jobcell.submit.labels`)."
+          },
           "outputs": {
             "default": [],
             "description": "Results to upload to these URLs instead of the server's bucket.",
@@ -888,6 +917,10 @@
           "id": {
             "description": "The job's id.",
             "type": "string"
+          },
+          "labels": {
+            "$ref": "#/components/schemas/Labels",
+            "description": "The labels the job was submitted with, if any."
           },
           "state": {
             "$ref": "#/components/schemas/JobState"
@@ -1015,6 +1048,18 @@
                     "params": {
                       "lang": "en"
                     }
+                  }
+                },
+                "labels": {
+                  "value": {
+                    "labels": {
+                      "customer": "acme-7",
+                      "pipeline.stage": "asr"
+                    },
+                    "params": {
+                      "lang": "en"
+                    },
+                    "timeout_secs": 3600
                   }
                 },
                 "multipart": {

@@ -755,6 +755,7 @@ async fn the_server_keeps_the_document() {
                     } }],
                     "callback_url": world.receiver.url("/hook"),
                     "callback_events": ["queued", "running", "failed"],
+                    "labels": { "run": "contract-2", "stage.name": "fail" },
                 }))
             },
             202,
@@ -772,6 +773,21 @@ async fn the_server_keeps_the_document() {
         .await;
     assert_eq!(failed["failure"]["code"], "input.invalid");
     assert_eq!(failed["aborts"][0]["abort"], "not_begun");
+    let labels = json!({ "run": "contract-2", "stage.name": "fail" });
+    assert_eq!(failed["labels"], labels);
+
+    // Labels that aren't valid: the refusal names the key.
+    let bad = api
+        .expect(
+            Call::new(M::POST, "/jobs").json(json!({ "labels": { "Not Valid": "x" } })),
+            400,
+        )
+        .await;
+    assert_eq!(bad.json["failure"]["code"], "jobcell.submit.labels");
+    assert_eq!(
+        bad.json["error"],
+        "label key \"Not Valid\" is not 1 to 63 of a-z, 0-9, _, . and -"
+    );
 
     // A running job's progress; then cancelled.
     let a = api
@@ -927,6 +943,10 @@ async fn the_server_keeps_the_document() {
         .parameters(&["webhooks", "jobStateChanged", "post"], "header");
     for d in &deliveries {
         let body: Value = serde_json::from_slice(&d.body).expect("a JSON delivery");
+        assert_eq!(
+            body["data"]["labels"], labels,
+            "a webhook has the job's labels"
+        );
         if let Err(e) = api.spec.validate_at(
             &[
                 "webhooks",

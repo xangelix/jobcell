@@ -241,6 +241,14 @@ pub struct Manifest {
     /// The job's own timeout (`timeout_secs` on submit), if it gave one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
+    /// The caller's labels, checked at submit. Read leniently
+    /// (`labels::lenient`): they never fail the manifest.
+    #[serde(
+        default,
+        skip_serializing_if = "std::collections::BTreeMap::is_empty",
+        deserialize_with = "crate::labels::lenient"
+    )]
+    pub labels: crate::labels::Labels,
 }
 
 /// A job's webhook: where to POST, on which states, and how each delivery is
@@ -345,6 +353,10 @@ pub struct JobView {
     /// without one has `JOB_TIMEOUT_SECS`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
+    /// The labels it was submitted with, if any.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[cfg_attr(test, schemars(with = "crate::labels::LabelsSchema"))]
+    pub labels: crate::labels::Labels,
     /// While running: what the job last wrote to `$JOB_PROGRESS`, read
     /// once a second. An object's typed fields are checked (`Progress`:
     /// one that isn't valid is left out), and with `done` and `total` the

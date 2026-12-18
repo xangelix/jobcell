@@ -210,6 +210,13 @@ pub(crate) struct SubmitBody {
     #[serde(default)]
     #[cfg_attr(test, schemars(range(min = 1)))]
     timeout_secs: Option<u64>,
+    /// The caller's labels, kept with the job: shown in its view and in
+    /// `GET /jobs`, and sent in its webhooks. Labels that aren't valid are a
+    /// `400` (`jobcell.submit.labels`).
+    // Any JSON here, so every way they can be wrong is that refusal.
+    #[serde(default)]
+    #[cfg_attr(test, schemars(with = "Option<crate::labels::LabelsSchema>"))]
+    labels: Option<serde_json::Value>,
 }
 
 impl From<SubmitBody> for Submission {
@@ -221,6 +228,7 @@ impl From<SubmitBody> for Submission {
             callback_url: b.callback_url,
             callback_events: b.callback_events,
             timeout_secs: b.timeout_secs,
+            labels: b.labels,
         }
     }
 }
@@ -248,12 +256,16 @@ pub(crate) fn body_limit(cfg: &crate::config::Config) -> usize {
     const URL: usize = MAX_URL_BYTES + 32;
     const ENTRY: usize = MAX_NAME_BYTES + 64;
     const MULTIPART: usize = 128;
+    // A label, every character of its key and value escaped (`\u0061`),
+    // with its quotes, colon and comma.
+    const LABEL: usize = 6 * (crate::labels::MAX_KEY + crate::labels::MAX_VALUE) + 8;
     cfg.max_params_bytes
         + 4096
         + cfg.max_inputs * (ENTRY + URL)
         + cfg.max_inputs * (ENTRY + MULTIPART + 2 * URL)
         + cfg.max_output_parts * URL
         + crate::webhook::MAX_URL_BYTES
+        + crate::labels::MAX_LABELS * LABEL
         + 512
 }
 
@@ -725,6 +737,11 @@ mod tests {
             "callback_url": url(0)[..2048].to_string(),
             "callback_events": ["queued", "running", "uploading", "succeeded", "failed", "cancelled"],
             "timeout_secs": u64::MAX,
+            // Every label as long as it may be, each character of its value
+            // as long as JSON writes one (`\u0001`: refused, but no longer).
+            "labels": (0..crate::labels::MAX_LABELS)
+                .map(|i| (format!("{i:0>63}"), "\u{1}".repeat(crate::labels::MAX_VALUE).into()))
+                .collect::<serde_json::Map<String, serde_json::Value>>(),
         });
         let body = serde_json::to_vec(&body).unwrap();
         let limit = body_limit(&cfg);

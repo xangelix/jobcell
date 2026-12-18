@@ -313,6 +313,7 @@ fn manifest(callback: Option<Callback>) -> Manifest {
         callback,
         aborts: vec![],
         timeout_secs: None,
+        labels: Default::default(),
     }
 }
 

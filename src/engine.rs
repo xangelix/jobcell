@@ -219,6 +219,8 @@ pub struct Submission {
     pub callback_events: Option<Vec<JobState>>,
     /// The job's own timeout, at most `JOB_TIMEOUT_SECS`.
     pub timeout_secs: Option<u64>,
+    /// The caller's labels, as given (`labels::parse` checks them).
+    pub labels: Option<serde_json::Value>,
 }
 
 /// A submit that passed its checks: what its job is made of.
@@ -228,6 +230,7 @@ struct Accepted {
     outputs: Vec<Output>,
     callback: Option<Callback>,
     timeout_secs: Option<u64>,
+    labels: crate::labels::Labels,
 }
 
 /// What the deliverer does next.
@@ -548,7 +551,10 @@ impl Engine {
             callback_url,
             callback_events,
             timeout_secs,
+            labels,
         } = sub;
+        let labels =
+            crate::labels::parse(labels).map_err(|e| EngineError::Refused(Refusal::Labels, e))?;
         let callback = self.callback(callback_url, callback_events)?;
         if let Some(secs) = timeout_secs {
             let cap = self.cfg.job_timeout.as_secs();
@@ -618,6 +624,7 @@ impl Engine {
             outputs,
             callback,
             timeout_secs,
+            labels,
         };
         let Some(key) = idempotency_key else {
             let view = self.create(tenant, job, None).await?;
@@ -646,6 +653,9 @@ impl Engine {
             }
             if let Some(secs) = job.timeout_secs {
                 canonical["timeout_secs"] = secs.into();
+            }
+            if !job.labels.is_empty() {
+                canonical["labels"] = serde_json::json!(job.labels);
             }
             sha256_hex(&serde_json::to_vec(&canonical).expect("json serializes"))
         };
@@ -750,6 +760,7 @@ impl Engine {
             outputs,
             callback,
             timeout_secs,
+            labels,
         } = job;
         let reserved = self.room_in_the_queue(tenant)?;
         if callback.is_some() && !self.room_for_a_webhook(tenant) {
@@ -780,6 +791,7 @@ impl Engine {
             callback,
             aborts: vec![],
             timeout_secs,
+            labels,
         };
         let created_at = m.created_at;
         webhook::note(&mut m, JobState::Queued, created_at);
@@ -1105,6 +1117,7 @@ impl Engine {
             progress: None,
             progress_updated_at: None,
             timeout_secs: m.timeout_secs,
+            labels: m.labels.clone(),
             error: m.error.clone(),
             failure: m.failure.clone(),
             files: vec![],

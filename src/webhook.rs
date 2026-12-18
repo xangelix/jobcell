@@ -446,6 +446,11 @@ struct EnvelopeData<'a> {
     created_at: u64,
     /// When the job reached the state (unix seconds).
     updated_at: u64,
+    /// The labels the job was submitted with, if any.
+    // Absent without, so those bodies are as they were.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[cfg_attr(test, schemars(with = "crate::labels::LabelsSchema"))]
+    labels: &'a crate::labels::Labels,
 }
 
 /// A delivery's body: a thin envelope in Standard Webhooks' recommended
@@ -473,6 +478,7 @@ pub fn payload(m: &Manifest, d: &Delivery) -> Vec<u8> {
             failure,
             created_at: m.created_at,
             updated_at: d.at,
+            labels: &m.labels,
         },
     };
     serde_json::to_vec(&envelope).expect("the payload serializes")

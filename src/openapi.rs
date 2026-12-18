@@ -192,6 +192,11 @@ fn submit(s: &mut Schemas) -> Value {
                         "callback_url": "https://hooks.example.com/jobcell",
                         "callback_events": ["running", "succeeded", "failed"],
                     } },
+                    "labels": { "value": {
+                        "params": { "lang": "en" },
+                        "labels": { "customer": "acme-7", "pipeline.stage": "asr" },
+                        "timeout_secs": 3600,
+                    } },
                 },
             } },
         },
@@ -400,9 +405,10 @@ pub fn document() -> Value {
                 "400": error("A body that isn't valid JSON or doesn't match the schema, or a \
                     submit the server refuses (an input or output URL it won't fetch from, \
                     duplicate names, webhooks off, a bad `Idempotency-Key`, a `timeout_secs` \
-                    above `JOB_TIMEOUT_SECS`), or a query parameter that isn't valid. A \
-                    refusal programs can tell apart has a `failure` with its code \
-                    (`jobcell.submit.timeout_secs`, `jobcell.query.invalid`)."),
+                    above `JOB_TIMEOUT_SECS`, `labels` that aren't valid), or a query \
+                    parameter that isn't valid. A refusal programs can tell apart has a \
+                    `failure` with its code (`jobcell.submit.timeout_secs`, \
+                    `jobcell.submit.labels`, `jobcell.query.invalid`)."),
                 "401": error("No `Authorization: Bearer <key>`, or a key the server doesn't know."),
                 "404": error("No such job: never one, another tenant's or instance's, \
                     expired, cancelled or deleted."),

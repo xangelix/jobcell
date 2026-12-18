@@ -376,3 +376,76 @@ async fn a_long_poll_wakes_on_progress_only_when_asked() {
     assert!(started.elapsed() < Duration::from_secs(2));
     assert!(matches!(gone, Err(EngineError::NotFound)), "{gone:?}");
 }
+
+// ---------------------------------------------------------------- labels
+
+/// A job's labels: checked at submit (a refusal of its own), kept, shown
+/// in the job and its listing, and part of what an idempotent replay
+/// must match.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn labels_are_kept_and_shown() {
+    let (s3, scratch) = (FakeS3::start(), TempDir::new());
+    let engine = start_with(config(&s3, &scratch, "true")).await;
+    let with = |labels: serde_json::Value| Submission {
+        labels: Some(labels),
+        ..Submission::default()
+    };
+    let job = engine
+        .submit(TENANT, with(json!({"env": "prod", "team": "asr"})), None)
+        .await
+        .unwrap()
+        .view;
+    let want: crate::labels::Labels =
+        [("env".into(), "prod".into()), ("team".into(), "asr".into())].into();
+    assert_eq!(job.labels, want);
+    let done = until(&engine, TENANT, &job.id, 20, |v| v.state.is_terminal())
+        .await
+        .unwrap();
+    assert_eq!(done.labels, want, "kept to the end");
+    let listed = engine.list(TENANT).await.unwrap();
+    assert_eq!(listed.iter().find(|v| v.id == job.id).unwrap().labels, want);
+    // The manifest has them; a job without has none, and no `labels` key.
+    let stored = engine
+        .store
+        .get_manifest(TENANT, &job.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.labels, want);
+    let plain = submit(&engine, TENANT, json!({})).await;
+    assert!(plain.labels.is_empty());
+    assert!(
+        serde_json::to_value(&plain)
+            .unwrap()
+            .get("labels")
+            .is_none()
+    );
+
+    match engine.submit(TENANT, with(json!({"Env": "x"})), None).await {
+        Err(EngineError::Refused(Refusal::Labels, msg)) => {
+            assert!(msg.starts_with("label key \"Env\""), "{msg}");
+        }
+        other => panic!("{:?}", other.map(|s| s.view)),
+    }
+    let key = || Some("labels-key".to_string());
+    let first = engine
+        .submit(TENANT, with(json!({"a": "1"})), key())
+        .await
+        .unwrap();
+    assert!(
+        engine
+            .submit(TENANT, with(json!({"a": "1"})), key())
+            .await
+            .unwrap()
+            .replayed
+    );
+    assert!(matches!(
+        engine.submit(TENANT, with(json!({"a": "2"})), key()).await,
+        Err(EngineError::Conflict(_))
+    ));
+    until(&engine, TENANT, &first.view.id, 20, |v| {
+        v.state.is_terminal()
+    })
+    .await
+    .unwrap();
+}
