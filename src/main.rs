@@ -16,6 +16,7 @@ mod safefs;
 mod store;
 #[cfg(test)]
 mod testutil;
+mod trace;
 mod webhook;
 mod worker;
 

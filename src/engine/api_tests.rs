@@ -650,3 +650,77 @@ async fn pages_are_stable_under_inserts_and_expiry() {
         "j[4..8] were made at the bound's second: not after it"
     );
 }
+
+// ----------------------------------------------------------- trace context
+
+const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+
+/// A job's trace context reaches its command (`TRACEPARENT`, `TRACESTATE`)
+/// and its manifest, and names its log lines; a job without one gets
+/// neither variable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_s_trace_context_reaches_its_command_and_logs() {
+    let (s3, bin, scratch) = (FakeS3::start(), TempDir::new(), TempDir::new());
+    let cmd = script(
+        &bin,
+        "traced",
+        "#!/bin/sh\nprintf 'tp=%s ts=%s set=%s' \"$TRACEPARENT\" \"$TRACESTATE\" \
+         \"${TRACEPARENT+yes}\" > \"$JOB_ERROR_FILE\"\nexit 1\n",
+    );
+    let engine = start_with(config(&s3, &scratch, &cmd)).await;
+    testutil::logs();
+    let traced = Submission {
+        trace: crate::trace::from_headers(&[TRACEPARENT], &["congo=t61rcWkgMzE"]),
+        ..Submission::default()
+    };
+    let job = engine.submit(TENANT, traced, None).await.unwrap().view;
+    let failed = until(&engine, TENANT, &job.id, 20, |v| v.state.is_terminal())
+        .await
+        .unwrap();
+    assert_eq!(
+        failed.error.as_deref(),
+        Some(
+            format!(
+                "tp={TRACEPARENT} ts=congo=t61rcWkgMzE set=yes (job exited with exit status: 1)"
+            )
+            .as_str()
+        )
+    );
+    let stored = engine
+        .store
+        .get_manifest(TENANT, &job.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.trace.unwrap().tracestate.as_deref(),
+        Some("congo=t61rcWkgMzE")
+    );
+    let logs = testutil::logs();
+    let lines: Vec<&str> = logs.lines().filter(|l| l.contains(&job.id)).collect();
+    assert!(
+        lines.iter().any(
+            |l| l.contains("trace_id=4bf92f3577b34da6a3ce929d0e0e4736") && l.contains("Failed")
+        ),
+        "the job's log lines name its trace: {lines:#?}"
+    );
+
+    let plain = submit(&engine, TENANT, json!({})).await;
+    let failed = until(&engine, TENANT, &plain.id, 20, |v| v.state.is_terminal())
+        .await
+        .unwrap();
+    assert_eq!(
+        failed.error.as_deref(),
+        Some("tp= ts= set= (job exited with exit status: 1)")
+    );
+    assert!(
+        engine
+            .store
+            .get_manifest(TENANT, &plain.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .trace
+            .is_none()
+    );
+}

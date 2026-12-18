@@ -221,6 +221,8 @@ pub struct Submission {
     pub timeout_secs: Option<u64>,
     /// The caller's labels, as given (`labels::parse` checks them).
     pub labels: Option<serde_json::Value>,
+    /// The submit's W3C trace context, if a valid one (`trace.rs`).
+    pub trace: Option<crate::trace::TraceContext>,
 }
 
 /// A submit that passed its checks: what its job is made of.
@@ -231,6 +233,7 @@ struct Accepted {
     callback: Option<Callback>,
     timeout_secs: Option<u64>,
     labels: crate::labels::Labels,
+    trace: Option<crate::trace::TraceContext>,
 }
 
 /// What the deliverer does next.
@@ -552,6 +555,7 @@ impl Engine {
             callback_events,
             timeout_secs,
             labels,
+            trace,
         } = sub;
         let labels =
             crate::labels::parse(labels).map_err(|e| EngineError::Refused(Refusal::Labels, e))?;
@@ -625,6 +629,7 @@ impl Engine {
             callback,
             timeout_secs,
             labels,
+            trace,
         };
         let Some(key) = idempotency_key else {
             let view = self.create(tenant, job, None).await?;
@@ -761,6 +766,7 @@ impl Engine {
             callback,
             timeout_secs,
             labels,
+            trace,
         } = job;
         let reserved = self.room_in_the_queue(tenant)?;
         if callback.is_some() && !self.room_for_a_webhook(tenant) {
@@ -796,6 +802,7 @@ impl Engine {
             aborts: vec![],
             timeout_secs,
             labels,
+            trace,
         };
         let created_at = m.created_at;
         webhook::note(&mut m, JobState::Queued, created_at);
@@ -1281,6 +1288,7 @@ impl Engine {
         let id = m.id.clone();
         let m_tenant = m.tenant.clone();
         let with_callback = m.callback.is_some();
+        let trace_id = m.trace.as_ref().map(|t| t.trace_id().to_string());
         let cell = JobCell::new(m);
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let active = Active {
@@ -1295,8 +1303,10 @@ impl Engine {
         if with_callback {
             self.spawn_deliverer(cell);
         }
-        // Everything a job logs carries its id and tenant.
-        let span = tracing::info_span!("job", id = %id, tenant = %m_tenant);
+        // Everything a job logs carries its id and tenant, and its trace id
+        // if it has a trace context.
+        let trace_id = trace_id.as_deref().map(tracing::field::display);
+        let span = tracing::info_span!("job", id = %id, tenant = %m_tenant, trace_id);
         tokio::spawn(self.clone().run(id, cancel_rx).instrument(span));
     }
 
@@ -1564,12 +1574,22 @@ impl Engine {
                 .env("JOB_PROGRESS", &p.progress)
                 .env("JOB_ERROR_FILE", &p.error_file)
                 .env("JOB_FAILURE", &p.failure)
+                // The job's own trace context, or none: never one the
+                // server's environment has.
+                .env_remove("TRACEPARENT")
+                .env_remove("TRACESTATE")
                 .stdin(Stdio::null())
                 .stdout(log.try_clone()?)
                 .stderr(log)
                 // Own process group so we can kill the whole tree on cancel/timeout.
                 .process_group(0)
                 .kill_on_drop(true);
+            if let Some(t) = &m.trace {
+                cmd.env("TRACEPARENT", &t.traceparent);
+                if let Some(state) = &t.tracestate {
+                    cmd.env("TRACESTATE", state);
+                }
+            }
             isolation::scrub_env(&mut cmd);
             if let Some(user) = self.cfg.job_user {
                 user.apply(&mut cmd);
@@ -1653,6 +1673,8 @@ impl Engine {
             output_dir: &p.output_dir,
             progress: &p.progress,
             error_file: &p.error_file,
+            traceparent: m.trace.as_ref().map(|t| t.traceparent.as_str()),
+            tracestate: m.trace.as_ref().and_then(|t| t.tracestate.as_deref()),
         };
         let sent = match p.log.try_clone() {
             Ok(log) => worker
@@ -2059,7 +2081,11 @@ impl Engine {
         pending.sort_by_key(|m| m.created_at);
         for mut m in pending {
             if m.attempts >= self.cfg.max_attempts {
-                tracing::warn!(job = %m.id, "giving up after {} interrupted attempts", m.attempts);
+                let trace_id = m
+                    .trace
+                    .as_ref()
+                    .map(|t| tracing::field::display(t.trace_id()));
+                tracing::warn!(job = %m.id, trace_id, "giving up after {} interrupted attempts", m.attempts);
                 let t = now();
                 let cause = Code::Interrupted.because(format!(
                     "interrupted {} times by server restarts",
@@ -2092,7 +2118,11 @@ impl Engine {
                 }
                 continue;
             }
-            tracing::info!(job = %m.id, "re-queueing after restart (attempt {})", m.attempts + 1);
+            let trace_id = m
+                .trace
+                .as_ref()
+                .map(|t| tracing::field::display(t.trace_id()));
+            tracing::info!(job = %m.id, trace_id, "re-queueing after restart (attempt {})", m.attempts + 1);
             set_state(&mut m, JobState::Queued, now());
             m.started_at = None;
             self.store.put_manifest(&m).await?;
@@ -2159,7 +2189,14 @@ impl Engine {
             .lock()
             .unwrap()
             .insert(id.clone(), cell.clone());
-        let span = tracing::info_span!("webhook", job = %id, tenant = %cell.tenant);
+        let trace_id = cell
+            .manifest
+            .borrow()
+            .trace
+            .as_ref()
+            .map(|t| t.trace_id().to_string());
+        let trace_id = trace_id.as_deref().map(tracing::field::display);
+        let span = tracing::info_span!("webhook", job = %id, tenant = %cell.tenant, trace_id);
         tokio::spawn(self.clone().deliver(id, cell).instrument(span));
     }
 
@@ -2253,7 +2290,12 @@ impl Engine {
                     };
                     let msg_id = webhook::delivery_id(&m.id, d.event);
                     let body = webhook::payload(&m, &d);
-                    webhook::post(client, url, &msg_id, &secrets, body, self.clock.now()).await
+                    let signed = webhook::Signed {
+                        msg_id: &msg_id,
+                        secrets: &secrets,
+                        timestamp: self.clock.now(),
+                    };
+                    webhook::post(client, url, signed, body, m.trace.as_ref()).await
                 }
             }
         };

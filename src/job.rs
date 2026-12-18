@@ -249,6 +249,14 @@ pub struct Manifest {
         deserialize_with = "crate::labels::lenient"
     )]
     pub labels: crate::labels::Labels,
+    /// The W3C trace context the submit came with, if a valid one. Read
+    /// leniently (`trace::lenient`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::trace::lenient"
+    )]
+    pub trace: Option<crate::trace::TraceContext>,
 }
 
 /// A job's webhook: where to POST, on which states, and how each delivery is

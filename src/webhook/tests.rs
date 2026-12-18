@@ -314,6 +314,7 @@ pub(crate) fn manifest(callback: Option<Callback>) -> Manifest {
         aborts: vec![],
         timeout_secs: None,
         labels: Default::default(),
+        trace: None,
     }
 }
 

@@ -18,6 +18,8 @@ use crate::testutil::{self, API_KEY, FakeS3, Receiver, TempDir};
 /// A second tenant's key: the per-tenant queue cap is one, and the queue
 /// is filled by two tenants.
 const OTHER_KEY: &str = "contract-other-key-0123456789";
+/// The W3C recommendation's example `traceparent`.
+const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
 
 /// Where the document is, for the validator (never fetched).
 const BASE: &str = "https://jobcell.invalid/openapi.json";
@@ -148,8 +150,18 @@ impl Spec {
         all
     }
 
+    /// The names of the parameters `location` an operation declares as
+    /// required.
+    fn required_parameters(&self, op: &[&str], location: &str) -> Vec<String> {
+        self.parameters_where(op, location, true)
+    }
+
     /// The names of the parameters `location` an operation declares.
     fn parameters(&self, op: &[&str], location: &str) -> Vec<String> {
+        self.parameters_where(op, location, false)
+    }
+
+    fn parameters_where(&self, op: &[&str], location: &str, required: bool) -> Vec<String> {
         let mut path: Vec<&str> = op.to_vec();
         path.push("parameters");
         let count = self
@@ -162,7 +174,8 @@ impl Spec {
                 let mut p = path.clone();
                 p.push(&i);
                 let param = self.value(&self.locate(&p));
-                (param["in"] == location).then(|| param["name"].as_str().unwrap().to_lowercase())
+                (param["in"] == location && (!required || param["required"] == true))
+                    .then(|| param["name"].as_str().unwrap().to_lowercase())
             })
             .collect()
     }
@@ -704,6 +717,19 @@ async fn the_server_keeps_the_document() {
         };
         api.expect(c, 400).await;
     }
+    // A trace context that isn't valid is ignored, never refused.
+    let bad_trace = [("traceparent", "00-not-a-trace-01".to_string())];
+    let a = api
+        .expect(
+            Call {
+                headers: &bad_trace,
+                ..Call::new(M::POST, "/jobs").json(json!({ "params": {"n": 3} }))
+            },
+            202,
+        )
+        .await;
+    api.until(&job_id(&a), |j| j["state"] == "succeeded").await;
+
     // A timeout of its own: above `JOB_TIMEOUT_SECS` (60 s here), a refusal
     // with its code; within it, shown in the job.
     let refused = api
@@ -741,10 +767,18 @@ async fn the_server_keeps_the_document() {
             world.s3.endpoint()
         )
     };
+    let trace = [
+        ("Idempotency-Key", "contract-2".to_string()),
+        ("traceparent", TRACEPARENT.to_string()),
+        (
+            "tracestate",
+            "congo=t61rcWkgMzE,rojo=00f067aa0ba902b7".to_string(),
+        ),
+    ];
     let a = api
         .expect(
             Call {
-                headers: &[("Idempotency-Key", "contract-2".to_string())],
+                headers: &trace,
                 ..Call::new(M::POST, "/jobs").json(json!({
                     "params": { "mode": "fail" },
                     "outputs": [{ "name": "big.bin", "multipart": {
@@ -1002,12 +1036,19 @@ async fn the_server_keeps_the_document() {
         .await;
     world.broken.store(false, Ordering::SeqCst);
 
-    // The webhooks the failed job sent.
+    // The webhooks the failed job sent, with its trace context.
     let deliveries = world.receiver.requests();
     assert_eq!(deliveries.len(), 3);
     let declared: Vec<String> = api
         .spec
-        .parameters(&["webhooks", "jobStateChanged", "post"], "header");
+        .required_parameters(&["webhooks", "jobStateChanged", "post"], "header");
+    for d in &deliveries {
+        assert_eq!(d.header("traceparent"), Some(TRACEPARENT));
+        assert_eq!(
+            d.header("tracestate"),
+            Some("congo=t61rcWkgMzE,rojo=00f067aa0ba902b7")
+        );
+    }
     for d in &deliveries {
         let body: Value = serde_json::from_slice(&d.body).expect("a JSON delivery");
         assert_eq!(

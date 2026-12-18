@@ -230,6 +230,8 @@ impl From<SubmitBody> for Submission {
             callback_events: b.callback_events,
             timeout_secs: b.timeout_secs,
             labels: b.labels,
+            // From the request's headers (`trace_context`).
+            trace: None,
         }
     }
 }
@@ -434,9 +436,10 @@ async fn submit(req: HttpRequest, payload: web::types::Payload) -> HttpResponse 
         Some(Ok(k)) => Some(k.trim().to_string()),
         Some(Err(_)) => return err(StatusCode::BAD_REQUEST, "Idempotency-Key must be ASCII"),
     };
+    let mut sub: Submission = parsed.into();
+    sub.trace = trace_context(&req);
     let eng = engine().clone();
-    let submitted =
-        tri!(on_engine(async move { eng.submit(&tenant, parsed.into(), key).await }).await);
+    let submitted = tri!(on_engine(async move { eng.submit(&tenant, sub, key).await }).await);
     if submitted.replayed {
         let mut r = HttpResponse::Ok().json(&submitted.view);
         r.headers_mut().insert(
@@ -447,6 +450,19 @@ async fn submit(req: HttpRequest, payload: web::types::Payload) -> HttpResponse 
     } else {
         HttpResponse::builder(StatusCode::ACCEPTED).json(&submitted.view)
     }
+}
+
+/// The request's W3C trace context (`traceparent`, `tracestate`), if a
+/// valid one: see `trace::from_headers`. A header line that isn't text
+/// makes its header invalid (as a NUL, which neither may hold).
+fn trace_context(req: &HttpRequest) -> Option<crate::trace::TraceContext> {
+    let lines = |name: &str| -> Vec<&str> {
+        req.headers()
+            .get_all(name)
+            .map(|v| v.to_str().unwrap_or("\0"))
+            .collect()
+    };
+    crate::trace::from_headers(&lines("traceparent"), &lines("tracestate"))
 }
 
 async fn status(req: HttpRequest) -> HttpResponse {

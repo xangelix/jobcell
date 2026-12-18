@@ -159,17 +159,41 @@ fn submit(s: &mut Schemas) -> Value {
             authenticated, must arrive within 60 s, and is at most a limit reckoned from \
             `MAX_PARAMS_BYTES`, `MAX_INPUTS` and `MAX_OUTPUT_PARTS` (about 8.7 MB with \
             the defaults).",
-        "parameters": [{
-            "name": "Idempotency-Key",
-            "in": "header",
-            "required": false,
-            "description": "Makes retries safe: while a job submitted with the same key is \
-                queued, running or succeeded (and not expired), that job is returned \
-                (`200`) instead of starting another. Reusing a key for a different request \
-                (other `params`, input or output names, or `callback_events`) is a `409`. \
-                Keys are per tenant and per instance.",
-            "schema": { "type": "string", "minLength": 1, "maxLength": 255 },
-        }],
+        "parameters": [
+            {
+                "name": "Idempotency-Key",
+                "in": "header",
+                "required": false,
+                "description": "Makes retries safe: while a job submitted with the same key \
+                    is queued, running or succeeded (and not expired), that job is returned \
+                    (`200`) instead of starting another. Reusing a key for a different \
+                    request (other `params`, input or output names, `callback_events`, \
+                    `timeout_secs` or `labels`) is a `409`. Keys are per tenant and per \
+                    instance.",
+                "schema": { "type": "string", "minLength": 1, "maxLength": 255 },
+            },
+            {
+                "name": "traceparent",
+                "in": "header",
+                "required": false,
+                "description": "A W3C Trace Context `traceparent`, kept with the job: its \
+                    command gets it as `TRACEPARENT` (a worker, in its request), its webhooks \
+                    send it, and the server's log lines for the job name its trace id. One \
+                    that isn't valid is ignored, as the recommendation says (the job has no \
+                    trace context), never refused.",
+                "schema": { "type": "string", "pattern": TRACEPARENT_PATTERN },
+            },
+            {
+                "name": "tracestate",
+                "in": "header",
+                "required": false,
+                "description": "The W3C Trace Context `tracestate` that goes with \
+                    `traceparent` (at most 512 characters, 32 members): the command's \
+                    `TRACESTATE`, and sent with the webhooks. Ignored without a valid \
+                    `traceparent`, or if it isn't valid itself.",
+                "schema": { "type": "string", "maxLength": crate::trace::MAX_TRACESTATE },
+            },
+        ],
         "requestBody": {
             "required": false,
             "content": { "application/json": {
@@ -353,9 +377,17 @@ fn openapi_json() -> Value {
     })
 }
 
+/// A `traceparent`: version 00, or a later one (that may go on after a
+/// `-`); lowercase hex.
+const TRACEPARENT_PATTERN: &str = "^[0-9a-f]{2}-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}(-.*)?$";
+
 fn webhook(s: &mut Schemas) -> Value {
     let header = |name: &str, description: &str| {
         json!({ "name": name, "in": "header", "required": true,
+                "description": description, "schema": { "type": "string" } })
+    };
+    let optional = |name: &str, description: &str| {
+        json!({ "name": name, "in": "header", "required": false,
                 "description": description, "schema": { "type": "string" } })
     };
     json!({ "post": {
@@ -373,6 +405,10 @@ fn webhook(s: &mut Schemas) -> Value {
             header("webhook-signature", "`v1,<base64 HMAC-SHA256>` of \
                 `{webhook-id}.{webhook-timestamp}.{body}`; during a key rotation, two of \
                 them, space-separated."),
+            optional("traceparent", "The job's W3C trace context, as its submit gave it \
+                (not signed), if it gave a valid one."),
+            optional("tracestate", "With `traceparent`, the submit's `tracestate`, if it \
+                gave a valid one."),
         ],
         "requestBody": { "required": true,
             "content": json_body(s.response::<crate::webhook::Envelope<'static>>()) },

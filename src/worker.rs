@@ -56,6 +56,12 @@ pub struct Request<'a> {
     pub output_dir: &'a Path,
     pub progress: &'a Path,
     pub error_file: &'a Path,
+    /// The job's W3C trace context, if it has one (a one-shot job's
+    /// `TRACEPARENT` and `TRACESTATE`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub traceparent: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tracestate: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -116,6 +122,10 @@ impl Worker {
         let mut cmd = Command::new(command);
         cmd.current_dir(scratch)
             .env("JOB_WORKER_SLOT", slot.to_string())
+            // A worker serves many jobs: each job's trace context comes with
+            // its request, never from the server's environment.
+            .env_remove("TRACEPARENT")
+            .env_remove("TRACESTATE")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -290,5 +300,38 @@ fn write_log(sink: &LogSink, slot: usize, line: &str) {
             let _ = writeln!(file, "{line}");
         }
         None => tracing::info!(worker = slot, "{line}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A job's request carries its trace context when it has one, and no
+    /// trace keys when it hasn't (as the request was before them).
+    #[test]
+    fn a_request_carries_the_job_s_trace_context() {
+        let p = Path::new("/scratch/x");
+        let request = |traceparent, tracestate| Request {
+            id: "test.x",
+            tenant: "t",
+            attempt: 1,
+            work_dir: p,
+            params: p,
+            input_dir: p,
+            output_dir: p,
+            progress: p,
+            error_file: p,
+            traceparent,
+            tracestate,
+        };
+        let tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let with = serde_json::to_value(request(Some(tp), Some("a=b"))).unwrap();
+        assert_eq!(
+            (with["traceparent"].as_str(), with["tracestate"].as_str()),
+            (Some(tp), Some("a=b"))
+        );
+        let without = serde_json::to_value(request(None, None)).unwrap();
+        assert!(without.get("traceparent").is_none() && without.get("tracestate").is_none());
     }
 }

@@ -515,31 +515,49 @@ pub enum Answer {
     Refused(String),
 }
 
+/// What a delivery is signed with: its `webhook-id`, the job's secrets,
+/// and the attempt's `webhook-timestamp`.
+pub struct Signed<'a> {
+    pub msg_id: &'a str,
+    pub secrets: &'a [JobSecret],
+    pub timestamp: u64,
+}
+
 /// POST one delivery, signed with each of `secrets` (space-separated, as
-/// Standard Webhooks lists them). The response body is read up to a cap and
-/// discarded.
+/// Standard Webhooks lists them), with the job's trace context if it has
+/// one. The response body is read up to a cap and discarded.
 pub async fn post(
     client: &reqwest::Client,
     url: Url,
-    msg_id: &str,
-    secrets: &[JobSecret],
+    signed: Signed<'_>,
     body: Vec<u8>,
-    timestamp: u64,
+    trace: Option<&crate::trace::TraceContext>,
 ) -> Answer {
+    let Signed {
+        msg_id,
+        secrets,
+        timestamp,
+    } = signed;
     let signature = secrets
         .iter()
         .map(|s| s.sign(msg_id, timestamp, &body))
         .collect::<Vec<_>>()
         .join(" ");
-    let sent = client
+    let mut request = client
         .post(url)
         .header("content-type", "application/json")
         .header("webhook-id", msg_id)
         .header("webhook-timestamp", timestamp.to_string())
-        .header("webhook-signature", signature)
-        .body(body)
-        .send()
-        .await;
+        .header("webhook-signature", signature);
+    // The job's trace context, as its submit gave it (not signed: Standard
+    // Webhooks signs the id, the timestamp and the body).
+    if let Some(t) = trace {
+        request = request.header("traceparent", &t.traceparent);
+        if let Some(state) = &t.tracestate {
+            request = request.header("tracestate", state);
+        }
+    }
+    let sent = request.body(body).send().await;
     let mut resp = match sent {
         Ok(resp) => resp,
         // `without_url`: reqwest's errors embed the URL. A TLS error becomes

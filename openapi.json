@@ -1121,13 +1121,33 @@
         "operationId": "submitJob",
         "parameters": [
           {
-            "description": "Makes retries safe: while a job submitted with the same key is queued, running or succeeded (and not expired), that job is returned (`200`) instead of starting another. Reusing a key for a different request (other `params`, input or output names, or `callback_events`) is a `409`. Keys are per tenant and per instance.",
+            "description": "Makes retries safe: while a job submitted with the same key is queued, running or succeeded (and not expired), that job is returned (`200`) instead of starting another. Reusing a key for a different request (other `params`, input or output names, `callback_events`, `timeout_secs` or `labels`) is a `409`. Keys are per tenant and per instance.",
             "in": "header",
             "name": "Idempotency-Key",
             "required": false,
             "schema": {
               "maxLength": 255,
               "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "A W3C Trace Context `traceparent`, kept with the job: its command gets it as `TRACEPARENT` (a worker, in its request), its webhooks send it, and the server's log lines for the job name its trace id. One that isn't valid is ignored, as the recommendation says (the job has no trace context), never refused.",
+            "in": "header",
+            "name": "traceparent",
+            "required": false,
+            "schema": {
+              "pattern": "^[0-9a-f]{2}-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}(-.*)?$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The W3C Trace Context `tracestate` that goes with `traceparent` (at most 512 characters, 32 members): the command's `TRACESTATE`, and sent with the webhooks. Ignored without a valid `traceparent`, or if it isn't valid itself.",
+            "in": "header",
+            "name": "tracestate",
+            "required": false,
+            "schema": {
+              "maxLength": 512,
               "type": "string"
             }
           }
@@ -1454,6 +1474,24 @@
             "in": "header",
             "name": "webhook-signature",
             "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The job's W3C trace context, as its submit gave it (not signed), if it gave a valid one.",
+            "in": "header",
+            "name": "traceparent",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "With `traceparent`, the submit's `tracestate`, if it gave a valid one.",
+            "in": "header",
+            "name": "tracestate",
+            "required": false,
             "schema": {
               "type": "string"
             }
