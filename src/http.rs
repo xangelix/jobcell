@@ -130,22 +130,29 @@ fn wait_param(req: &HttpRequest) -> Duration {
     Duration::from_secs(secs).min(engine().cfg.max_wait)
 }
 
+/// A submit's body. Every field is optional, and an unknown one is a `400`.
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct SubmitBody {
+    /// Any JSON, handed to the job as it is (`$JOB_PARAMS`). At most
+    /// `MAX_PARAMS_BYTES`.
     #[serde(default)]
     params: serde_json::Value,
-    /// Files to fetch into `$JOB_INPUT_DIR` before the job runs.
+    /// Files to fetch into `$JOB_INPUT_DIR` before the job runs, at most
+    /// `MAX_INPUTS`.
     #[serde(default)]
     inputs: Vec<crate::job::Input>,
     /// Results to upload to these URLs instead of the server's bucket.
     #[serde(default)]
     outputs: Vec<crate::job::Output>,
-    /// Where to POST webhooks (see `webhook.rs`).
+    /// Where to `POST` the job's webhooks, at most 2048 bytes: https (plain
+    /// http only to targets the server allows it for). Only when the server
+    /// has webhooks on; a `400` otherwise.
+    // The rules: `webhook.rs`.
     #[serde(default)]
     callback_url: Option<String>,
-    /// The states to notify on (default: the terminal ones). An unknown state
-    /// fails parsing, so it is a 400.
+    /// The states to notify on; by default the terminal ones (`succeeded`,
+    /// `failed`, `cancelled`). An unknown state is a `400`.
     #[serde(default)]
     callback_events: Option<Vec<crate::job::JobState>>,
 }

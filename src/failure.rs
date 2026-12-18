@@ -30,26 +30,32 @@ pub enum By {
     Job,
     /// jobcell's: it ended the job itself.
     Jobcell,
-    /// A value only a later jobcell writes, kept as it is: a manifest it
-    /// wrote reads back (after a rollback, say) and is written back the same.
-    /// This version never sets one.
+    /// A value a later version may set: treat it as unknown.
+    // This version never sets one. It keeps one as it is: a manifest a
+    // later jobcell wrote reads back (after a rollback, say) and is written
+    // back the same.
     #[serde(untagged)]
     Other(String),
 }
 
-/// A failed job's `failure`, as stored in its manifest and shown by
-/// `GET /jobs/{id}`: `{"by", "code", "retryable", "message", "details"}`.
+/// A failed job's `failure`: what went wrong, for programs (`error` says it
+/// for people).
+// Stored in the job's manifest as it is shown.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Failure {
     pub by: By,
+    /// Lowercase ASCII segments joined by dots, at most 64 characters.
+    /// A code under `jobcell.` is jobcell's own; any other is the job's.
     pub code: String,
-    /// Whether the same submit, unchanged, may succeed: `None` (`null`)
-    /// when that isn't known. Always written.
+    /// Whether the same submit, unchanged, may succeed; `null` when that
+    /// isn't known. Always written.
     #[serde(default)]
     pub retryable: Option<bool>,
+    /// The job's message, if it gave one (jobcell's own failures have
+    /// none: `error` says it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
-    /// Stored and shown as given, never interpreted.
+    /// The job's, if it gave any: shown as given, never interpreted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<Map<String, Value>>,
 }
@@ -60,7 +66,7 @@ pub struct Failure {
 pub struct Summary<'a> {
     pub by: &'a By,
     pub code: &'a str,
-    /// Always written: `null` when unknown.
+    /// Always written; `null` when that isn't known.
     pub retryable: Option<bool>,
 }
 

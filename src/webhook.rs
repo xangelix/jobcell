@@ -415,24 +415,33 @@ pub fn client(targets: &Targets, timeout: Duration) -> reqwest::Client {
 
 // ------------------------------------------------------------------ payload
 
+/// A webhook's body. No outputs or URLs: get the job for the rest.
 #[derive(Serialize)]
 struct Envelope<'a> {
+    /// `job.<state>`.
     #[serde(rename = "type")]
     kind: String,
+    /// When the job reached the state (RFC 3339).
     timestamp: String,
     data: EnvelopeData<'a>,
 }
 
+/// The job a webhook is about.
 #[derive(Serialize)]
 struct EnvelopeData<'a> {
+    /// The job's id.
     id: &'a str,
     state: JobState,
+    /// For `failed`: what went wrong, for people; `null` otherwise.
     error: Option<&'a str>,
-    /// A failed job's failure, if it has one: only `by`, `code` and
-    /// `retryable`. Absent otherwise, so other bodies are as they were.
+    /// For `failed`, if the job has one: its failure's `by`, `code` and
+    /// `retryable`. Absent otherwise.
+    // Absent, not `null`, so the bodies of other states are as they were.
     #[serde(skip_serializing_if = "Option::is_none")]
     failure: Option<crate::failure::Summary<'a>>,
+    /// When the job was submitted (unix seconds).
     created_at: u64,
+    /// When the job reached the state (unix seconds).
     updated_at: u64,
 }
 

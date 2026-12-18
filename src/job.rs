@@ -4,8 +4,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::failure::Failure;
 
-/// In the order a job moves through them (which is also the order webhook
-/// deliveries are made in).
+/// A job's state. In the order a job moves through them, which is also the
+/// order its webhooks are sent in.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum JobState {
@@ -38,12 +38,15 @@ impl JobState {
     }
 }
 
-/// A file the job needs, fetched into `$JOB_INPUT_DIR/{name}` before it runs.
-/// The URL (often presigned) is kept in the manifest so a re-queued job can
-/// fetch again, but it is never returned by the API.
+/// A file the job needs, fetched (`GET`) into `$JOB_INPUT_DIR/{name}` before
+/// it runs, and again if the job is run again after a restart. Its URL is
+/// never returned by the API.
+// The URL is kept in the manifest for that second fetch.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Input {
+    /// `[A-Za-z0-9._-]`, at most 128 bytes, not starting with a dot.
     pub name: String,
+    /// Where to fetch it from (often presigned), at most 8 KiB.
     pub url: String,
 }
 
@@ -55,21 +58,25 @@ pub struct Input {
 /// two. Like input URLs, none of its URLs is ever returned by the API.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Output {
+    /// The file `$JOB_OUTPUT_DIR/{name}`, named as an input is.
     pub name: String,
-    /// Always written, `""` when there is none (a multipart output, a
-    /// finished job's): a jobcell rolled back to before multipart outputs
-    /// requires a `url` string, takes a manifest without one for corrupt,
-    /// and deletes the job. `""` is read back as none, and is no URL a
-    /// rolled-back jobcell could deliver to.
+    /// Where to `PUT` the file, in one request, so at most 5 GiB (typically
+    /// presigned). Exactly one of `url` and `multipart`.
+    // Always written, `""` when there is none (a multipart output, a
+    // finished job's): a jobcell rolled back to before multipart outputs
+    // requires a `url` string, takes a manifest without one for corrupt,
+    // and deletes the job. `""` is read back as none, and is no URL a
+    // rolled-back jobcell could deliver to.
     #[serde(
         default,
         serialize_with = "url_or_empty",
         deserialize_with = "empty_is_none"
     )]
     pub url: Option<String>,
-    /// Shared: a copy of the manifest (the runner's, a webhook's) shares
-    /// the part URLs rather than copying them, and only the runner reads
-    /// them.
+    /// A multipart upload the caller started, for a file over 5 GiB.
+    // Shared: a copy of the manifest (the runner's, a webhook's) shares
+    // the part URLs rather than copying them, and only the runner reads
+    // them.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "shared")]
     pub multipart: Option<Arc<MultipartOutput>>,
 }
@@ -155,13 +162,16 @@ pub enum AbortStatus {
 /// its upload.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct AbortEntry {
+    /// The output's name.
     pub name: String,
     pub abort: AbortStatus,
 }
 
+/// A file a job wrote: its name and size.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct FileEntry {
     pub name: String,
+    /// In bytes.
     pub size: u64,
     /// A multipart output: how many parts it went up in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -244,10 +254,13 @@ pub struct Callback {
     pub key_id: Option<String>,
 }
 
+/// Where a webhook delivery stands.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryStatus {
+    /// Not delivered yet: attempts go on.
     Pending,
+    /// The receiver answered a `2xx`.
     Delivered,
     /// Given up: out of attempts or time, refused, or `410 Gone`.
     Failed,
@@ -294,26 +307,36 @@ impl Manifest {
     }
 }
 
-/// What the API returns.
+/// A job, as the API shows it.
 #[derive(Serialize, Debug)]
 pub struct JobView {
+    /// `{instance}.{uuid}`: the id says which instance owns the job.
     pub id: String,
     pub state: JobState,
+    /// When the job was submitted (unix seconds).
     pub created_at: u64,
+    /// When it began running (unix seconds); `null` until then, and again
+    /// if a restart puts it back in the queue.
     pub started_at: Option<u64>,
+    /// When it finished (unix seconds); `null` until then.
     pub finished_at: Option<u64>,
+    /// When the job and its results are deleted (unix seconds); `null`
+    /// until it finishes.
     pub expires_at: Option<u64>,
+    /// While queued: its place in the queue, `1` for the next to run.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queue_position: Option<usize>,
     /// While running: the latest JSON the job wrote to `$JOB_PROGRESS`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub progress: Option<serde_json::Value>,
+    /// A failed job: what went wrong, for people.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// A failed job's failure, if it has one: `{"by", "code", "retryable",
-    /// "message", "details"}`.
+    /// A failed job's failure, if it has one: what went wrong, for programs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure: Option<Failure>,
+    /// A succeeded job's results in the server's bucket, each with a
+    /// presigned download URL. Only in `GET /jobs/{id}`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<FileView>,
     /// Declared outputs uploaded to the caller's URLs (no download URL here).
@@ -323,9 +346,12 @@ pub struct JobView {
     /// the server aborts its upload.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub aborts: Vec<AbortEntry>,
+    /// A finished job's log (its stdout and stderr), presigned. Only in
+    /// `GET /jobs/{id}`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub log_url: Option<String>,
-    /// When the presigned URLs above stop working. Poll again for fresh ones.
+    /// When the presigned URLs (`files[].url`, `log_url`) stop working
+    /// (unix seconds). Get the job again for fresh ones.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub urls_expire_at: Option<u64>,
     /// The job's webhook signing secret (`whsec_…`). Only in the response to
@@ -344,23 +370,31 @@ pub struct JobView {
     pub callback_key_id: Option<String>,
 }
 
+/// One webhook delivery: the notification that the job reached `event`.
 #[derive(Serialize, Debug)]
 pub struct DeliveryView {
     /// The `webhook-id` header: stable across retries, for receivers to dedupe.
     pub id: String,
     pub event: JobState,
     pub status: DeliveryStatus,
+    /// Attempts made so far.
     pub attempts: u32,
+    /// While pending: when the next attempt is due (unix seconds).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_attempt_at: Option<u64>,
+    /// Why the last attempt failed. Never contains the URL.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
 }
 
+/// A result in the server's bucket.
 #[derive(Serialize, Debug)]
 pub struct FileView {
+    /// Its path under `$JOB_OUTPUT_DIR` (`a/b.txt`).
     pub name: String,
+    /// In bytes.
     pub size: u64,
+    /// A presigned download URL, until `urls_expire_at`.
     pub url: String,
 }
 
@@ -393,10 +427,13 @@ pub fn now() -> u64 {
 /// instance from a list.
 #[derive(Serialize, Debug)]
 pub struct StatusView {
+    /// The instance's id (`INSTANCE_ID`), the first part of its job ids.
     pub instance: String,
     /// Jobs that can run at once.
     pub slots: usize,
+    /// Jobs running now (or uploading their results).
     pub running: usize,
+    /// Jobs waiting for a slot.
     pub queued: usize,
     /// Queued jobs accepted beyond the running ones before `POST /jobs` says 503.
     pub max_queued: usize,
