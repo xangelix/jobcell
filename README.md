@@ -37,7 +37,7 @@ All endpoints except `/healthz` require `Authorization: Bearer <api key>` (`/ope
 | `POST` | `/jobs` | Body `{"params": <any JSON>, "inputs": [{"name": "audio.flac", "url": "https://…"}], "outputs": [{"name": "clip.mp4", "url": "https://…"}], "callback_url": "https://…", "callback_events": ["succeeded", "failed"], "timeout_secs": 3600, "labels": {"env": "prod"}}`, all optional (params max `MAX_PARAMS_BYTES`, at most `MAX_INPUTS` inputs). An output may carry a `multipart` upload instead of its `url`: see [Large outputs](#large-outputs). `timeout_secs` gives the job a timeout of its own, 1 to `JOB_TIMEOUT_SECS` (the timeout of a job without one), shown in its view; above that it is a `400` (see [Refusals](#refusals)). `labels` are the caller's own (see [Labels](#labels)). Returns `202` with the job, or `503` + `Retry-After` when the queue is full, or `429` + `Retry-After` when the caller's tenant has `MAX_QUEUED_JOBS_PER_TENANT` jobs queued (see [Refusals](#refusals)). With an `Idempotency-Key` header, see [Idempotency](#idempotency). With a `callback_url`, see [Webhooks](#webhooks): the response carries the job's `callback_secret`. A body must arrive within 60 s. Bodies being read and handled are bounded the way webhook slots are: each tenant has room of its own for one body at the size limit, and a share of room for four more shared by all tenants, so no tenant or group of tenants can keep another from submitting, and all bodies together are at most (tenants + 4) at the limit. One that doesn't fit now is a `503` with `Retry-After`. |
 | `GET` | `/jobs/{id}?wait=N` | Job status. If the job is still in progress, `wait` long-polls for up to N seconds (capped at `MAX_WAIT_SECS`) until the state changes; with `&wake=progress`, until the state or the progress changes (`wake=state` is the default; any other value is a `400`). A running job shows its `progress`, and when that last changed (see [Progress](#progress)). Once `succeeded`, the response contains presigned `files[].url`. A `failed` job has `error`, and `failure` when it has one (see [Failures](#failures)). Both have `log_url`. A job with a `callback_url` shows its `callback_events` and each webhook delivery's status under `deliveries`. |
 | `GET` | `/status` | This instance's capacity: `{"instance", "slots", "running", "queued", "max_queued"}`. For clients choosing between instances. |
-| `GET` | `/jobs` | The caller's unexpired jobs, newest first. No URLs. |
+| `GET` | `/jobs` | The caller's unexpired jobs, newest first. No URLs. Filters (`state`, `created_after`, `created_before`, `label`) and pages (`limit`, `cursor`): see [Listing](#listing). |
 | `DELETE` | `/jobs/{id}` | Queued or running: kills the job and deletes it (`202`); the job always ends cancelled, whatever it was doing (uploading its results or its log included). Finished: deletes its results now (`204`), and so for a job just being recorded as finished, once it is. |
 | `GET` | `/openapi.json` | The API's OpenAPI document: [`openapi.json`](openapi.json) as committed, as `application/json`. Needs a key by default; `OPENAPI_ENDPOINT` makes it public or turns it off (see [OpenAPI document](#openapi-document)). |
 | `GET` | `/healthz` | Liveness. |
@@ -138,6 +138,31 @@ A submit may give the job `labels`, the caller's own short strings by key, to fi
 - A job without labels has no `labels` key in its view, its manifest or its webhooks, so those are as they were.
 - An idempotent replay must give the same labels (see [Idempotency](#idempotency)).
 
+### Listing
+
+`GET /jobs` answers the caller's unexpired jobs, newest first, without presigned URLs. Filters narrow it, and all of them must match:
+
+| Parameter | |
+|---|---|
+| `state` | Jobs in one of these states: `state=queued,running`, or the parameter repeated. |
+| `created_after`, `created_before` | Jobs created after, or before, this unix second (exclusive). |
+| `label` | Jobs with this label, `label=key:value`; repeated, jobs with every one (see [Labels](#labels)). |
+
+Without `limit`, the answer is every match in one array, as it always was (and without filters, every job). With `limit` (1 to 1000) it is a page, and `next_cursor` gives the next one:
+
+```sh
+curl -s -H "Authorization: Bearer $KEY" "localhost:8080/jobs?state=failed&label=customer:acme-7&limit=50"
+# {"jobs":[{"id":"default.0193…","state":"failed",…},…],"next_cursor":"AQGT8qR8Hns6nlUvDUyLahE"}
+curl -s -H "Authorization: Bearer $KEY" "localhost:8080/jobs?state=failed&label=customer:acme-7&limit=50&cursor=AQGT8qR8Hns6nlUvDUyLahE"
+# {"jobs":[…],"next_cursor":null}
+```
+
+- **Order.** Jobs are in the order of their ids, newest first. A job id is a UUIDv7, whose first bits are the time it was made in milliseconds, so that is the order the jobs were made in, and no two jobs tie.
+- **Stable pages.** A cursor is the place after a page's last job, and the next page holds the jobs after it. So a job made while you page (newer than every job listed) never shows up on a later page, and one that expires or is deleted meanwhile only leaves its page shorter: every job that is there throughout is listed exactly once, in order. Start again without a cursor to see the new ones.
+- **Opaque.** Pass `next_cursor` back as it is, with the same `limit` and filters; its form may change. It holds nothing the page doesn't show. One the server didn't give is a `400` (`jobcell.query.cursor`), and a cursor without `limit` is one too (`jobcell.query.invalid`).
+- `next_cursor` is `null` on the last page. A page that is full while jobs are left that may match has one, so the page after it may be empty.
+- A filter that isn't valid (an unknown state, a bound that isn't a unix second, a `label` that isn't `key:value`), a `limit` out of range, or a parameter that takes one value given twice, is a `400` (`jobcell.query.invalid`, see [Refusals](#refusals)). Other parameters are passed over, as before.
+
 ### Failures
 
 A `failed` job's `error` says what went wrong for people. Its `failure`, when it has one, says it for programs, next to `error` in `GET /jobs/{id}` (and `GET /jobs`):
@@ -197,7 +222,7 @@ Some refused requests say why for programs too: beside `error`, the error's body
 | `jobcell.submit.timeout_secs` | `400` | `false` | A submit's `timeout_secs` is 0, or above `JOB_TIMEOUT_SECS`. |
 | `jobcell.submit.labels` | `400` | `false` | A submit's `labels` aren't valid (see [Labels](#labels)). |
 | `jobcell.query.invalid` | `400` | `false` | A query parameter that isn't valid: `wake` other than `state` or `progress`; a `GET /jobs` filter, `limit` or a parameter given twice that takes one value; a `cursor` without `limit`. |
-| `jobcell.query.cursor` | `400` | `false` | A `GET /jobs` `cursor` that isn't one the server gave. |
+| `jobcell.query.cursor` | `400` | `false` | A `GET /jobs` `cursor` that isn't one the server gave (see [Listing](#listing)). |
 
 `retryable` says whether the same request, unchanged, may be taken later; `false`, that it has to change. Every other error has `error` alone, as before.
 
@@ -369,7 +394,7 @@ jobcell bucket
 └── keys/{instance}/{tenant}/{sha256(key)}.json   Idempotency-Key -> job id
 ```
 
-- **Auth.** `API_KEYS="tenant:key,…"` comes from the environment and is held in memory as `sha256(key) → tenant`. The object prefix uses the **tenant name, not the key**. Presigned URLs contain the object path, so putting the key in the path would hand it to anyone who receives a download link. Job IDs are random UUIDv4s.
+- **Auth.** `API_KEYS="tenant:key,…"` comes from the environment and is held in memory as `sha256(key) → tenant`. The object prefix uses the **tenant name, not the key**. Presigned URLs contain the object path, so putting the key in the path would hand it to anyone who receives a download link. Job IDs are UUIDv7s: random, but for their first 48 bits, the time they were made in milliseconds (see [Listing](#listing)).
 - **Queue.** The queue is a FIFO semaphore with `MAX_CONCURRENT_JOBS` slots, held in memory. A job's manifest is written *before* the `202` response, so accepted jobs survive a crash. At startup the server scans *its own instance's* manifests in `queued`/`running`/`uploading`, wipes `/scratch`, and re-queues those jobs (inputs are fetched again). After `MAX_ATTEMPTS` interrupted runs, a job is marked failed.
 - **What counts as a manifest.** Only `jobs/{instance}/{tenant}/{job id}/manifest.json` itself, with a valid tenant name and job id, and only if it names that tenant and job. A job's result files sit under its own prefix with names it chooses, so a result named `manifest.json` (or `x/manifest.json`) is just a file.
 - **Expiry.** Two layers:
@@ -486,7 +511,7 @@ Clients route: keep the list of instance URLs, ask each `GET /status` for free c
 ## Limitations / next steps
 
 - **No takeover of a dead instance's jobs** (or of their pending webhook deliveries). The key layout is ready for it: an instance could write a heartbeat object, and a peer could adopt a stale instance's unfinished jobs by rewriting their manifests with a conditional PUT (`If-Match` on the ETag), which R2, S3 and RustFS (1.0.7, tested) all enforce atomically.
-- `GET /jobs` and the janitor `GET` every manifest. That's fine up to thousands of jobs; past that, encode expiry into the key or keep an index.
+- The janitor `GET`s every manifest, and `GET /jobs` lists every key of the tenant's (though it reads only the manifests a page needs, and live jobs from memory). That's fine up to thousands of jobs; past that, encode expiry into the key or keep an index.
 - No end-to-end checksum is stored with results. If you need one, have the job write a `SHA256SUMS` file (the example job logs checksums).
 - In production, give jobcell a RustFS IAM user limited to its bucket instead of the root credentials (it puts, gets, deletes and lists objects, and lists and aborts multipart uploads), and put TLS in front of both ports.
 
