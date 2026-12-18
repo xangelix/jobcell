@@ -50,6 +50,8 @@ services:
       S3_ACCESS_KEY: ${RUSTFS_ACCESS_KEY}
       S3_SECRET_KEY: ${RUSTFS_SECRET_KEY}
       MAX_CONCURRENT_JOBS: ${MAX_CONCURRENT_JOBS:-2}
+      # Jobs one tenant may have queued; empty: no cap of its own.
+      MAX_QUEUED_JOBS_PER_TENANT: ${MAX_QUEUED_JOBS_PER_TENANT:-}
       RESULT_TTL_SECS: ${RESULT_TTL_SECS:-259200} # 3 days
       PRESIGN_TTL_SECS: ${PRESIGN_TTL_SECS:-3600}
       JOB_TIMEOUT_SECS: ${JOB_TIMEOUT_SECS:-32400} # 9 hours
