@@ -12,6 +12,7 @@ use ntex::service::Pipeline;
 use ntex::web::test::{self, TestRequest};
 use serde_json::{Value, json};
 
+use crate::config::OpenApiEndpoint;
 use crate::testutil::{self, API_KEY, FakeS3, Receiver, TempDir};
 
 /// Where the document is, for the validator (never fetched).
@@ -367,7 +368,8 @@ struct Call<'a> {
     headers: &'a [(&'a str, String)],
     body: Option<Value>,
     raw: Option<&'a [u8]>,
-    auth: bool,
+    /// The key sent as `Authorization: Bearer <key>`, if any.
+    key: Option<&'a str>,
 }
 
 impl<'a> Call<'a> {
@@ -380,7 +382,7 @@ impl<'a> Call<'a> {
             headers: &[],
             body: None,
             raw: None,
-            auth: true,
+            key: Some(API_KEY),
         }
     }
     fn id(mut self, id: &str) -> Self {
@@ -401,19 +403,51 @@ struct Api<E> {
 
 struct Answer {
     status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
     json: Value,
 }
 
+impl Answer {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// `openapi.json` as committed, which `GET /openapi.json` must serve byte
+/// for byte. A run that rewrites the file (`JOBCELL_WRITE_OPENAPI`) mustn't
+/// read it as it is written, and its server has the file as it was built
+/// (the next `cargo test` builds with the new one): such a run holds the
+/// answer to that.
+fn committed() -> Vec<u8> {
+    if std::env::var_os("JOBCELL_WRITE_OPENAPI").is_some() {
+        crate::http::OPENAPI_JSON.as_bytes().to_vec()
+    } else {
+        std::fs::read(super::PATH).expect("openapi.json")
+    }
+}
+
+/// The router as the server builds it with the setting `openapi`.
+async fn app(openapi: OpenApiEndpoint) -> Pipeline<Request, Response, impl Debug + 'static> {
+    test::init_service(ntex::web::App::new().configure(|c| crate::http::configure(c, openapi)))
+        .await
+}
+
 impl<E: Debug + 'static> Api<E> {
-    async fn call(&mut self, c: Call<'_>) -> Answer {
+    /// Send a request, and read its answer whole, without holding it to
+    /// the document.
+    async fn send(&self, c: &Call<'_>) -> Answer {
         let mut uri = c.path.clone();
         if !c.query.is_empty() {
             let q: Vec<String> = c.query.iter().map(|(k, v)| format!("{k}={v}")).collect();
             uri = format!("{uri}?{}", q.join("&"));
         }
         let mut req = TestRequest::default().method(c.method.clone()).uri(&uri);
-        if c.auth {
-            req = req.header("authorization", format!("Bearer {API_KEY}"));
+        if let Some(key) = c.key {
+            req = req.header("authorization", format!("Bearer {key}"));
         }
         for (name, value) in c.headers {
             req = req.header(*name, value.as_str());
@@ -431,7 +465,18 @@ impl<E: Debug + 'static> Api<E> {
             .iter()
             .map(|(n, v)| (n.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
             .collect();
-        let body = test::read_body(resp).await;
+        let body = test::read_body(resp).await.to_vec();
+        Answer {
+            status,
+            json: serde_json::from_slice(&body).unwrap_or(Value::Null),
+            headers,
+            body,
+        }
+    }
+
+    /// Send a request, and hold the exchange to the document.
+    async fn call(&mut self, c: Call<'_>) -> Answer {
+        let a = self.send(&c).await;
         let method = c.method.as_str().to_lowercase();
         let query: Vec<&str> = c.query.iter().map(|(k, _)| *k).collect();
         let sent: Vec<&str> = c
@@ -446,17 +491,14 @@ impl<E: Debug + 'static> Api<E> {
             query: &query,
             headers: &sent,
             body: c.body.as_ref(),
-            status,
-            answer_headers: &headers,
-            answer: &body,
+            status: a.status,
+            answer_headers: &a.headers,
+            answer: &a.body,
         };
         if let Err(e) = self.spec.check(&x) {
             self.drift.push(e);
         }
-        Answer {
-            status,
-            json: serde_json::from_slice(&body).unwrap_or(Value::Null),
-        }
+        a
     }
 
     /// `call`, which must answer `want`; if it doesn't, the drift found so
@@ -500,20 +542,37 @@ fn job_id(a: &Answer) -> String {
     a.json["id"].as_str().expect("a job id").to_string()
 }
 
+/// `GET /openapi.json` answered `openapi.json` as committed, byte for
+/// byte, as `application/json`.
+fn served_the_committed_file(a: &Answer, committed: &[u8], what: &str) {
+    assert_eq!(
+        a.header("content-type"),
+        Some("application/json"),
+        "GET /openapi.json ({what}): the content type"
+    );
+    assert!(
+        a.body == committed,
+        "GET /openapi.json ({what}) is not openapi.json as committed: {} bytes, the file {}",
+        a.body.len(),
+        committed.len()
+    );
+}
+
 #[ntex::test]
 async fn the_server_keeps_the_document() {
     let world = std::thread::spawn(World::start).join().unwrap();
-    let app = test::init_service(ntex::web::App::new().configure(crate::http::configure)).await;
+    // The default setting: a key is needed.
     let mut api = Api {
-        app,
+        app: app(OpenApiEndpoint::Auth).await,
         spec: Spec::new(super::document()),
         drift: Vec::new(),
     };
     use Method as M;
+    const WRONG_KEY: &str = "not-a-key-of-this-server";
 
     api.expect(
         Call {
-            auth: false,
+            key: None,
             ..Call::new(M::GET, "/healthz")
         },
         200,
@@ -521,20 +580,68 @@ async fn the_server_keeps_the_document() {
     .await;
     api.expect(Call::new(M::GET, "/status"), 200).await;
 
-    // Every authenticated operation without a key.
+    // Every authenticated operation without a key, and with a wrong one.
     for (method, template) in [
         (M::GET, "/status"),
         (M::GET, "/jobs"),
         (M::POST, "/jobs"),
         (M::GET, "/jobs/{id}"),
         (M::DELETE, "/jobs/{id}"),
+        (M::GET, "/openapi.json"),
+    ] {
+        for key in [None, Some(WRONG_KEY)] {
+            let c = Call {
+                key,
+                ..Call::new(method.clone(), template).id("test.x")
+            };
+            api.expect(c, 401).await;
+        }
+    }
+
+    // The document, with each `OPENAPI_ENDPOINT` setting. `auth`: with a key.
+    let committed = committed();
+    let a = api.expect(Call::new(M::GET, "/openapi.json"), 200).await;
+    served_the_committed_file(&a, &committed, "auth, a good key");
+    let auth = std::mem::replace(&mut api.app, app(OpenApiEndpoint::Public).await);
+    // `public`: without a key, and a key sent isn't checked.
+    for (key, what) in [
+        (None, "public, no key"),
+        (Some(WRONG_KEY), "public, a wrong key"),
     ] {
         let c = Call {
-            auth: false,
-            ..Call::new(method, template).id("test.x")
+            key,
+            ..Call::new(M::GET, "/openapi.json")
         };
-        api.expect(c, 401).await;
+        let a = api.expect(c, 200).await;
+        served_the_committed_file(&a, &committed, what);
     }
+    // `off`: no such route; the path answers exactly what a path the server
+    // doesn't know answers, with a key or without.
+    api.app = app(OpenApiEndpoint::Off).await;
+    for key in [None, Some(API_KEY)] {
+        let unknown = api
+            .send(&Call {
+                key,
+                ..Call::new(M::GET, "/no-such-path")
+            })
+            .await;
+        let c = Call {
+            key,
+            ..Call::new(M::GET, "/openapi.json")
+        };
+        let a = api.expect(c, unknown.status).await;
+        assert!(
+            (a.status, &a.headers, &a.body) == (404, &unknown.headers, &unknown.body),
+            "GET /openapi.json with OPENAPI_ENDPOINT=off: {} {:?} {:?}, an unknown path: {} {:?} {:?}",
+            a.status,
+            a.headers,
+            a.body,
+            unknown.status,
+            unknown.headers,
+            unknown.body
+        );
+    }
+    api.app = auth;
 
     // A job that succeeds, with a declared output delivered to the caller.
     let out = format!("{}/caller/out.txt", world.s3.endpoint());

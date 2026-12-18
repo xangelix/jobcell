@@ -2,20 +2,25 @@
 //!
 //! Built in tests only: the schemas come from the API's own types
 //! (schemars, a dev-dependency), and the paths, parameters, responses and
-//! security are written here. Three checks keep the document true:
+//! security are written here. The server serves the committed file as it
+//! is (`GET /openapi.json`, built into the binary). Three checks keep the
+//! document true:
 //!
 //! - [`the_committed_document_is_current`]: `openapi.json` is exactly what
 //!   this module builds. `JOBCELL_WRITE_OPENAPI=1 cargo test openapi`
 //!   rewrites it.
 //! - [`the_routes_are_the_documented_operations`]: the router's routes
-//!   ([`crate::http::ROUTES`], from the same table as the router itself) are
-//!   exactly the document's operations, both ways.
+//!   ([`crate::http::routes`], from the same table as the router itself) are
+//!   exactly the document's operations, both ways, with each
+//!   `OPENAPI_ENDPOINT` setting (`off` has no `GET /openapi.json`).
 //! - `contract::the_server_keeps_the_document` (in `openapi/contract.rs`):
 //!   a run through the API, on the real router and engine, in which every
 //!   answer's status, headers and body must be ones the document declares
 //!   for its operation, every accepted request must match its schema, every
 //!   webhook must match the document's, and every declared status must be
-//!   seen (but the few `UNSEEN` names, each with its reason).
+//!   seen (but the few `UNSEEN` names, each with its reason). In it,
+//!   `GET /openapi.json` must serve the committed file byte for byte, with
+//!   each `OPENAPI_ENDPOINT` setting.
 
 mod contract;
 
@@ -272,6 +277,25 @@ fn status(s: &mut Schemas) -> Value {
     })
 }
 
+fn openapi_json() -> Value {
+    json!({
+        "operationId": "getOpenApiDocument",
+        "summary": "This document",
+        "description": "`openapi.json` as committed, built into the server. The server's \
+            `OPENAPI_ENDPOINT` says who may get it: callers with an API key (`auth`, the \
+            default), anyone (`public`: no key is needed, and a key sent is not checked), \
+            or no one (`off`).",
+        "responses": with(errors(&["401"]), json!({
+            "200": {
+                "description": "This document.",
+                "content": json_body(json!({ "type": "object" })),
+            },
+            "404": { "description": "`OPENAPI_ENDPOINT=off`: the server has no such path, \
+                and answers as it does any path it doesn't know (no body)." },
+        })),
+    })
+}
+
 fn webhook(s: &mut Schemas) -> Value {
     let header = |name: &str, description: &str| {
         json!({ "name": name, "in": "header", "required": true,
@@ -320,6 +344,7 @@ pub fn document() -> Value {
         "/status": { "get": status(&mut s) },
         "/jobs": { "get": list(&mut s), "post": submit(&mut s) },
         "/jobs/{id}": { "get": get(&mut s), "delete": delete(&mut s) },
+        "/openapi.json": { "get": openapi_json() },
     });
     let webhooks = json!({ "jobStateChanged": webhook(&mut s) });
     // Before the components: every schema named above is in `s` now.
@@ -437,20 +462,31 @@ fn operations(doc: &Value) -> Vec<(String, String)> {
 
 #[test]
 fn the_routes_are_the_documented_operations() {
-    let doc = document();
-    let documented = operations(&doc);
-    let mut routed: Vec<(String, String)> = crate::http::ROUTES
-        .iter()
-        .map(|(m, p)| (m.to_string(), p.to_string()))
-        .collect();
-    routed.sort();
-    let undocumented: Vec<_> = routed.iter().filter(|r| !documented.contains(r)).collect();
-    let unrouted: Vec<_> = documented.iter().filter(|d| !routed.contains(d)).collect();
-    assert!(
-        undocumented.is_empty() && unrouted.is_empty(),
-        "routes the document doesn't have: {undocumented:?}; \
-         operations the router doesn't have: {unrouted:?}"
-    );
+    use crate::config::OpenApiEndpoint::{Auth, Off, Public};
+    let documented = operations(&document());
+    for setting in [Auth, Public, Off] {
+        // With `off`, the router has every documented operation but
+        // `GET /openapi.json`.
+        let expected: Vec<_> = documented
+            .iter()
+            .filter(|(m, p)| {
+                setting.served() || (m.as_str(), p.as_str()) != ("get", "/openapi.json")
+            })
+            .cloned()
+            .collect();
+        let mut routed: Vec<(String, String)> = crate::http::routes(setting)
+            .iter()
+            .map(|(m, p)| (m.to_string(), p.to_string()))
+            .collect();
+        routed.sort();
+        let undocumented: Vec<_> = routed.iter().filter(|r| !expected.contains(r)).collect();
+        let unrouted: Vec<_> = expected.iter().filter(|d| !routed.contains(d)).collect();
+        assert!(
+            undocumented.is_empty() && unrouted.is_empty(),
+            "OPENAPI_ENDPOINT {setting:?}: routes the document doesn't have: {undocumented:?}; \
+             operations the router doesn't have: {unrouted:?}"
+        );
+    }
 }
 
 #[test]

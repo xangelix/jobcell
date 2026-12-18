@@ -1100,6 +1100,31 @@
         "summary": "Get a job, long-polling for a change"
       }
     },
+    "/openapi.json": {
+      "get": {
+        "description": "`openapi.json` as committed, built into the server. The server's `OPENAPI_ENDPOINT` says who may get it: callers with an API key (`auth`, the default), anyone (`public`: no key is needed, and a key sent is not checked), or no one (`off`).",
+        "operationId": "getOpenApiDocument",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "This document."
+          },
+          "401": {
+            "$ref": "#/components/responses/401"
+          },
+          "404": {
+            "description": "`OPENAPI_ENDPOINT=off`: the server has no such path, and answers as it does any path it doesn't know (no body)."
+          }
+        },
+        "summary": "This document"
+      }
+    },
     "/status": {
       "get": {
         "description": "For clients choosing the least busy of several instances.",

@@ -12,10 +12,11 @@
 //! GET    /jobs                         -> [job]   (no download URLs)
 //! GET    /jobs/{id}?wait=<secs>        -> job     (long-poll; presigned URLs when done)
 //! DELETE /jobs/{id}                    -> cancel if running, delete results if finished
+//! GET    /openapi.json                 -> the OpenAPI document (OPENAPI_ENDPOINT: auth, public, off)
 //! ```
 //!
 //! The API's OpenAPI document is `openapi.json` at the crate root, built
-//! and checked by the tests in `openapi.rs`.
+//! and checked by the tests in `openapi.rs`, and served as committed.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -28,7 +29,7 @@ use ntex::http::StatusCode;
 use ntex::web::{self, HttpRequest, HttpResponse};
 use serde::Deserialize;
 
-use crate::config::hash_key;
+use crate::config::{OpenApiEndpoint, hash_key};
 use crate::engine::{CancelResult, Engine, EngineError, Submission};
 
 pub static ENGINE: OnceLock<Arc<Engine>> = OnceLock::new();
@@ -420,35 +421,71 @@ async fn delete_job(req: HttpRequest) -> HttpResponse {
     }
 }
 
-/// The routes, as one table: each path with its methods and their handlers.
-/// It makes both the router (`configure`) and the list the OpenAPI document
-/// is checked against (`ROUTES`), so the two can't differ. Paths use ntex's
-/// `{name}` segments, which OpenAPI spells the same.
-macro_rules! routes {
-    ($($path:literal => { $($method:ident: $handler:expr),+ $(,)? }),+ $(,)?) => {
-        /// Every route the server answers, as (method, path).
-        #[cfg_attr(not(test), allow(dead_code))]
-        pub(crate) const ROUTES: &[(&str, &str)] = &[$($((stringify!($method), $path)),+),+];
+/// The API's OpenAPI document: `openapi.json` as committed, built into the
+/// binary. The tests hold that file to what the code builds, and the
+/// contract run holds what `GET /openapi.json` serves to that file.
+pub(crate) const OPENAPI_JSON: &str = include_str!("../openapi.json");
 
-        /// Adds every route to an app: the server's, or a test's.
-        /// `POST /jobs` reads its body itself, after authenticating
-        /// (`read_body`); no other route takes one.
-        pub(crate) fn configure(cfg: &mut web::ServiceConfig) {
-            $(cfg.service(web::resource($path)$(.route(web::$method().to($handler)))+);)+
+/// `GET /openapi.json`, served unless `OPENAPI_ENDPOINT=off`: with `auth`
+/// (the default) for a caller with an API key, as every keyed route is;
+/// with `public` for anyone.
+fn openapi_json(req: &HttpRequest, setting: OpenApiEndpoint) -> HttpResponse {
+    if setting == OpenApiEndpoint::Auth {
+        tri!(authenticate(req));
+    }
+    HttpResponse::Ok()
+        .content_type("application/json")
+        .body(OPENAPI_JSON)
+}
+
+/// The routes, as one table: each path with its methods and their handlers,
+/// and, for a path only some settings serve, `if` the condition. It makes
+/// both the router (`configure`) and the list the OpenAPI document is
+/// checked against (`routes`), so the two can't differ. Paths use ntex's
+/// `{name}` segments, which OpenAPI spells the same. The table's first
+/// word names the `OPENAPI_ENDPOINT` setting for its conditions and
+/// handlers.
+macro_rules! routes {
+    (@when) => { true };
+    (@when $when:expr) => { $when };
+    ($setting:ident; $($path:literal $(if $when:expr)? => { $($method:ident: $handler:expr),+ $(,)? }),+ $(,)?) => {
+        /// Every route the server answers with `OPENAPI_ENDPOINT` set to
+        /// `setting`, as (method, path).
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub(crate) fn routes($setting: OpenApiEndpoint) -> Vec<(&'static str, &'static str)> {
+            let mut all = Vec::new();
+            $(if routes!(@when $($when)?) {
+                $(all.push((stringify!($method), $path));)+
+            })+
+            all
+        }
+
+        /// Adds every route to an app (the server's, or a test's), as the
+        /// `OPENAPI_ENDPOINT` setting has them. `POST /jobs` reads its body
+        /// itself, after authenticating (`read_body`); no other route takes
+        /// one.
+        pub(crate) fn configure(cfg: &mut web::ServiceConfig, $setting: OpenApiEndpoint) {
+            $(if routes!(@when $($when)?) {
+                cfg.service(web::resource($path)$(.route(web::$method().to($handler)))+);
+            })+
         }
     };
 }
 
-routes! {
+routes! { openapi;
     "/healthz" => { get: async || "ok" },
     "/status" => { get: status },
     "/jobs" => { post: submit, get: list_jobs },
     "/jobs/{id}" => { get: get_job, delete: delete_job },
+    "/openapi.json" if openapi.served() => {
+        get: async move |req: HttpRequest| openapi_json(&req, openapi),
+    },
 }
 
 pub async fn serve(listen: &str) -> std::io::Result<()> {
     let cfg = &engine().cfg;
-    web::HttpServer::new(async move |_| web::App::new().configure(configure))
+    let openapi = cfg.openapi_endpoint;
+    web::HttpServer::new(async move |_| web::App::new().configure(|c| configure(c, openapi)))
         .bind(listen, ntex::SharedCfg::default())?
         .workers(cfg.http_workers)
         .run()

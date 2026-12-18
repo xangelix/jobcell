@@ -73,6 +73,9 @@ pub struct Config {
     pub janitor_interval: Duration,
     pub max_wait: Duration,
 
+    /// `OPENAPI_ENDPOINT`: who may `GET /openapi.json`, if anyone.
+    pub openapi_endpoint: OpenApiEndpoint,
+
     /// Webhooks (`callback_url` on submit). `None` unless `CALLBACK_KEY_FILE`
     /// is set: without a signing key, a `callback_url` is refused.
     pub webhooks: Option<Webhooks>,
@@ -112,6 +115,39 @@ pub enum JobMode {
     Oneshot,
     /// `MAX_CONCURRENT_JOBS` persistent `JOB_COMMAND` processes (see `worker.rs`).
     Worker,
+}
+
+/// `OPENAPI_ENDPOINT`: who may `GET /openapi.json`, the API's OpenAPI
+/// document, if anyone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenApiEndpoint {
+    /// `auth` (the default): callers with an API key, checked as on every
+    /// other keyed route.
+    Auth,
+    /// `public`: anyone who reaches the port, without a key.
+    Public,
+    /// `off`: no one. The server has no such route, and answers the path as
+    /// it answers any path it doesn't know.
+    Off,
+}
+
+impl OpenApiEndpoint {
+    /// The setting, from `OPENAPI_ENDPOINT` (`None` when unset or empty).
+    pub fn parse(raw: Option<&str>) -> Result<Self, String> {
+        match raw.map(str::trim) {
+            None | Some("auth") => Ok(OpenApiEndpoint::Auth),
+            Some("public") => Ok(OpenApiEndpoint::Public),
+            Some("off") => Ok(OpenApiEndpoint::Off),
+            Some(other) => Err(format!(
+                "OPENAPI_ENDPOINT must be auth, public or off, got {other:?}"
+            )),
+        }
+    }
+
+    /// Whether the server has the route at all.
+    pub fn served(self) -> bool {
+        self != OpenApiEndpoint::Off
+    }
 }
 
 fn var(name: &str) -> Option<String> {
@@ -367,6 +403,8 @@ impl Config {
             janitor_interval: Duration::from_secs(num("JANITOR_INTERVAL_SECS", 900)?.max(10)),
             max_wait: Duration::from_secs(num("MAX_WAIT_SECS", 60)?),
 
+            openapi_endpoint: OpenApiEndpoint::parse(var("OPENAPI_ENDPOINT").as_deref())?,
+
             webhooks: webhooks(job_user)?,
         };
         if cfg.presign_ttl.as_secs() > 7 * 24 * 3600 {
@@ -391,5 +429,30 @@ mod tests {
         assert_eq!(max_output_parts(1), Ok(1));
         assert_eq!(max_output_parts(10_000), Ok(10_000));
         assert!(max_output_parts(0).is_err() && max_output_parts(10_001).is_err());
+    }
+
+    #[test]
+    fn openapi_endpoint_is_auth_public_or_off() {
+        use OpenApiEndpoint::{Auth, Off, Public};
+        // Unset (or empty, which `var` reads as unset): a key is needed.
+        assert_eq!(OpenApiEndpoint::parse(None), Ok(Auth));
+        for (raw, want) in [
+            ("auth", Auth),
+            ("public", Public),
+            ("off", Off),
+            (" off ", Off),
+        ] {
+            assert_eq!(OpenApiEndpoint::parse(Some(raw)), Ok(want), "{raw:?}");
+        }
+        assert!(Auth.served() && Public.served() && !Off.served());
+        // Anything else refuses to start, naming the setting and its values.
+        for raw in ["Public", "none", "true", "keyed"] {
+            assert_eq!(
+                OpenApiEndpoint::parse(Some(raw)),
+                Err(format!(
+                    "OPENAPI_ENDPOINT must be auth, public or off, got {raw:?}"
+                )),
+            );
+        }
     }
 }

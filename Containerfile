@@ -5,6 +5,8 @@
 FROM docker.io/library/rust:1-trixie AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
+# Built into the binary: GET /openapi.json serves it.
+COPY openapi.json ./
 COPY src ./src
 COPY examples ./examples
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
