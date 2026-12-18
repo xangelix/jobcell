@@ -52,8 +52,28 @@ where
     }
 }
 
+/// An error's body, whatever the status: `{"error": "…"}`.
+#[derive(serde::Serialize)]
+struct ErrorBody<'a> {
+    /// What went wrong, for people.
+    error: &'a str,
+}
+
 fn err(status: StatusCode, msg: &str) -> HttpResponse {
-    HttpResponse::builder(status).json(&serde_json::json!({ "error": msg }))
+    HttpResponse::builder(status).json(&ErrorBody { error: msg })
+}
+
+/// The answer to `DELETE /jobs/{id}` for a queued or running job: it is
+/// being stopped, and ends cancelled.
+#[derive(serde::Serialize)]
+struct CancelView {
+    status: CancelStatus,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CancelStatus {
+    Cancelling,
 }
 
 fn error_response(e: EngineError) -> HttpResponse {
@@ -379,8 +399,9 @@ async fn delete_job(req: HttpRequest) -> HttpResponse {
     let id = tri!(job_id(&req));
     let eng = engine().clone();
     match tri!(on_engine(async move { eng.cancel(&tenant, &id).await }).await) {
-        CancelResult::Cancelling => HttpResponse::builder(StatusCode::ACCEPTED)
-            .json(&serde_json::json!({ "status": "cancelling" })),
+        CancelResult::Cancelling => HttpResponse::builder(StatusCode::ACCEPTED).json(&CancelView {
+            status: CancelStatus::Cancelling,
+        }),
         CancelResult::Deleted => HttpResponse::NoContent().build(),
     }
 }
@@ -631,5 +652,19 @@ mod tests {
         assert!(e.to_string().contains("unknown variant `done`"), "{e}");
         assert!(parse(r#"{"callback_events": "succeeded"}"#).is_err());
         assert!(parse(r#"{"callback": "https://h.example.com"}"#).is_err());
+    }
+
+    #[test]
+    fn the_error_and_cancel_bodies_are_their_json() {
+        let error = serde_json::to_value(ErrorBody {
+            error: "job not found",
+        })
+        .unwrap();
+        assert_eq!(error, serde_json::json!({ "error": "job not found" }));
+        let cancel = serde_json::to_value(CancelView {
+            status: CancelStatus::Cancelling,
+        })
+        .unwrap();
+        assert_eq!(cancel, serde_json::json!({ "status": "cancelling" }));
     }
 }
