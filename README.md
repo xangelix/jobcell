@@ -166,6 +166,21 @@ A failure is informational only: jobcell never retries or resubmits a job becaus
 
 A webhook carries only a failure's `by`, `code` and `retryable` (see [Webhooks](#webhooks)); its `message` and `details` are in `GET /jobs/{id}`.
 
+### Refusals
+
+Some refused requests say why for programs too: beside `error`, the error's body has a `failure`, as a failed job's is written, `by` jobcell and with a code of jobcell's own (one a job's failure never has, since a refused request makes no job):
+
+```json
+{"error": "timeout_secs must be 1 to 32400 (JOB_TIMEOUT_SECS), got 86400",
+ "failure": {"by": "jobcell", "code": "jobcell.submit.timeout_secs", "retryable": false}}
+```
+
+| `code` | Status | `retryable` | When |
+|---|---|---|---|
+| `jobcell.submit.timeout_secs` | `400` | `false` | A submit's `timeout_secs` is 0, or above `JOB_TIMEOUT_SECS`. |
+
+`retryable` says whether the same request, unchanged, may be taken later; `false`, that it has to change. Every other error has `error` alone, as before.
+
 ### Webhooks
 
 Long-polling stays the source of truth (see [Push vs. pull](#push-vs-pull)), but a server-to-server caller can also be told when a job changes state. Webhooks are opt-in per job, and the server offers them only when it has a signing key (`CALLBACK_KEY_FILE`); without one, a `callback_url` is a `400`.

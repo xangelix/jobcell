@@ -166,3 +166,61 @@ async fn an_input_s_fetch_reports_its_bytes() {
         .unwrap();
     assert_eq!(done.state, JobState::Succeeded, "{done:?}");
 }
+
+// -------------------------------------------------------------- timeouts
+
+/// A job's own `timeout_secs` ends it when it runs past it, shows in its
+/// view, and is at most `JOB_TIMEOUT_SECS` (60 s in the tests): 0 or more
+/// is refused with its own code. A replay with another timeout is another
+/// request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_s_own_timeout() {
+    let (s3, bin, scratch) = (FakeS3::start(), TempDir::new(), TempDir::new());
+    let cmd = script(&bin, "sleepy", "#!/bin/sh\nexec sleep 30\n");
+    let engine = start_with(config(&s3, &scratch, &cmd)).await;
+    let with = |secs: u64| Submission {
+        timeout_secs: Some(secs),
+        ..Submission::default()
+    };
+    for secs in [0, 61, u64::MAX] {
+        match engine.submit(TENANT, with(secs), None).await {
+            Err(EngineError::Refused(Refusal::TimeoutSecs, msg)) => assert_eq!(
+                msg,
+                format!("timeout_secs must be 1 to 60 (JOB_TIMEOUT_SECS), got {secs}")
+            ),
+            other => panic!("timeout_secs {secs}: {:?}", other.map(|s| s.view)),
+        }
+    }
+    let at_cap = engine.submit(TENANT, with(60), None).await.unwrap().view;
+    assert_eq!(at_cap.timeout_secs, Some(60));
+    engine.cancel(TENANT, &at_cap.id).await.unwrap();
+    let plain = submit(&engine, TENANT, json!({})).await;
+    assert_eq!(plain.timeout_secs, None, "no timeout of its own");
+    engine.cancel(TENANT, &plain.id).await.unwrap();
+
+    let started = Instant::now();
+    let job = engine.submit(TENANT, with(1), None).await.unwrap().view;
+    let failed = until(&engine, TENANT, &job.id, 30, |v| v.state.is_terminal())
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(failed.state, JobState::Failed);
+    assert_eq!(failed.error.as_deref(), Some("timed out after 1s"));
+    assert_eq!(failed.failure.unwrap().code, "jobcell.timeout");
+    assert_eq!(failed.timeout_secs, Some(1));
+
+    // Idempotency: the same submit replays; another timeout is a conflict.
+    let key = || Some("timeout-key".to_string());
+    let first = engine.submit(TENANT, with(30), key()).await.unwrap();
+    let again = engine.submit(TENANT, with(30), key()).await.unwrap();
+    assert!(!first.replayed && again.replayed && again.view.id == first.view.id);
+    assert!(matches!(
+        engine.submit(TENANT, with(31), key()).await,
+        Err(EngineError::Conflict(_))
+    ));
+    engine.cancel(TENANT, &first.view.id).await.unwrap();
+}

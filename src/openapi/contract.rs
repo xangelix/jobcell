@@ -679,6 +679,26 @@ async fn the_server_keeps_the_document() {
         };
         api.expect(c, 400).await;
     }
+    // A timeout of its own: above `JOB_TIMEOUT_SECS` (60 s here), a refusal
+    // with its code; within it, shown in the job.
+    let refused = api
+        .expect(
+            Call::new(M::POST, "/jobs").json(json!({ "timeout_secs": 61 })),
+            400,
+        )
+        .await;
+    assert_eq!(
+        refused.json["failure"],
+        json!({"by": "jobcell", "code": "jobcell.submit.timeout_secs", "retryable": false})
+    );
+    let a = api
+        .expect(
+            Call::new(M::POST, "/jobs").json(json!({ "params": {"n": 2}, "timeout_secs": 30 })),
+            202,
+        )
+        .await;
+    assert_eq!(a.json["timeout_secs"], 30);
+    api.until(&job_id(&a), |j| j["state"] == "succeeded").await;
     let big = [("content-length", "999999999".to_string())];
     let c = Call {
         raw: Some(b"{}"),

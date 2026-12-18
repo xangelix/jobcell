@@ -312,6 +312,7 @@ fn manifest(callback: Option<Callback>) -> Manifest {
         has_log: false,
         callback,
         aborts: vec![],
+        timeout_secs: None,
     }
 }
 

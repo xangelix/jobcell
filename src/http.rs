@@ -56,16 +56,34 @@ where
     }
 }
 
-/// An error's body, whatever the status: `{"error": "…"}`.
+/// An error's body, whatever the status: `{"error": "…"}`, and for a
+/// refusal programs can tell apart, its `failure`.
 #[derive(serde::Serialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema), schemars(rename = "Error"))]
 pub(crate) struct ErrorBody<'a> {
     /// What went wrong, for people.
     error: &'a str,
+    /// A refusal's code, for programs (see README, Refusals): `by` is
+    /// `jobcell`, `code` one of its refusals' (never a job's), and
+    /// `retryable` whether the same request may be taken later.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure: Option<crate::failure::Summary<'a>>,
 }
 
 fn err(status: StatusCode, msg: &str) -> HttpResponse {
-    HttpResponse::builder(status).json(&ErrorBody { error: msg })
+    HttpResponse::builder(status).json(&ErrorBody {
+        error: msg,
+        failure: None,
+    })
+}
+
+/// A refusal: its status, its `error`, and its `failure`.
+fn refused(refusal: crate::failure::Refusal, msg: &str) -> HttpResponse {
+    let status = StatusCode::from_u16(refusal.status()).expect("a refusal's status is valid");
+    HttpResponse::builder(status).json(&ErrorBody {
+        error: msg,
+        failure: Some(refusal.summary()),
+    })
 }
 
 /// The answer to `DELETE /jobs/{id}` for a queued or running job: it is
@@ -88,6 +106,7 @@ fn error_response(e: EngineError) -> HttpResponse {
         EngineError::NotFound => err(StatusCode::NOT_FOUND, "job not found"),
         EngineError::BadRequest(msg) => err(StatusCode::BAD_REQUEST, &msg),
         EngineError::Conflict(msg) => err(StatusCode::CONFLICT, &msg),
+        EngineError::Refused(refusal, msg) => refused(refusal, &msg),
         EngineError::QueueFull => {
             let mut r = err(StatusCode::SERVICE_UNAVAILABLE, "queue full, retry later");
             r.headers_mut().insert(
@@ -163,6 +182,12 @@ pub(crate) struct SubmitBody {
     /// `failed`, `cancelled`). An unknown state is a `400`.
     #[serde(default)]
     callback_events: Option<Vec<crate::job::JobState>>,
+    /// The job's own timeout, in seconds: how long it may take to fetch its
+    /// inputs and run its command, 1 to `JOB_TIMEOUT_SECS` (which a job
+    /// without one has). Above that, a `400` (`jobcell.submit.timeout_secs`).
+    #[serde(default)]
+    #[cfg_attr(test, schemars(range(min = 1)))]
+    timeout_secs: Option<u64>,
 }
 
 impl From<SubmitBody> for Submission {
@@ -173,6 +198,7 @@ impl From<SubmitBody> for Submission {
             outputs: b.outputs,
             callback_url: b.callback_url,
             callback_events: b.callback_events,
+            timeout_secs: b.timeout_secs,
         }
     }
 }
@@ -675,6 +701,7 @@ mod tests {
             "params": params, "inputs": inputs, "outputs": outputs,
             "callback_url": url(0)[..2048].to_string(),
             "callback_events": ["queued", "running", "uploading", "succeeded", "failed", "cancelled"],
+            "timeout_secs": u64::MAX,
         });
         let body = serde_json::to_vec(&body).unwrap();
         let limit = body_limit(&cfg);
@@ -715,9 +742,21 @@ mod tests {
     fn the_error_and_cancel_bodies_are_their_json() {
         let error = serde_json::to_value(ErrorBody {
             error: "job not found",
+            failure: None,
         })
         .unwrap();
         assert_eq!(error, serde_json::json!({ "error": "job not found" }));
+        let refusal = crate::failure::Refusal::TimeoutSecs;
+        let error = serde_json::to_value(ErrorBody {
+            error: "timeout_secs must be 1 to 60",
+            failure: Some(refusal.summary()),
+        })
+        .unwrap();
+        assert_eq!(
+            error,
+            serde_json::json!({ "error": "timeout_secs must be 1 to 60", "failure": {
+                "by": "jobcell", "code": "jobcell.submit.timeout_secs", "retryable": false } })
+        );
         let cancel = serde_json::to_value(CancelView {
             status: CancelStatus::Cancelling,
         })

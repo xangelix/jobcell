@@ -388,7 +388,9 @@ pub fn document() -> Value {
             "responses": {
                 "400": error("A body that isn't valid JSON or doesn't match the schema, or a \
                     submit the server refuses (an input or output URL it won't fetch from, \
-                    duplicate names, webhooks off, a bad `Idempotency-Key`)."),
+                    duplicate names, webhooks off, a bad `Idempotency-Key`, a `timeout_secs` \
+                    above `JOB_TIMEOUT_SECS`). A refusal programs can tell apart has a \
+                    `failure` with its code (`jobcell.submit.timeout_secs`)."),
                 "401": error("No `Authorization: Bearer <key>`, or a key the server doesn't know."),
                 "404": error("No such job: never one, another tenant's or instance's, \
                     expired, cancelled or deleted."),

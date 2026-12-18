@@ -62,8 +62,10 @@ pub struct Failure {
     pub details: Option<Map<String, Value>>,
 }
 
-/// What a webhook carries of a failure: `by`, `code` and `retryable`. The
-/// rest (its message and details) is for `GET /jobs/{id}`.
+/// A failure's `by`, `code` and `retryable`: what a webhook carries of a
+/// failed job's (the rest, its message and details, is for `GET
+/// /jobs/{id}`), and what an error carries of a refusal (see README,
+/// Refusals).
 #[derive(Serialize, Debug)]
 #[cfg_attr(
     test,
@@ -193,6 +195,54 @@ impl Code {
         Cause {
             code: self,
             message: message.into(),
+        }
+    }
+}
+
+/// A request the server refused, for programs: the `failure` beside an
+/// error's `error`, `{"by": "jobcell", "code", "retryable"}`, as a failed
+/// job's says it. These codes are never a job's (a refused request made
+/// none), and they share the reserved `jobcell.` prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// A submit's `timeout_secs` is 0, or above `JOB_TIMEOUT_SECS`.
+    TimeoutSecs,
+}
+
+/// `by` in every refusal: jobcell's.
+static JOBCELL: By = By::Jobcell;
+
+impl Refusal {
+    #[cfg(test)]
+    pub const ALL: [Refusal; 1] = [Refusal::TimeoutSecs];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Refusal::TimeoutSecs => "jobcell.submit.timeout_secs",
+        }
+    }
+
+    /// The HTTP status it is answered with.
+    pub fn status(self) -> u16 {
+        match self {
+            Refusal::TimeoutSecs => 400,
+        }
+    }
+
+    /// Whether the same request, unchanged, may be taken later: `false` for
+    /// a request that must change.
+    pub fn retryable(self) -> bool {
+        match self {
+            Refusal::TimeoutSecs => false,
+        }
+    }
+
+    /// Its `failure`: `by` jobcell, its code, and `retryable`.
+    pub fn summary(self) -> Summary<'static> {
+        Summary {
+            by: &JOBCELL,
+            code: self.as_str(),
+            retryable: Some(self.retryable()),
         }
     }
 }
@@ -511,8 +561,9 @@ mod tests {
         }
     }
 
-    /// README.md, "Failures": its table lists every code of jobcell's with
-    /// its `retryable`, and no other.
+    /// README.md, "Failures" and "Refusals": their tables list every code
+    /// of jobcell's with its `retryable` (and a refusal's status), and no
+    /// other.
     #[test]
     fn the_readme_lists_jobcell_s_codes() {
         let readme = include_str!("../README.md");
@@ -520,13 +571,45 @@ mod tests {
             .lines()
             .filter(|l| l.starts_with("| `jobcell."))
             .collect();
-        assert_eq!(rows.len(), Code::ALL.len(), "{rows:#?}");
+        assert_eq!(
+            rows.len(),
+            Code::ALL.len() + Refusal::ALL.len(),
+            "{rows:#?}"
+        );
         for code in Code::ALL {
             let retryable = code
                 .retryable()
                 .map_or_else(|| "null".to_string(), |b| b.to_string());
             let row = format!("| `{}` | `{retryable}` |", code.as_str());
             assert!(rows.iter().any(|r| r.starts_with(&row)), "{row}");
+        }
+        for refusal in Refusal::ALL {
+            let row = format!(
+                "| `{}` | `{}` | `{}` |",
+                refusal.as_str(),
+                refusal.status(),
+                refusal.retryable()
+            );
+            assert!(rows.iter().any(|r| r.starts_with(&row)), "{row}");
+        }
+    }
+
+    /// A refusal's code is jobcell's, distinct from every other, and no job
+    /// may give it; its failure is `{by: jobcell, code, retryable}`.
+    #[test]
+    fn refusal_codes() {
+        let mut seen: std::collections::HashSet<&str> =
+            Code::ALL.iter().map(|c| c.as_str()).collect();
+        for refusal in Refusal::ALL {
+            let s = refusal.as_str();
+            assert!(seen.insert(s), "{s} twice");
+            assert!(s.starts_with("jobcell.") && valid_code(s), "{s}");
+            assert!(from_value(serde_json::json!({ "code": s })).is_err(), "{s}");
+            assert_eq!(
+                serde_json::to_value(refusal.summary()).unwrap(),
+                serde_json::json!({"by": "jobcell", "code": s, "retryable": refusal.retryable()})
+            );
+            assert!(matches!(refusal.status(), 400..=599), "{s}");
         }
     }
 

@@ -238,6 +238,9 @@ pub struct Manifest {
     /// didn't complete.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aborts: Vec<AbortEntry>,
+    /// The job's own timeout (`timeout_secs` on submit), if it gave one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
 }
 
 /// A job's webhook: where to POST, on which states, and how each delivery is
@@ -337,6 +340,11 @@ pub struct JobView {
     /// While queued: its place in the queue, `1` for the next to run.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub queue_position: Option<usize>,
+    /// The job's own timeout, if it was submitted with one (`timeout_secs`):
+    /// how long it may take to fetch its inputs and run its command. A job
+    /// without one has `JOB_TIMEOUT_SECS`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
     /// While running: what the job last wrote to `$JOB_PROGRESS`, read
     /// once a second. An object's typed fields are checked (`Progress`:
     /// one that isn't valid is left out), and with `done` and `total` the

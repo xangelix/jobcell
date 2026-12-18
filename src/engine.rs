@@ -22,7 +22,7 @@ use tokio::sync::{Notify, Semaphore, mpsc, watch};
 use tracing::Instrument as _;
 
 use crate::config::{Config, JobMode};
-use crate::failure::{Cause, Code, Failure};
+use crate::failure::{Cause, Code, Failure, Refusal};
 use crate::fetch;
 use crate::isolation::{self, JobUser};
 use crate::job::{
@@ -70,6 +70,9 @@ pub enum EngineError {
     BadRequest(String),
     /// An `Idempotency-Key` reused for a different request.
     Conflict(String),
+    /// A request refused for a reason programs can tell apart (its
+    /// `failure`): the refusal, and its `error`.
+    Refused(Refusal, String),
     Storage(S3Error),
 }
 
@@ -202,6 +205,17 @@ pub struct Submission {
     pub outputs: Vec<Output>,
     pub callback_url: Option<String>,
     pub callback_events: Option<Vec<JobState>>,
+    /// The job's own timeout, at most `JOB_TIMEOUT_SECS`.
+    pub timeout_secs: Option<u64>,
+}
+
+/// A submit that passed its checks: what its job is made of.
+struct Accepted {
+    params: serde_json::Value,
+    inputs: Vec<Input>,
+    outputs: Vec<Output>,
+    callback: Option<Callback>,
+    timeout_secs: Option<u64>,
 }
 
 /// What the deliverer does next.
@@ -501,8 +515,18 @@ impl Engine {
             outputs,
             callback_url,
             callback_events,
+            timeout_secs,
         } = sub;
         let callback = self.callback(callback_url, callback_events)?;
+        if let Some(secs) = timeout_secs {
+            let cap = self.cfg.job_timeout.as_secs();
+            if secs == 0 || secs > cap {
+                return Err(EngineError::Refused(
+                    Refusal::TimeoutSecs,
+                    format!("timeout_secs must be 1 to {cap} (JOB_TIMEOUT_SECS), got {secs}"),
+                ));
+            }
+        }
         let size = serde_json::to_vec(&params)
             .map(|v| v.len())
             .unwrap_or(usize::MAX);
@@ -556,10 +580,15 @@ impl Engine {
             )));
         }
 
+        let job = Accepted {
+            params,
+            inputs,
+            outputs,
+            callback,
+            timeout_secs,
+        };
         let Some(key) = idempotency_key else {
-            let view = self
-                .create(tenant, params, inputs, outputs, callback, None)
-                .await?;
+            let view = self.create(tenant, job, None).await?;
             return Ok(Submitted {
                 view: self.with_secret(view),
                 replayed: false,
@@ -572,14 +601,19 @@ impl Engine {
         }
         let key_hash = sha256_hex(key.as_bytes());
         // Presigned URLs change on every resubmit, so only the names count
-        // (and, for a webhook, the states it asked for).
+        // (and, for a webhook, the states it asked for). What a submit gives
+        // beyond those counts only when given, so a key recorded before it
+        // existed still replays the same submit.
         let fingerprint = {
-            let ins: Vec<&str> = inputs.iter().map(|i| i.name.as_str()).collect();
-            let outs: Vec<&str> = outputs.iter().map(|o| o.name.as_str()).collect();
+            let ins: Vec<&str> = job.inputs.iter().map(|i| i.name.as_str()).collect();
+            let outs: Vec<&str> = job.outputs.iter().map(|o| o.name.as_str()).collect();
             let mut canonical =
-                serde_json::json!({ "params": params, "inputs": ins, "outputs": outs });
-            if let Some(cb) = &callback {
+                serde_json::json!({ "params": job.params, "inputs": ins, "outputs": outs });
+            if let Some(cb) = &job.callback {
                 canonical["callback_events"] = serde_json::json!(cb.events);
+            }
+            if let Some(secs) = job.timeout_secs {
+                canonical["timeout_secs"] = secs.into();
             }
             sha256_hex(&serde_json::to_vec(&canonical).expect("json serializes"))
         };
@@ -607,16 +641,7 @@ impl Engine {
                 Err(e) => return Err(e),
             }
         }
-        let view = self
-            .create(
-                tenant,
-                params,
-                inputs,
-                outputs,
-                callback,
-                Some(key_hash.clone()),
-            )
-            .await?;
+        let view = self.create(tenant, job, Some(key_hash.clone())).await?;
         let record = KeyRecord {
             job_id: view.id.clone(),
             fingerprint,
@@ -684,12 +709,16 @@ impl Engine {
     async fn create(
         self: &Arc<Self>,
         tenant: &str,
-        params: serde_json::Value,
-        inputs: Vec<Input>,
-        outputs: Vec<Output>,
-        callback: Option<Callback>,
+        job: Accepted,
         idempotency_key: Option<String>,
     ) -> Result<JobView, EngineError> {
+        let Accepted {
+            params,
+            inputs,
+            outputs,
+            callback,
+            timeout_secs,
+        } = job;
         let limit = self.cfg.max_queued_jobs + self.cfg.max_concurrent_jobs;
         if self.active.lock().unwrap().len() >= limit {
             return Err(EngineError::QueueFull);
@@ -718,6 +747,7 @@ impl Engine {
             has_log: false,
             callback,
             aborts: vec![],
+            timeout_secs,
         };
         let created_at = m.created_at;
         webhook::note(&mut m, JobState::Queued, created_at);
@@ -971,6 +1001,7 @@ impl Engine {
             queue_position: None,
             progress: None,
             progress_updated_at: None,
+            timeout_secs: m.timeout_secs,
             error: m.error.clone(),
             failure: m.failure.clone(),
             files: vec![],
@@ -1187,7 +1218,7 @@ impl Engine {
         let scratch = self.cfg.scratch_dir.clone();
         let job = PathBuf::from(id);
         // The timeout covers fetching inputs as well as the command.
-        let deadline = tokio::time::Instant::now() + self.cfg.job_timeout;
+        let deadline = tokio::time::Instant::now() + self.timeout_of(&m);
 
         // With JOB_USER, the job group must reach what the server creates for
         // the job, whatever the server's own umask: exact modes (see
@@ -1218,7 +1249,7 @@ impl Engine {
         };
         tokio::select! {
             r = prepared => if let Err(e) = r { return e.into() },
-            _ = tokio::time::sleep_until(deadline) => return self.timed_out(),
+            _ = tokio::time::sleep_until(deadline) => return self.timed_out(&m),
             _ = cancelled(cancel) => return Outcome::Cancelled,
         }
 
@@ -1416,7 +1447,7 @@ impl Engine {
             _ = tokio::time::sleep_until(deadline) => {
                 kill_tree(&mut child).await;
                 pgid.store(0, Ordering::SeqCst);
-                return Err(self.timed_out());
+                return Err(self.timed_out(m));
             }
             _ = cancelled(cancel) => {
                 kill_tree(&mut child).await;
@@ -1455,7 +1486,7 @@ impl Engine {
         let id = m.id.as_str();
         let mut worker = tokio::select! {
             w = pool.take() => w,
-            _ = tokio::time::sleep_until(deadline) => return Err(self.timed_out()),
+            _ = tokio::time::sleep_until(deadline) => return Err(self.timed_out(m)),
             _ = cancelled(cancel) => return Err(Outcome::Cancelled),
         };
         let pgid = self.active.lock().unwrap()[id].pgid.clone();
@@ -1492,7 +1523,7 @@ impl Engine {
                 pgid.store(0, Ordering::SeqCst);
                 worker.kill().await;
                 self.respawn(worker.slot);
-                return Err(self.timed_out());
+                return Err(self.timed_out(m));
             }
             _ = cancelled(cancel) => {
                 pgid.store(0, Ordering::SeqCst);
@@ -1529,12 +1560,18 @@ impl Engine {
         }
     }
 
-    fn timed_out(&self) -> Outcome {
+    /// How long the job may take to fetch its inputs and run its command:
+    /// its own `timeout_secs`, at most `JOB_TIMEOUT_SECS` (which may have
+    /// been lowered since it was submitted), and `JOB_TIMEOUT_SECS` without.
+    fn timeout_of(&self, m: &Manifest) -> Duration {
+        m.timeout_secs
+            .map_or(self.cfg.job_timeout, Duration::from_secs)
+            .min(self.cfg.job_timeout)
+    }
+
+    fn timed_out(&self, m: &Manifest) -> Outcome {
         Code::Timeout
-            .because(format!(
-                "timed out after {}s",
-                self.cfg.job_timeout.as_secs()
-            ))
+            .because(format!("timed out after {}s", self.timeout_of(m).as_secs()))
             .into()
     }
 

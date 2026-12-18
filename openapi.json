@@ -31,7 +31,7 @@
             }
           }
         },
-        "description": "A body that isn't valid JSON or doesn't match the schema, or a submit the server refuses (an input or output URL it won't fetch from, duplicate names, webhooks off, a bad `Idempotency-Key`)."
+        "description": "A body that isn't valid JSON or doesn't match the schema, or a submit the server refuses (an input or output URL it won't fetch from, duplicate names, webhooks off, a bad `Idempotency-Key`, a `timeout_secs` above `JOB_TIMEOUT_SECS`). A refusal programs can tell apart has a `failure` with its code (`jobcell.submit.timeout_secs`)."
       },
       "401": {
         "content": {
@@ -264,11 +264,22 @@
         "type": "object"
       },
       "Error": {
-        "description": "An error's body, whatever the status: `{\"error\": \"…\"}`.",
+        "description": "An error's body, whatever the status: `{\"error\": \"…\"}`, and for a refusal programs can tell apart, its `failure`.",
         "properties": {
           "error": {
             "description": "What went wrong, for people.",
             "type": "string"
+          },
+          "failure": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FailureSummary"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A refusal's code, for programs (see README, Refusals): `by` is `jobcell`, `code` one of its refusals' (never a job's), and `retryable` whether the same request may be taken later."
           }
         },
         "required": [
@@ -318,7 +329,7 @@
         "type": "object"
       },
       "FailureSummary": {
-        "description": "What a webhook carries of a failure: `by`, `code` and `retryable`. The rest (its message and details) is for `GET /jobs/{id}`.",
+        "description": "A failure's `by`, `code` and `retryable`: what a webhook carries of a failed job's (the rest, its message and details, is for `GET /jobs/{id}`), and what an error carries of a refusal (see README, Refusals).",
         "properties": {
           "by": {
             "$ref": "#/components/schemas/By"
@@ -571,6 +582,15 @@
           "state": {
             "$ref": "#/components/schemas/JobState"
           },
+          "timeout_secs": {
+            "description": "The job's own timeout, if it was submitted with one (`timeout_secs`): how long it may take to fetch its inputs and run its command. A job without one has `JOB_TIMEOUT_SECS`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "urls_expire_at": {
             "description": "When the presigned URLs (`files[].url`, `log_url`) stop working (unix seconds). Get the job again for fresh ones.",
             "format": "uint64",
@@ -786,6 +806,16 @@
           "params": {
             "default": null,
             "description": "Any JSON, handed to the job as it is (`$JOB_PARAMS`). At most `MAX_PARAMS_BYTES`."
+          },
+          "timeout_secs": {
+            "default": null,
+            "description": "The job's own timeout, in seconds: how long it may take to fetch its inputs and run its command, 1 to `JOB_TIMEOUT_SECS` (which a job without one has). Above that, a `400` (`jobcell.submit.timeout_secs`).",
+            "format": "uint64",
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "type": "object"
