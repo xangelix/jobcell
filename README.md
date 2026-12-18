@@ -35,7 +35,7 @@ All endpoints except `/healthz` require `Authorization: Bearer <api key>` (`/ope
 | Method | Path | Description |
 |---|---|---|
 | `POST` | `/jobs` | Body `{"params": <any JSON>, "inputs": [{"name": "audio.flac", "url": "https://…"}], "outputs": [{"name": "clip.mp4", "url": "https://…"}], "callback_url": "https://…", "callback_events": ["succeeded", "failed"]}`, all optional (params max `MAX_PARAMS_BYTES`, at most `MAX_INPUTS` inputs). An output may carry a `multipart` upload instead of its `url`: see [Large outputs](#large-outputs). Returns `202` with the job, or `503` + `Retry-After` when the queue is full. With an `Idempotency-Key` header, see [Idempotency](#idempotency). With a `callback_url`, see [Webhooks](#webhooks): the response carries the job's `callback_secret`. A body must arrive within 60 s. Bodies being read and handled are bounded the way webhook slots are: each tenant has room of its own for one body at the size limit, and a share of room for four more shared by all tenants, so no tenant or group of tenants can keep another from submitting, and all bodies together are at most (tenants + 4) at the limit. One that doesn't fit now is a `503` with `Retry-After`. |
-| `GET` | `/jobs/{id}?wait=N` | Job status. If the job is still in progress, `wait` long-polls for up to N seconds (capped at `MAX_WAIT_SECS`) until the state changes. A running job shows its latest `progress`. Once `succeeded`, the response contains presigned `files[].url`. A `failed` job has `error`, and `failure` when it has one (see [Failures](#failures)). Both have `log_url`. A job with a `callback_url` shows its `callback_events` and each webhook delivery's status under `deliveries`. |
+| `GET` | `/jobs/{id}?wait=N` | Job status. If the job is still in progress, `wait` long-polls for up to N seconds (capped at `MAX_WAIT_SECS`) until the state changes. A running job shows its `progress`, and when that last changed (see [Progress](#progress)). Once `succeeded`, the response contains presigned `files[].url`. A `failed` job has `error`, and `failure` when it has one (see [Failures](#failures)). Both have `log_url`. A job with a `callback_url` shows its `callback_events` and each webhook delivery's status under `deliveries`. |
 | `GET` | `/status` | This instance's capacity: `{"instance", "slots", "running", "queued", "max_queued"}`. For clients choosing between instances. |
 | `GET` | `/jobs` | The caller's unexpired jobs, newest first. No URLs. |
 | `DELETE` | `/jobs/{id}` | Queued or running: kills the job and deletes it (`202`); the job always ends cancelled, whatever it was doing (uploading its results or its log included). Finished: deletes its results now (`204`), and so for a job just being recorded as finished, once it is. |
@@ -101,6 +101,28 @@ Send `Idempotency-Key: <any string up to 255 chars>` with `POST /jobs` to make r
 A typical client derives the key from what the job is for (`video:ABCD:asr:run-3`), so a client that crashes between submitting and recording the job id can simply submit again.
 
 Presigned URLs are minted on every `GET`. They last `PRESIGN_TTL_SECS`, never longer than the job's `expires_at`. If a URL goes stale, call `GET` again for a fresh one. Another tenant's job looks exactly like a missing one (`404`).
+
+### Progress
+
+A running job reports its progress by writing JSON to `$JOB_PROGRESS` (see [The job contract](#the-job-contract)). The server reads that file once a second while the job runs, and shows what it holds as the job's `progress`, with `progress_updated_at`: when the progress last changed (unix seconds), as the server saw it. A job that writes the same progress again hasn't changed it, so a client can tell a slow job (its progress moves, however slowly) from a stalled one (`progress_updated_at` stays where it was).
+
+```json
+"progress": {"message": "encoding", "done": 3, "total": 12, "unit": "files", "fraction": 0.25, "stage": "pass 2"},
+"progress_updated_at": 1797046860
+```
+
+The progress is the job's own JSON, but for these fields of an object, which are typed (`Progress` in [`openapi.json`](openapi.json)):
+
+| Field | |
+|---|---|
+| `done`, `total` | Non-negative integers (a whole number written as `5.0` reads as `5`), `done` at most `total`. |
+| `unit` | What they count: a short token such as `bytes`, `files` or `items` (1 to 32 of `[A-Za-z0-9_.-]`). |
+| `fraction` | A number from 0 to 1. With both `done` and `total`, and `total` above 0, the server works it out, `done / total`, and shows that, whatever the job wrote: a client has one number to draw, and there is no `percent`. |
+| `message` | A string, for people. |
+
+- Every other field is the job's, passed through as it is (`stage` above), and so is a progress that isn't an object.
+- A typed field that is `null` counts as absent. One that isn't what its type says is left out (with `done` above `total`, both are), and the server logs one line that says which field and why, never any of the progress. The job never fails over its progress. A file that isn't valid JSON shows no progress.
+- While the server fetches a job's inputs, before its command runs, the progress is the fetch's, in bytes: `{"message": "fetching input 1/2 (audio.flac)", "done": 52428800, "total": 209715200, "unit": "bytes", "fraction": 0.25}` (`total` once the input's length is known).
 
 ### Failures
 
@@ -250,7 +272,7 @@ It needs a key by default because the document is a map of the API for whoever r
 | `$JOB_PARAMS` | Path to `params.json` (the request's `params`). |
 | `$JOB_INPUT_DIR` | The request's `inputs`, already fetched, as `$JOB_INPUT_DIR/{name}`. |
 | `$JOB_OUTPUT_DIR` | Every regular file in here (recursively) is uploaded as a result. Links, FIFOs and devices are skipped, and a directory is entered only if it is one, not a link to one. |
-| `$JOB_PROGRESS` | Optional: write JSON here (write a temp file, then rename over it) and `GET /jobs/{id}` shows it as `progress` while the job runs, e.g. `{"message": "transcribing", "fraction": 0.4}`. A regular file of at most 16 KiB; anything else is ignored. |
+| `$JOB_PROGRESS` | Optional: write JSON here (write a temp file, then rename over it) and `GET /jobs/{id}` shows it as `progress` while the job runs, e.g. `{"message": "transcribing", "done": 4, "total": 10, "unit": "minutes"}` or `{"message": "transcribing", "fraction": 0.4}` (see [Progress](#progress)). A regular file of at most 16 KiB, read once a second; anything else is ignored. |
 | `$JOB_ERROR_FILE` | Optional: on failure, write a short reason here and it becomes the job's `error` (instead of just the exit status). A regular file of at most 16 KiB, like `$JOB_PROGRESS`. |
 | `$JOB_FAILURE` | Optional: on failure, write JSON here to say what went wrong for programs, e.g. `{"code": "input.invalid", "retryable": false}`, and it becomes the job's `failure` (see [Failures](#failures)). Read only when the job fails on its own. A regular file of at most 16 KiB, like `$JOB_PROGRESS`. |
 | `$JOB_ID`, `$JOB_TENANT`, `$JOB_ATTEMPT` | |
