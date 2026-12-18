@@ -385,29 +385,33 @@ async fn delete_job(req: HttpRequest) -> HttpResponse {
     }
 }
 
+/// The routes, as one table: each path with its methods and their handlers.
+/// Paths use ntex's `{name}` segments.
+macro_rules! routes {
+    ($($path:literal => { $($method:ident: $handler:expr),+ $(,)? }),+ $(,)?) => {
+        /// Adds every route to an app: the server's, or a test's.
+        /// `POST /jobs` reads its body itself, after authenticating
+        /// (`read_body`); no other route takes one.
+        pub(crate) fn configure(cfg: &mut web::ServiceConfig) {
+            $(cfg.service(web::resource($path)$(.route(web::$method().to($handler)))+);)+
+        }
+    };
+}
+
+routes! {
+    "/healthz" => { get: async || "ok" },
+    "/status" => { get: status },
+    "/jobs" => { post: submit, get: list_jobs },
+    "/jobs/{id}" => { get: get_job, delete: delete_job },
+}
+
 pub async fn serve(listen: &str) -> std::io::Result<()> {
     let cfg = &engine().cfg;
-    web::HttpServer::new(async move |_| {
-        // `POST /jobs` reads its body itself, after authenticating
-        // (`read_body`); no other route takes one.
-        web::App::new()
-            .service(web::resource("/healthz").route(web::get().to(async || "ok")))
-            .service(web::resource("/status").route(web::get().to(status)))
-            .service(
-                web::resource("/jobs")
-                    .route(web::post().to(submit))
-                    .route(web::get().to(list_jobs)),
-            )
-            .service(
-                web::resource("/jobs/{id}")
-                    .route(web::get().to(get_job))
-                    .route(web::delete().to(delete_job)),
-            )
-    })
-    .bind(listen, ntex::SharedCfg::default())?
-    .workers(cfg.http_workers)
-    .run()
-    .await
+    web::HttpServer::new(async move |_| web::App::new().configure(configure))
+        .bind(listen, ntex::SharedCfg::default())?
+        .workers(cfg.http_workers)
+        .run()
+        .await
 }
 
 #[cfg(test)]
