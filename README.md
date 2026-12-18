@@ -34,7 +34,7 @@ All endpoints except `/healthz` require `Authorization: Bearer <api key>` (`/ope
 
 | Method | Path | Description |
 |---|---|---|
-| `POST` | `/jobs` | Body `{"params": <any JSON>, "inputs": [{"name": "audio.flac", "url": "https://…"}], "outputs": [{"name": "clip.mp4", "url": "https://…"}], "callback_url": "https://…", "callback_events": ["succeeded", "failed"], "timeout_secs": 3600, "labels": {"env": "prod"}}`, all optional (params max `MAX_PARAMS_BYTES`, at most `MAX_INPUTS` inputs). An output may carry a `multipart` upload instead of its `url`: see [Large outputs](#large-outputs). `timeout_secs` gives the job a timeout of its own, 1 to `JOB_TIMEOUT_SECS` (the timeout of a job without one), shown in its view; above that it is a `400` (see [Refusals](#refusals)). `labels` are the caller's own (see [Labels](#labels)). Returns `202` with the job, or `503` + `Retry-After` when the queue is full, or `429` + `Retry-After` when the caller's tenant has `MAX_QUEUED_JOBS_PER_TENANT` jobs queued (see [Refusals](#refusals)). With an `Idempotency-Key` header, see [Idempotency](#idempotency). With a `callback_url`, see [Webhooks](#webhooks): the response carries the job's `callback_secret`. A body must arrive within 60 s. Bodies being read and handled are bounded the way webhook slots are: each tenant has room of its own for one body at the size limit, and a share of room for four more shared by all tenants, so no tenant or group of tenants can keep another from submitting, and all bodies together are at most (tenants + 4) at the limit. One that doesn't fit now is a `503` with `Retry-After`. |
+| `POST` | `/jobs` | Body `{"params": <any JSON>, "inputs": [{"name": "audio.flac", "url": "https://…"}], "outputs": [{"name": "clip.mp4", "url": "https://…"}], "callback_url": "https://…", "callback_events": ["succeeded", "failed"], "timeout_secs": 3600, "labels": {"env": "prod"}}`, all optional (params max `MAX_PARAMS_BYTES`, at most `MAX_INPUTS` inputs). An output may carry a `multipart` upload instead of its `url`: see [Large outputs](#large-outputs). `timeout_secs` gives the job a timeout of its own, 1 to `JOB_TIMEOUT_SECS` (the timeout of a job without one), shown in its view; above that it is a `400` (see [Refusals](#refusals)). `labels` are the caller's own (see [Labels](#labels)). Returns `202` with the job, or `503` + `Retry-After` when the queue is full, or `429` + `Retry-After` when the caller's tenant has `MAX_QUEUED_JOBS_PER_TENANT` jobs queued (see [Refusals](#refusals)). With an `Idempotency-Key` header, see [Idempotency](#idempotency); with `traceparent` (and `tracestate`), see [Trace context](#trace-context). With a `callback_url`, see [Webhooks](#webhooks): the response carries the job's `callback_secret`. A body must arrive within 60 s. Bodies being read and handled are bounded the way webhook slots are: each tenant has room of its own for one body at the size limit, and a share of room for four more shared by all tenants, so no tenant or group of tenants can keep another from submitting, and all bodies together are at most (tenants + 4) at the limit. One that doesn't fit now is a `503` with `Retry-After`. |
 | `GET` | `/jobs/{id}?wait=N` | Job status. If the job is still in progress, `wait` long-polls for up to N seconds (capped at `MAX_WAIT_SECS`) until the state changes; with `&wake=progress`, until the state or the progress changes (`wake=state` is the default; any other value is a `400`). A running job shows its `progress`, and when that last changed (see [Progress](#progress)). Once `succeeded`, the response contains presigned `files[].url`. A `failed` job has `error`, and `failure` when it has one (see [Failures](#failures)). Both have `log_url`. A job with a `callback_url` shows its `callback_events` and each webhook delivery's status under `deliveries`. |
 | `GET` | `/status` | This instance's capacity: `{"instance", "slots", "running", "queued", "max_queued"}`. For clients choosing between instances. |
 | `GET` | `/jobs` | The caller's unexpired jobs, newest first. No URLs. Filters (`state`, `created_after`, `created_before`, `label`) and pages (`limit`, `cursor`): see [Listing](#listing). |
@@ -163,6 +163,22 @@ curl -s -H "Authorization: Bearer $KEY" "localhost:8080/jobs?state=failed&label=
 - `next_cursor` is `null` on the last page. A page that is full while jobs are left that may match has one, so the page after it may be empty.
 - A filter that isn't valid (an unknown state, a bound that isn't a unix second, a `label` that isn't `key:value`), a `limit` out of range, or a parameter that takes one value given twice, is a `400` (`jobcell.query.invalid`, see [Refusals](#refusals)). Other parameters are passed over, as before.
 
+### Trace context
+
+`POST /jobs` takes a [W3C Trace Context](https://www.w3.org/TR/trace-context/) `traceparent` header, and its `tracestate`, so a job joins the trace of whatever submitted it:
+
+```sh
+curl -s -H "Authorization: Bearer $KEY" -H "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" \
+  -d '{"params": {}}' localhost:8080/jobs
+```
+
+- The job keeps it (in its manifest, so a re-run after a restart has it too), and its command gets it as `$TRACEPARENT` and `$TRACESTATE` (a worker, in the job's request), which OpenTelemetry's SDKs read as a parent context.
+- Its webhooks send it, as `traceparent` and `tracestate` headers (see [Webhooks](#webhooks)).
+- The server's log lines for the job, its webhooks and its restarts carry its `trace_id`.
+- jobcell makes no spans and exports nothing: it passes the context on as the caller gave it.
+
+It is checked as the recommendation says: a `traceparent` is one header line, a version of two lowercase hex digits but `ff`, and, for version `00`, exactly `00-<32 hex>-<16 hex>-<2 hex>`, the trace and parent ids not all zeros (a later version is read the same way over its first 55 characters). A `tracestate` (its lines joined) is at most 512 characters and 32 `key=value` members, in the recommendation's grammar, no key twice. Also as the recommendation says, one that isn't valid is ignored, never refused, so tracing can't break a submit: without a valid `traceparent`, the job has no trace context (and its `tracestate` is dropped too); a `tracestate` that isn't valid is dropped alone. The server logs a line that says why, never the value. A job without a trace context gets neither variable, even if the server's own environment has one.
+
 ### Failures
 
 A `failed` job's `error` says what went wrong for people. Its `failure`, when it has one, says it for programs, next to `error` in `GET /jobs/{id}` (and `GET /jobs`):
@@ -252,6 +268,8 @@ webhook-signature: v1,ZYYR1niOt83WJp6s+YWFu50XiImg+5wzQKTzKvm7Xz0=
 {"type":"job.succeeded","timestamp":"2026-12-12T03:41:40Z","data":{"id":"default.0193f2a4-7c1e-7b3a-9e55-2f0d4c8b6a11","state":"succeeded","error":null,"created_at":1797046800,"updated_at":1797046900}}
 ```
 
+A job submitted with a trace context also has `traceparent` (and `tracestate`) headers, as the submit gave them (see [Trace context](#trace-context)); they are not signed.
+
 The body is a thin envelope: `type` is `job.<state>`, `timestamp` (RFC 3339) is when the job reached the state, and `data` holds the job's `id`, `state`, `error` (set for `failed`), `failure` (only for `failed`, and only if the job has one: its `by`, `code` and `retryable`, as in `"failure":{"by":"job","code":"input.invalid","retryable":false}`; see [Failures](#failures)), `created_at` and `updated_at` (unix seconds, like the rest of the API), and `labels` (only if the job has some; see [Labels](#labels)). It has no outputs, no URLs, and no failure's message or details: call `GET /jobs/{id}` for those. `webhook-timestamp` is the time of the attempt, so a retry carries a new one; the body and the `webhook-id` stay the same.
 
 **Verifying a delivery** (any Standard Webhooks library does all of this):
@@ -336,6 +354,7 @@ It needs a key by default because the document is a map of the API for whoever r
 | `$JOB_ERROR_FILE` | Optional: on failure, write a short reason here and it becomes the job's `error` (instead of just the exit status). A regular file of at most 16 KiB, like `$JOB_PROGRESS`. |
 | `$JOB_FAILURE` | Optional: on failure, write JSON here to say what went wrong for programs, e.g. `{"code": "input.invalid", "retryable": false}`, and it becomes the job's `failure` (see [Failures](#failures)). Read only when the job fails on its own. A regular file of at most 16 KiB, like `$JOB_PROGRESS`. |
 | `$JOB_ID`, `$JOB_TENANT`, `$JOB_ATTEMPT` | |
+| `$TRACEPARENT`, `$TRACESTATE` | The job's W3C trace context, if its submit gave a valid one (see [Trace context](#trace-context)); otherwise neither is set. |
 | stdout + stderr | Captured to `job.log` and exposed as `log_url`. A log longer than `LOG_MAX_BYTES` (64 MiB) keeps its first and last halves of that, with a note between them of how much was left out. It is uploaded within the upload phase's deadline (`UPLOAD_TIMEOUT_SECS`): past it, the job keeps no log. |
 | exit code | `0` = succeeded; anything else = failed. |
 | signals | `SIGTERM` to the whole process group on cancel, timeout, or shutdown. `SIGKILL` 15s later. |
@@ -347,11 +366,12 @@ By default `JOB_COMMAND` runs once per job. For jobs with expensive setup (a mod
 ```text
 worker -> server  {"ready": true}                                    once, when it can take jobs
 server -> worker  {"id": …, "tenant": …, "attempt": 1, "work_dir": …, "params": …,
-                   "input_dir": …, "output_dir": …, "progress": …, "error_file": …}
+                   "input_dir": …, "output_dir": …, "progress": …, "error_file": …,
+                   "traceparent": …, "tracestate": …}
 worker -> server  {"ok": true}  or  {"ok": false, "error": "why", "failure": {…}}   after each job
 ```
 
-The request's paths mean what the per-job env vars mean. A failed job's reply may carry its `failure`, the object a one-shot job writes to `$JOB_FAILURE` (see [Failures](#failures)); a worker gives it here, and its work dir's `failure.json` isn't read. A worker gets `$JOB_WORKER_SLOT` (0, 1, …) instead of per-job env vars, runs one job at a time, and should exit when its stdin closes. Stdout lines that aren't protocol messages are logged rather than parsed, and stderr goes to the running job's `job.log` (or the server's log between jobs). Cancelling or timing out a job kills its worker; a worker that dies mid-job fails that job; either way a fresh worker replaces it (with backoff if it keeps failing to start). `GET /status` reports `idle_workers`, and `WORKER_READY_TIMEOUT_SECS` (default 1800) bounds how long a worker may take to say it's ready. [examples/example-job.rs](examples/example-job.rs) speaks both modes.
+The request's paths mean what the per-job env vars mean, and so do `traceparent` and `tracestate` (only in a request for a job that has them). A failed job's reply may carry its `failure`, the object a one-shot job writes to `$JOB_FAILURE` (see [Failures](#failures)); a worker gives it here, and its work dir's `failure.json` isn't read. A worker gets `$JOB_WORKER_SLOT` (0, 1, …) instead of per-job env vars, runs one job at a time, and should exit when its stdin closes. Stdout lines that aren't protocol messages are logged rather than parsed, and stderr goes to the running job's `job.log` (or the server's log between jobs). Cancelling or timing out a job kills its worker; a worker that dies mid-job fails that job; either way a fresh worker replaces it (with backoff if it keeps failing to start). `GET /status` reports `idle_workers`, and `WORKER_READY_TIMEOUT_SECS` (default 1800) bounds how long a worker may take to say it's ready. [examples/example-job.rs](examples/example-job.rs) speaks both modes.
 
 The job's environment is the server's minus `API_KEYS` and every `S3_*`, `CALLBACK_*` and `RUSTFS_*` variable, and the job can't read the server's own environment through `/proc` either; [Security](#security) says what a job can still reach. A job can be re-run after a server restart, so jobs must be safe to repeat from scratch. [examples/example-job.rs](examples/example-job.rs) is a demo job (the default `JOB_COMMAND` in the image; `cargo build --example example-job`). It writes N random files and logs their SHA-256. Params: `size_mb`, `files`, `sleep`, `fail` (`true`, or a number standing for a tool's exit status, which it maps to a failure code such as `input.invalid`).
 
