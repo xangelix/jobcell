@@ -2,7 +2,7 @@
 //!
 //! Built in tests only: the schemas come from the API's own types
 //! (schemars, a dev-dependency), and the paths, parameters, responses and
-//! security are written here. Two checks keep the document true:
+//! security are written here. Three checks keep the document true:
 //!
 //! - [`the_committed_document_is_current`]: `openapi.json` is exactly what
 //!   this module builds. `JOBCELL_WRITE_OPENAPI=1 cargo test openapi`
@@ -10,6 +10,14 @@
 //! - [`the_routes_are_the_documented_operations`]: the router's routes
 //!   ([`crate::http::ROUTES`], from the same table as the router itself) are
 //!   exactly the document's operations, both ways.
+//! - `contract::the_server_keeps_the_document` (in `openapi/contract.rs`):
+//!   a run through the API, on the real router and engine, in which every
+//!   answer's status, headers and body must be ones the document declares
+//!   for its operation, every accepted request must match its schema, every
+//!   webhook must match the document's, and every declared status must be
+//!   seen (but the few `UNSEEN` names, each with its reason).
+
+mod contract;
 
 use schemars::generate::{SchemaGenerator, SchemaSettings};
 use schemars::transform::RecursiveTransform;
@@ -455,4 +463,36 @@ fn a_description_joins_only_wrapped_lines() {
         schema.get("description"),
         Some(&json!("One sentence.\n\nA list:\n- one\n- two"))
     );
+}
+
+/// Every example in the document is valid for its schema, and a submit
+/// example is one the server's own type reads.
+#[test]
+fn the_examples_hold() {
+    let doc = document();
+    let mut spec = contract::Spec::new(doc.clone());
+    let body = &doc["paths"]["/jobs"]["post"]["requestBody"]["content"]["application/json"];
+    let examples = body["examples"].as_object().expect("submit examples");
+    assert!(!examples.is_empty());
+    for (name, example) in examples {
+        let value = &example["value"];
+        spec.validate_at(
+            &[
+                "paths",
+                "/jobs",
+                "post",
+                "requestBody",
+                "content",
+                "application/json",
+                "schema",
+            ],
+            value,
+        )
+        .unwrap_or_else(|e| panic!("submit example {name}: {e}"));
+        serde_json::from_value::<SubmitBody>(value.clone())
+            .unwrap_or_else(|e| panic!("submit example {name} doesn't parse: {e}"));
+    }
+    let id = &doc["components"]["parameters"]["JobId"];
+    let canonical = crate::job::parse_id("default", id["example"].as_str().unwrap());
+    assert_eq!(canonical.as_deref(), id["example"].as_str());
 }

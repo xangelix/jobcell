@@ -31,7 +31,9 @@ url = "2"
 uuid = { version = "1.29.3", features = ["v7"] }
 [dev-dependencies]
 # The API's OpenAPI document (src/openapi.rs, tests only): its schemas come
-# from the API's own types.
+# from the API's own types, and the contract run validates what the server
+# answers against them (JSON Schema 2020-12, OpenAPI 3.1's dialect).
+boon = "0.6.1"
 schemars = { version = "1.2.3", default-features = false, features = ["derive", "std"] }
 # A TLS receiver for the webhook tests (aws-lc-rs is on in the graph already).
 rustls = { version = "0.23", default-features = false, features = ["std", "aws-lc-rs"] }
