@@ -30,7 +30,7 @@ curl -s -H "Authorization: Bearer $KEY" "localhost:8080/jobs/default.7c0f…?wai
 
 ## API
 
-All endpoints except `/healthz` require `Authorization: Bearer <api key>` (`/openapi.json` too, unless `OPENAPI_ENDPOINT=public`). The API, its webhook included, is described in [`openapi.json`](openapi.json) (OpenAPI 3.1, also served at `GET /openapi.json`; see [OpenAPI document](#openapi-document)).
+All endpoints except `/healthz` and `/readyz` require `Authorization: Bearer <api key>` (`/openapi.json` too, unless `OPENAPI_ENDPOINT=public`). The API, its webhook included, is described in [`openapi.json`](openapi.json) (OpenAPI 3.1, also served at `GET /openapi.json`; see [OpenAPI document](#openapi-document)).
 
 | Method | Path | Description |
 |---|---|---|
@@ -41,6 +41,7 @@ All endpoints except `/healthz` require `Authorization: Bearer <api key>` (`/ope
 | `DELETE` | `/jobs/{id}` | Queued or running: kills the job and deletes it (`202`); the job always ends cancelled, whatever it was doing (uploading its results or its log included). Finished: deletes its results now (`204`), and so for a job just being recorded as finished, once it is. |
 | `GET` | `/openapi.json` | The API's OpenAPI document: [`openapi.json`](openapi.json) as committed, as `application/json`. Needs a key by default; `OPENAPI_ENDPOINT` makes it public or turns it off (see [OpenAPI document](#openapi-document)). |
 | `GET` | `/healthz` | Liveness. |
+| `GET` | `/readyz` | Readiness: `200 {"ready": true}` when the instance can take and finish jobs, `503 {"ready": false, "reason": …}` when it can't. No key needed. See [Readiness](#readiness). |
 
 States: `queued → running → uploading → succeeded | failed`. A cancelled job is deleted, so it becomes `404`.
 
@@ -314,6 +315,22 @@ Callback URLs come from tenants, so the server guards them more strictly than in
 
 **Plain http** goes only to allowlisted targets (a listed host name, or an address literal in a listed CIDR), and only with `CALLBACK_ALLOW_HTTP=true`. The tradeoff: the signature still stops forged or altered deliveries, but anyone on the network path can read them (job ids, states, error text, the URL's token) and replay one within the receiver's timestamp tolerance (dedupe by `webhook-id` defeats that). Use it only on a network you trust, such as the same host or a private overlay.
 
+### Readiness
+
+`GET /healthz` says the server is up (liveness: restart it if not). `GET /readyz` says whether it can take jobs and finish them now (readiness: send it work, or don't). It answers `200 {"ready": true}`, or `503` with one of these reasons:
+
+| `reason` | |
+|---|---|
+| `draining` | It is stopping: it was sent `SIGTERM`, `SIGINT` or `SIGQUIT`, and finishes the requests it has. |
+| `scratch_missing` | `SCRATCH_DIR` isn't there, or isn't a directory. |
+| `scratch_not_writable` | The server can't write to `SCRATCH_DIR`. |
+| `store_unreachable` | The object store didn't answer the probe: a network error, a `5xx` or `429`, or nothing within 5 s. |
+| `store_refused` | The object store answered, but didn't take the probe's write (a `403`, a missing bucket). |
+
+- **The store check** writes one small object, `health/{instance}`, rewritten in place: jobs need a store they can write, not only one that answers. It is made at most once every 10 seconds; probes in between get its answer, and probes that come at once share one check, so however often they come, the store sees at most one write in 10 s. The store's own error goes to the server's log, never to the answer.
+- **A full queue is still ready**: a submit then gets its `503` or `429` (see [Refusals](#refusals)), but the instance's jobs must still be reachable by their ids. Use `GET /status` for capacity.
+- **No key**, like `/healthz`: probes (a load balancer's, an orchestrator's) carry none, and the answer says nothing but the words above.
+
 ### OpenAPI document
 
 [`openapi.json`](openapi.json) describes the whole API: the Bearer scheme; every operation, with its parameters (`wait`, `Idempotency-Key`), each status it answers, and that answer's headers (`Retry-After`, `Idempotent-Replayed`) and body (every error is `{"error": "…"}`); and the webhook, under `webhooks`, with its signature headers and body. Generate clients and types, or browse it, with tools that read OpenAPI 3.1: openapi-typescript, openapi-generator, openapi-python-client, Swagger UI, Redoc. It is 3.1 only, so tools that read only 3.0 (progenitor, and others built on the `openapiv3` crate) can't read it. CI keeps each run's file as its `openapi.json` artifact.
@@ -411,7 +428,8 @@ jobcell bucket
 │   ├── manifest.json     job state (webhook deliveries included), rewritten on every transition
 │   ├── job.log
 │   └── files/{name}      uploaded before the final manifest is written
-└── keys/{instance}/{tenant}/{sha256(key)}.json   Idempotency-Key -> job id
+├── keys/{instance}/{tenant}/{sha256(key)}.json   Idempotency-Key -> job id
+└── health/{instance}     GET /readyz's write, rewritten in place
 ```
 
 - **Auth.** `API_KEYS="tenant:key,…"` comes from the environment and is held in memory as `sha256(key) → tenant`. The object prefix uses the **tenant name, not the key**. Presigned URLs contain the object path, so putting the key in the path would hand it to anyone who receives a download link. Job IDs are UUIDv7s: random, but for their first 48 bits, the time they were made in milliseconds (see [Listing](#listing)).
