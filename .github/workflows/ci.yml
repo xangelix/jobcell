@@ -71,6 +71,14 @@ jobs:
           rustup default "$RUST_TOOLCHAIN"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --locked
+      # The API's OpenAPI document, which the tests above just held to the code: the committed
+      # file, kept with the run (as the file itself, not zipped).
+      - name: Keep openapi.json
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: openapi.json
+          archive: false
+          if-no-files-found: error
 
   deny:
     name: cargo-deny
