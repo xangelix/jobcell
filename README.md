@@ -30,7 +30,7 @@ curl -s -H "Authorization: Bearer $KEY" "localhost:8080/jobs/default.7c0f…?wai
 
 ## API
 
-All endpoints except `/healthz` require `Authorization: Bearer <api key>`. The API, its webhook included, is described in [`openapi.json`](openapi.json) (OpenAPI 3.1; see [OpenAPI document](#openapi-document)).
+All endpoints except `/healthz` require `Authorization: Bearer <api key>` (`/openapi.json` too, unless `OPENAPI_ENDPOINT=public`). The API, its webhook included, is described in [`openapi.json`](openapi.json) (OpenAPI 3.1, also served at `GET /openapi.json`; see [OpenAPI document](#openapi-document)).
 
 | Method | Path | Description |
 |---|---|---|
@@ -39,6 +39,7 @@ All endpoints except `/healthz` require `Authorization: Bearer <api key>`. The A
 | `GET` | `/status` | This instance's capacity: `{"instance", "slots", "running", "queued", "max_queued"}`. For clients choosing between instances. |
 | `GET` | `/jobs` | The caller's unexpired jobs, newest first. No URLs. |
 | `DELETE` | `/jobs/{id}` | Queued or running: kills the job and deletes it (`202`); the job always ends cancelled, whatever it was doing (uploading its results or its log included). Finished: deletes its results now (`204`), and so for a job just being recorded as finished, once it is. |
+| `GET` | `/openapi.json` | The API's OpenAPI document: [`openapi.json`](openapi.json) as committed, as `application/json`. Needs a key by default; `OPENAPI_ENDPOINT` makes it public or turns it off (see [OpenAPI document](#openapi-document)). |
 | `GET` | `/healthz` | Liveness. |
 
 States: `queued → running → uploading → succeeded | failed`. A cancelled job is deleted, so it becomes `404`.
@@ -225,6 +226,20 @@ JOBCELL_WRITE_OPENAPI=1 cargo test openapi
 
 `info.version` is the crate's version, so a version bump regenerates the file too, in the same commit (the test fails until it does).
 
+**`GET /openapi.json`** serves the same file: the committed one, built into the binary, so a running server serves exactly the document of its own version (the contract run checks it byte for byte, and each setting below). It is served as `application/json`, which every tool above reads: they tell an OpenAPI document by its `openapi` field, not by a media type. Point a tool at it with a key, or fetch it:
+
+```sh
+curl -s -H "Authorization: Bearer $KEY" localhost:8080/openapi.json
+```
+
+`OPENAPI_ENDPOINT` says who may get it, and a value other than these three refuses to start:
+
+- `auth` (the default): callers with an API key, checked as on every other route. No key, or a key the server doesn't know, is a `401`.
+- `public`: anyone who reaches the port. No key is needed, and a key sent is not checked.
+- `off`: no one. The server has no such route, so the path answers `404`, as any path it doesn't know does.
+
+It needs a key by default because the document is a map of the API for whoever reaches the port: every route, parameter and limit, and the server's version (`info.version`), which tells a scanner which release it runs. Keyed, it is no more open than the API it describes. It holds no secret (it is the file in this repository: no key, tenant or instance name), so `public` suits a server whose callers fetch it without a key, such as a browser or a docs page; `off` suits one that keeps its document elsewhere.
+
 ## The job contract
 
 `JOB_COMMAND` is executed directly (no shell, no argument interpolation), with:
@@ -387,6 +402,7 @@ Any other way to give the server those capabilities works too (file capabilities
 | `CALLBACK_TIMEOUT_SECS` | `15` | Bound on one webhook request, connect to last byte (1 to 300). |
 | `CALLBACK_MAX_PENDING` | `MAX_QUEUED_JOBS` + `MAX_CONCURRENT_JOBS` | Finished or cancelled jobs whose webhooks are still being delivered, at most; past it, a submit with a `callback_url` is a `503`. |
 | `CALLBACK_MAX_PENDING_PER_TENANT` | `CALLBACK_MAX_PENDING` divided by the tenants in `API_KEYS` | The same, per tenant: by default each tenant's fair share, so no group of tenants smaller than all of them can take all the room. |
+| `OPENAPI_ENDPOINT` | `auth` | Who may `GET /openapi.json`: `auth` (callers with an API key), `public` (anyone, no key) or `off` (no one: the path is unknown, `404`). See [OpenAPI document](#openapi-document). |
 | `HTTP_WORKERS` | `2` | ntex worker threads. Request handling is light; all I/O runs on a separate runtime. |
 | `LISTEN_ADDR` | `0.0.0.0:8080` | |
 | `RUST_LOG` | `info` | |
