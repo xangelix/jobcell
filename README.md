@@ -30,7 +30,7 @@ curl -s -H "Authorization: Bearer $KEY" "localhost:8080/jobs/default.7c0f…?wai
 
 ## API
 
-All endpoints except `/healthz` and `/readyz` require `Authorization: Bearer <api key>` (`/openapi.json` too, unless `OPENAPI_ENDPOINT=public`). The API, its webhook included, is described in [`openapi.json`](openapi.json) (OpenAPI 3.1, also served at `GET /openapi.json`; see [OpenAPI document](#openapi-document)).
+All endpoints except `/healthz` and `/readyz` require `Authorization: Bearer <api key>` (`/openapi.json` and `/metrics` too, unless `OPENAPI_ENDPOINT` or `METRICS_ENDPOINT` is `public`). The API, its webhook included, is described in [`openapi.json`](openapi.json) (OpenAPI 3.1, also served at `GET /openapi.json`; see [OpenAPI document](#openapi-document)).
 
 | Method | Path | Description |
 |---|---|---|
@@ -40,6 +40,7 @@ All endpoints except `/healthz` and `/readyz` require `Authorization: Bearer <ap
 | `GET` | `/jobs` | The caller's unexpired jobs, newest first. No URLs. Filters (`state`, `created_after`, `created_before`, `label`) and pages (`limit`, `cursor`): see [Listing](#listing). |
 | `DELETE` | `/jobs/{id}` | Queued or running: kills the job and deletes it (`202`); the job always ends cancelled, whatever it was doing (uploading its results or its log included). Finished: deletes its results now (`204`), and so for a job just being recorded as finished, once it is. |
 | `GET` | `/openapi.json` | The API's OpenAPI document: [`openapi.json`](openapi.json) as committed, as `application/json`. Needs a key by default; `OPENAPI_ENDPOINT` makes it public or turns it off (see [OpenAPI document](#openapi-document)). |
+| `GET` | `/metrics` | This instance's metrics, as Prometheus text. Needs a key by default; `METRICS_ENDPOINT` makes it public or turns it off (see [Metrics](#metrics)). |
 | `GET` | `/healthz` | Liveness. |
 | `GET` | `/readyz` | Readiness: `200 {"ready": true}` when the instance can take and finish jobs, `503 {"ready": false, "reason": …}` when it can't. No key needed. See [Readiness](#readiness). |
 
@@ -331,6 +332,45 @@ Callback URLs come from tenants, so the server guards them more strictly than in
 - **A full queue is still ready**: a submit then gets its `503` or `429` (see [Refusals](#refusals)), but the instance's jobs must still be reachable by their ids. Use `GET /status` for capacity.
 - **No key**, like `/healthz`: probes (a load balancer's, an orchestrator's) carry none, and the answer says nothing but the words above.
 
+### Metrics
+
+`GET /metrics` serves this instance's counters in the Prometheus text format (0.0.4), so Prometheus, or anything that reads its format, scrapes them with a key:
+
+```yaml
+scrape_configs:
+  - job_name: jobcell
+    authorization: { credentials: change-me-0123456789abcdef }   # an API key
+    static_configs: [{ targets: ["jobcell:8080"] }]
+```
+
+| Series | Type | |
+|---|---|---|
+| `jobcell_jobs_queued`, `jobcell_jobs_running` | gauge | Jobs waiting for a slot (the queue's depth), and running or uploading. |
+| `jobcell_slots`, `jobcell_queue_capacity` | gauge | `MAX_CONCURRENT_JOBS` and `MAX_QUEUED_JOBS`. |
+| `jobcell_idle_workers` | gauge | Worker mode only: workers ready for a job. |
+| `jobcell_build_info{version}` | gauge | `1`, with the server's version. |
+| `jobcell_jobs_submitted_total` | counter | Jobs accepted (idempotent replays aside). |
+| `jobcell_submits_refused_total{code}` | counter | Submits refused for want of room: `jobcell.queue.full`, `jobcell.queue.tenant_full`, `jobcell.queue.webhooks_pending` (see [Refusals](#refusals)). |
+| `jobcell_jobs_finished_total{state}` | counter | Jobs that reached a final state: `succeeded`, `failed`, `cancelled`. |
+| `jobcell_jobs_failed_total{code}` | counter | Failed jobs by their failure's code: one of jobcell's (see [Failures](#failures)), `job` for any code a job gave, `none` for a job that failed without one. |
+| `jobcell_job_queue_wait_seconds` | histogram | From a job's submit (or its re-queue after a restart) to its slot. |
+| `jobcell_job_run_seconds` | histogram | From its slot to the end of its command: its inputs fetched and its command run (or until its run ended, if that came first: an input it couldn't fetch, a timeout, a cancel). |
+| `jobcell_job_upload_seconds` | histogram | From the end of its command to the end of its uploads: results, declared outputs, log. |
+| `jobcell_webhook_attempts_total{result}` | counter | Webhook attempts: `delivered`, `failed` (another status, a timeout: retried), `gone` (`410`), `refused` (not sent). |
+| `jobcell_webhook_deliveries_total{status}` | counter | Deliveries, each once, when it ends: `delivered`, or `failed` (given up). |
+| `jobcell_input_bytes_total` | counter | Bytes of inputs fetched. |
+| `jobcell_output_bytes_total{to}` | counter | Bytes uploaded: `bucket` (results, to the server's bucket) or `caller` (declared outputs). |
+
+Histograms have buckets from 1 s to a day. Counters count from the server's start, as Prometheus expects. **No label holds anything a job or a caller chose** (a job's id, its tenant, its labels, a code a job gave): every label takes a few fixed values, so the number of series stays the same however many jobs run.
+
+`METRICS_ENDPOINT` says who may get it, as `OPENAPI_ENDPOINT` does for the document, and a value other than these three refuses to start:
+
+- `auth` (the default): callers with an API key, checked as on every other route.
+- `public`: anyone who reaches the port; a key sent is not checked.
+- `off`: no one. The path answers `404`, as any path the server doesn't know does.
+
+It needs a key by default because the numbers are the instance's, across all its tenants: how busy it is, how often jobs fail and with which of jobcell's codes. They hold no tenant's data, so `public` suits a server whose port only a scraper on a trusted network reaches.
+
 ### OpenAPI document
 
 [`openapi.json`](openapi.json) describes the whole API: the Bearer scheme; every operation, with its parameters (`wait`, `Idempotency-Key`), each status it answers, and that answer's headers (`Retry-After`, `Idempotent-Replayed`) and body (every error is `{"error": "…"}`); and the webhook, under `webhooks`, with its signature headers and body. Generate clients and types, or browse it, with tools that read OpenAPI 3.1: openapi-typescript, openapi-generator, openapi-python-client, Swagger UI, Redoc. It is 3.1 only, so tools that read only 3.0 (progenitor, and others built on the `openapiv3` crate) can't read it. CI keeps each run's file as its `openapi.json` artifact.
@@ -524,6 +564,7 @@ Any other way to give the server those capabilities works too (file capabilities
 | `CALLBACK_MAX_PENDING` | `MAX_QUEUED_JOBS` + `MAX_CONCURRENT_JOBS` | Finished or cancelled jobs whose webhooks are still being delivered, at most; past it, a submit with a `callback_url` is a `503`. |
 | `CALLBACK_MAX_PENDING_PER_TENANT` | `CALLBACK_MAX_PENDING` divided by the tenants in `API_KEYS` | The same, per tenant: by default each tenant's fair share, so no group of tenants smaller than all of them can take all the room. |
 | `OPENAPI_ENDPOINT` | `auth` | Who may `GET /openapi.json`: `auth` (callers with an API key), `public` (anyone, no key) or `off` (no one: the path is unknown, `404`). See [OpenAPI document](#openapi-document). |
+| `METRICS_ENDPOINT` | `auth` | Who may `GET /metrics`: `auth`, `public` or `off`, as for `OPENAPI_ENDPOINT`. A key by default: the numbers are the instance's, across tenants. See [Metrics](#metrics). |
 | `HTTP_WORKERS` | `2` | ntex worker threads. Request handling is light; all I/O runs on a separate runtime. |
 | `LISTEN_ADDR` | `0.0.0.0:8080` | |
 | `RUST_LOG` | `info` | |
