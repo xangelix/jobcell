@@ -617,6 +617,19 @@ async fn the_server_keeps_the_document() {
     )
     .await;
     api.expect(Call::new(M::GET, "/status"), 200).await;
+    // Readiness: no key needed, as for `/healthz` (and one sent isn't checked).
+    for key in [None, Some(API_KEY)] {
+        let a = api
+            .expect(
+                Call {
+                    key,
+                    ..Call::new(M::GET, "/readyz")
+                },
+                200,
+            )
+            .await;
+        assert_eq!(a.json, json!({ "ready": true }));
+    }
 
     // Every authenticated operation without a key, and with a wrong one.
     for (method, template) in [
@@ -1014,8 +1027,22 @@ async fn the_server_keeps_the_document() {
         api.expect(c, 202).await;
     }
 
-    // The bucket fails.
+    // The bucket fails: not ready (it refuses the probe's write), and its
+    // operations fail.
     world.broken.store(true, Ordering::SeqCst);
+    let not_ready = api
+        .expect(
+            Call {
+                key: None,
+                ..Call::new(M::GET, "/readyz")
+            },
+            503,
+        )
+        .await;
+    assert_eq!(
+        not_ready.json,
+        json!({ "ready": false, "reason": "store_refused" })
+    );
     api.expect(Call::new(M::GET, "/jobs/{id}").id(&done_id), 502)
         .await;
     api.expect(Call::new(M::GET, "/jobs"), 502).await;

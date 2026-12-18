@@ -30,7 +30,7 @@ use schemars::{JsonSchema, Schema};
 use serde_json::{Map, Value, json};
 
 use crate::http::{CancelView, ErrorBody, SubmitBody};
-use crate::job::{JobPage, JobView, StatusView};
+use crate::job::{JobPage, JobView, ReadyView, StatusView};
 
 /// Where the committed document lives.
 const PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/openapi.json");
@@ -433,6 +433,20 @@ pub fn document() -> Value {
             "security": [],
             "responses": { "200": { "description": "Alive.", "content": { "text/plain": {
                 "schema": { "type": "string", "const": "ok" } } } } },
+        } },
+        "/readyz": { "get": {
+            "operationId": "readyz",
+            "summary": "Readiness",
+            "description": "Whether this instance can take jobs and finish them now: it isn't \
+                draining (told to stop), its scratch dir is there and writable, and its object \
+                store takes a write (checked at most once every 10 s, so probes don't load it). \
+                Unauthenticated, like `/healthz`, which stays the liveness check.",
+            "security": [],
+            "responses": {
+                "200": { "description": "Ready.", "content": json_body(s.response::<ReadyView>()) },
+                "503": { "description": "Not ready, and why.",
+                    "content": json_body(s.response::<ReadyView>()) },
+            },
         } },
         "/status": { "get": status(&mut s) },
         "/jobs": { "get": list(&mut s), "post": submit(&mut s) },

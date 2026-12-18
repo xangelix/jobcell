@@ -517,6 +517,35 @@ pub(crate) mod tests {
     }
 }
 
+/// What `GET /readyz` answers: whether this instance can take jobs and
+/// finish them now.
+#[derive(Serialize, Debug, PartialEq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct ReadyView {
+    pub ready: bool,
+    /// When not: why.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<ReadyReason>,
+}
+
+/// Why an instance isn't ready.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ReadyReason {
+    /// It is stopping (it was sent `SIGTERM` or `SIGINT`).
+    Draining,
+    /// Its scratch dir (`SCRATCH_DIR`) is missing, or isn't a directory.
+    ScratchMissing,
+    /// Its scratch dir isn't writable.
+    ScratchNotWritable,
+    /// Its object store didn't answer (a network error, a `5xx` or `429`,
+    /// no answer in 5 s).
+    StoreUnreachable,
+    /// Its object store answered, but didn't take a write.
+    StoreRefused,
+}
+
 /// What `GET /status` returns: enough for a client to pick the least busy
 /// instance from a list.
 #[derive(Serialize, Debug)]

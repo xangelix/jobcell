@@ -3,6 +3,7 @@
 //!
 //! ```text
 //! GET    /healthz                     no auth
+//! GET    /readyz                       no auth: 200 ready, 503 {"ready": false, "reason"}
 //! GET    /status                       -> capacity (slots, running, queued)
 //! POST   /jobs   {"params": <any json>, "inputs": [{"name", "url"}],
 //!                 "outputs": [{"name", "url"} | {"name", "multipart": {"part_size", "part_urls",
@@ -465,6 +466,26 @@ fn trace_context(req: &HttpRequest) -> Option<crate::trace::TraceContext> {
     crate::trace::from_headers(&lines("traceparent"), &lines("tracestate"))
 }
 
+/// `GET /readyz`, unauthenticated like `/healthz`: `200` when this
+/// instance can take and finish jobs, `503` with why when it can't.
+async fn readyz() -> HttpResponse {
+    let eng = engine().clone();
+    let rt = RUNTIME.get().expect("runtime initialised before serving");
+    let ready = match rt.spawn(async move { eng.ready().await }).await {
+        Ok(ready) => ready,
+        Err(e) => {
+            tracing::error!("engine task failed: {e}");
+            return err(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+        }
+    };
+    let status = if ready.ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    HttpResponse::builder(status).json(&ready)
+}
+
 async fn status(req: HttpRequest) -> HttpResponse {
     tri!(authenticate(&req));
     HttpResponse::Ok().json(&engine().status())
@@ -559,6 +580,7 @@ macro_rules! routes {
 
 routes! { openapi;
     "/healthz" => { get: async || "ok" },
+    "/readyz" => { get: readyz },
     "/status" => { get: status },
     "/jobs" => { post: submit, get: list_jobs },
     "/jobs/{id}" => { get: get_job, delete: delete_job },
@@ -567,7 +589,23 @@ routes! { openapi;
     },
 }
 
+/// Drain on the signals that stop the server (`SIGTERM`, `SIGINT`,
+/// `SIGQUIT`), as ntex receives them: `GET /readyz` answers `503` while
+/// the server finishes its requests.
+async fn drain_on_signals() {
+    use ntex::rt::signals::Signal;
+    while let Ok(signals) = ntex::rt::signals::signal().await {
+        if signals
+            .iter()
+            .any(|s| matches!(s, Signal::Term | Signal::Int | Signal::Quit))
+        {
+            engine().drain();
+        }
+    }
+}
+
 pub async fn serve(listen: &str) -> std::io::Result<()> {
+    ntex::rt::spawn_detached(drain_on_signals());
     let cfg = &engine().cfg;
     let openapi = cfg.openapi_endpoint;
     web::HttpServer::new(async move |_| web::App::new().configure(|c| configure(c, openapi)))

@@ -80,6 +80,10 @@ pub struct Config {
     /// `OPENAPI_ENDPOINT`: who may `GET /openapi.json`, if anyone.
     pub openapi_endpoint: OpenApiEndpoint,
 
+    /// How long `GET /readyz` reuses its last check of the object store
+    /// (not a setting: [`READY_CACHE`]; tests make it shorter).
+    pub ready_cache: Duration,
+
     /// Webhooks (`callback_url` on submit). `None` unless `CALLBACK_KEY_FILE`
     /// is set: without a signing key, a `callback_url` is refused.
     pub webhooks: Option<Webhooks>,
@@ -109,6 +113,10 @@ pub struct Webhooks {
     pub max_pending: Option<usize>,
     pub max_pending_per_tenant: Option<usize>,
 }
+
+/// How long `GET /readyz` reuses its last check of the object store, so
+/// that probes, however often they come, write to it at most once in this.
+pub const READY_CACHE: Duration = Duration::from_secs(10);
 
 /// The shortest webhook key accepted, in bytes (`openssl rand -hex 32` gives 64).
 const MIN_KEY_BYTES: usize = 32;
@@ -419,6 +427,7 @@ impl Config {
             max_wait: Duration::from_secs(num("MAX_WAIT_SECS", 60)?),
 
             openapi_endpoint: OpenApiEndpoint::parse(var("OPENAPI_ENDPOINT").as_deref())?,
+            ready_cache: READY_CACHE,
 
             webhooks: webhooks(job_user)?,
         };

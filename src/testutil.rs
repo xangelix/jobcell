@@ -1008,6 +1008,7 @@ pub fn config_for(
         janitor_interval: Duration::from_secs(3600),
         max_wait: Duration::from_secs(5),
         openapi_endpoint: OpenApiEndpoint::Auth,
+        ready_cache: Duration::ZERO,
         webhooks,
     }
 }

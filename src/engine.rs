@@ -27,7 +27,7 @@ use crate::fetch;
 use crate::isolation::{self, JobUser};
 use crate::job::{
     AbortEntry, AbortStatus, Callback, DeliveryStatus, DeliveryView, FileEntry, FileView, Input,
-    JobState, JobView, Manifest, Output, StatusView, now,
+    JobState, JobView, Manifest, Output, ReadyReason, ReadyView, StatusView, now,
 };
 use crate::progress;
 use crate::safefs;
@@ -161,6 +161,12 @@ pub struct Engine {
     active: Mutex<HashMap<String, Active>>,
     seq: AtomicU64,
     shutting_down: AtomicBool,
+    /// Told to stop (a signal, or `shutdown`): not ready (`GET /readyz`).
+    draining: AtomicBool,
+    /// `GET /readyz`'s last check of the object store: when, and what it
+    /// found (`None`: it took a write). Held while a check runs, so probes
+    /// that come at once share one.
+    store_ready: tokio::sync::Mutex<Option<(tokio::time::Instant, Option<ReadyReason>)>>,
     /// Fetches job inputs.
     http: reqwest::Client,
     /// Delivers outputs to callers' stores (no redirects).
@@ -515,6 +521,8 @@ impl Engine {
             active: Mutex::new(HashMap::new()),
             seq: AtomicU64::new(0),
             shutting_down: AtomicBool::new(false),
+            draining: AtomicBool::new(false),
+            store_ready: tokio::sync::Mutex::new(None),
             deliverers: Mutex::new(HashMap::new()),
             aborts: Mutex::new(HashMap::new()),
             pending_cap,
@@ -1089,6 +1097,7 @@ impl Engine {
     /// Called on SIGTERM/SIGINT. Kills running job processes but leaves their
     /// manifests as `running`, so the next start re-queues them.
     pub async fn shutdown(&self) {
+        self.drain();
         self.shutting_down.store(true, Ordering::SeqCst);
         if let Some(pool) = &self.workers {
             pool.kill_idle().await;
@@ -1115,6 +1124,74 @@ impl Engine {
         for &p in &pgids {
             signal_job(p, libc::SIGKILL);
         }
+    }
+
+    /// The server was told to stop: from now on it isn't ready.
+    pub fn drain(&self) {
+        if !self.draining.swap(true, Ordering::SeqCst) {
+            tracing::info!("draining: GET /readyz answers 503 from now on");
+        }
+    }
+
+    /// Whether this instance can take jobs and finish them now: it isn't
+    /// draining, its scratch dir is a directory it can write, and its
+    /// object store takes a write (checked at most once per
+    /// `ready_cache`, its answer shared meanwhile; within 5 s).
+    pub async fn ready(&self) -> ReadyView {
+        let reason = if self.draining.load(Ordering::SeqCst) {
+            Some(ReadyReason::Draining)
+        } else if let Some(reason) = self.scratch_ready().await {
+            Some(reason)
+        } else {
+            self.store_ready().await
+        };
+        ReadyView {
+            ready: reason.is_none(),
+            reason,
+        }
+    }
+
+    async fn scratch_ready(&self) -> Option<ReadyReason> {
+        let dir = self.cfg.scratch_dir.clone();
+        let checked = safefs::blocking(move || {
+            use std::os::unix::ffi::OsStrExt as _;
+            if !std::fs::metadata(&dir)?.is_dir() {
+                return Ok(Some(ReadyReason::ScratchMissing));
+            }
+            let path = std::ffi::CString::new(dir.as_os_str().as_bytes())
+                .map_err(std::io::Error::other)?;
+            // SAFETY: a valid C string that outlives the call.
+            let writable = unsafe { libc::access(path.as_ptr(), libc::W_OK | libc::X_OK) } == 0;
+            Ok((!writable).then_some(ReadyReason::ScratchNotWritable))
+        })
+        .await;
+        checked.unwrap_or(Some(ReadyReason::ScratchMissing))
+    }
+
+    async fn store_ready(&self) -> Option<ReadyReason> {
+        let mut last = self.store_ready.lock().await;
+        if let Some((at, reason)) = *last
+            && at.elapsed() < self.cfg.ready_cache
+        {
+            return reason;
+        }
+        let reason = match tokio::time::timeout(Duration::from_secs(5), self.store.probe()).await {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => {
+                tracing::warn!("readiness: the object store didn't take a write: {e}");
+                Some(if e.is_transient() {
+                    ReadyReason::StoreUnreachable
+                } else {
+                    ReadyReason::StoreRefused
+                })
+            }
+            Err(_) => {
+                tracing::warn!("readiness: the object store didn't answer within 5 s");
+                Some(ReadyReason::StoreUnreachable)
+            }
+        };
+        *last = Some((tokio::time::Instant::now(), reason));
+        reason
     }
 
     // ---------------------------------------------------------- internals

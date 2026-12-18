@@ -5,6 +5,7 @@
 //! jobs/{instance}/{tenant}/{job_id}/files/{name}    result files (uploaded before the final manifest)
 //! jobs/{instance}/{tenant}/{job_id}/job.log         stdout+stderr of the job command
 //! keys/{instance}/{tenant}/{sha256(key)}.json        Idempotency-Key -> job id
+//! health/{instance}                                  the readiness probe's write
 //! ```
 //!
 //! A result or log larger than the part size goes up as a multipart upload;
@@ -114,6 +115,20 @@ impl Store {
         let (tenant, id, rest) = (parts.next()?, parts.next()?, parts.next()?);
         let valid = crate::config::valid_tenant(tenant) && crate::job::is_id(&self.instance, id);
         valid.then_some((tenant, id, rest))
+    }
+
+    /// The readiness probe's object, `health/{instance}`: one per instance,
+    /// rewritten in place.
+    fn probe_key(&self) -> String {
+        format!("health/{}", self.instance)
+    }
+
+    /// Whether the bucket takes a write now (`GET /readyz`): the probe's
+    /// object, rewritten.
+    pub async fn probe(&self) -> Result<()> {
+        self.s3
+            .put_bytes(&self.probe_key(), b"ready\n".to_vec(), OCTET)
+            .await
     }
 
     /// Check the bucket is reachable, creating it if it doesn't exist.

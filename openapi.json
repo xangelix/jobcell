@@ -770,6 +770,59 @@
         },
         "type": "object"
       },
+      "ReadyReason": {
+        "description": "Why an instance isn't ready.",
+        "oneOf": [
+          {
+            "const": "draining",
+            "description": "It is stopping (it was sent `SIGTERM` or `SIGINT`).",
+            "type": "string"
+          },
+          {
+            "const": "scratch_missing",
+            "description": "Its scratch dir (`SCRATCH_DIR`) is missing, or isn't a directory.",
+            "type": "string"
+          },
+          {
+            "const": "scratch_not_writable",
+            "description": "Its scratch dir isn't writable.",
+            "type": "string"
+          },
+          {
+            "const": "store_unreachable",
+            "description": "Its object store didn't answer (a network error, a `5xx` or `429`, no answer in 5 s).",
+            "type": "string"
+          },
+          {
+            "const": "store_refused",
+            "description": "Its object store answered, but didn't take a write.",
+            "type": "string"
+          }
+        ]
+      },
+      "ReadyView": {
+        "description": "What `GET /readyz` answers: whether this instance can take jobs and finish them now.",
+        "properties": {
+          "ready": {
+            "type": "boolean"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReadyReason"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When not: why."
+          }
+        },
+        "required": [
+          "ready"
+        ],
+        "type": "object"
+      },
       "StatusView": {
         "description": "What `GET /status` returns: enough for a client to pick the least busy instance from a list.",
         "properties": {
@@ -1415,6 +1468,36 @@
           }
         },
         "summary": "This document"
+      }
+    },
+    "/readyz": {
+      "get": {
+        "description": "Whether this instance can take jobs and finish them now: it isn't draining (told to stop), its scratch dir is there and writable, and its object store takes a write (checked at most once every 10 s, so probes don't load it). Unauthenticated, like `/healthz`, which stays the liveness check.",
+        "operationId": "readyz",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReadyView"
+                }
+              }
+            },
+            "description": "Ready."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReadyView"
+                }
+              }
+            },
+            "description": "Not ready, and why."
+          }
+        },
+        "security": [],
+        "summary": "Readiness"
       }
     },
     "/status": {

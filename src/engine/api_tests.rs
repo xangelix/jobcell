@@ -724,3 +724,79 @@ async fn a_job_s_trace_context_reaches_its_command_and_logs() {
             .is_none()
     );
 }
+
+// ------------------------------------------------------------- readiness
+
+/// Ready: not draining, the scratch dir there and writable, the store
+/// taking a write; each failing says why. The store's check is reused for
+/// `ready_cache`, however many probes come.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readiness_says_why_not() {
+    use crate::job::{ReadyReason, ReadyView};
+    let (s3, scratch) = (FakeS3::start(), TempDir::new());
+    let mut cfg = config(&s3, &scratch, "true");
+    cfg.ready_cache = Duration::from_secs(2);
+    let engine = start_with(cfg).await;
+    let ready = ReadyView {
+        ready: true,
+        reason: None,
+    };
+    let not = |reason| ReadyView {
+        ready: false,
+        reason: Some(reason),
+    };
+    let probes = || {
+        s3.requests()
+            .iter()
+            .filter(|r| r.method == "PUT" && r.path == "/jobcell/health/test")
+            .count()
+    };
+    assert_eq!(engine.ready().await, ready);
+    assert_eq!(engine.ready().await, ready);
+    assert_eq!(probes(), 1, "one write within ready_cache");
+    assert_eq!(s3.object("health/test").as_deref(), Some(&b"ready\n"[..]));
+
+    // The store: refusing (403), then failing (503); each check after the
+    // cache has run out.
+    let answer = Arc::new(std::sync::Mutex::new(0u16));
+    let a = answer.clone();
+    s3.inject(move |req| {
+        let status = *a.lock().unwrap();
+        (status != 0 && req.path.starts_with("/jobcell/health/"))
+            .then(|| testutil::Response::status(status).body("<Error><Code>X</Code></Error>"))
+    });
+    *answer.lock().unwrap() = 403;
+    assert_eq!(engine.ready().await, ready, "still the cached answer");
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    assert_eq!(engine.ready().await, not(ReadyReason::StoreRefused));
+    *answer.lock().unwrap() = 503;
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    assert_eq!(engine.ready().await, not(ReadyReason::StoreUnreachable));
+    *answer.lock().unwrap() = 0;
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    assert_eq!(engine.ready().await, ready);
+
+    // The scratch dir: not writable, then gone. (Root may write anywhere.)
+    use std::os::unix::fs::PermissionsExt as _;
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        std::fs::set_permissions(&scratch.0, std::fs::Permissions::from_mode(0o555)).unwrap();
+        assert_eq!(engine.ready().await, not(ReadyReason::ScratchNotWritable));
+        std::fs::set_permissions(&scratch.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::remove_dir_all(&scratch.0).unwrap();
+    assert_eq!(engine.ready().await, not(ReadyReason::ScratchMissing));
+    std::fs::create_dir_all(&scratch.0).unwrap();
+    assert_eq!(engine.ready().await, ready);
+
+    // Draining comes first, and asks nothing of the store.
+    engine.drain();
+    let before = probes();
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    assert_eq!(engine.ready().await, not(ReadyReason::Draining));
+    assert_eq!(probes(), before);
+    assert_eq!(
+        serde_json::to_value(engine.ready().await).unwrap(),
+        json!({"ready": false, "reason": "draining"})
+    );
+}
