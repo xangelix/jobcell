@@ -261,9 +261,10 @@ pub(crate) fn body_limit(cfg: &crate::config::Config) -> usize {
     const URL: usize = MAX_URL_BYTES + 32;
     const ENTRY: usize = MAX_NAME_BYTES + 64;
     const MULTIPART: usize = 128;
-    // A label, every character of its key and value escaped (`\u0061`),
-    // with its quotes, colon and comma.
-    const LABEL: usize = 6 * (crate::labels::MAX_KEY + crate::labels::MAX_VALUE) + 8;
+    // A label at its longest as JSON may write it: each character of its
+    // key escaped (`\u0061`: keys are ASCII), each of its value an escaped
+    // surrogate pair (`\ud83d\ude00`), with its quotes, colon and comma.
+    const LABEL: usize = 6 * crate::labels::MAX_KEY + 12 * crate::labels::MAX_VALUE + 8;
     cfg.max_params_bytes
         + 4096
         + cfg.max_inputs * (ENTRY + URL)
@@ -826,17 +827,35 @@ mod tests {
             "callback_url": url(0)[..2048].to_string(),
             "callback_events": ["queued", "running", "uploading", "succeeded", "failed", "cancelled"],
             "timeout_secs": u64::MAX,
-            // Every label as long as it may be, each character of its value
-            // as long as JSON writes one (`\u0001`: refused, but no longer).
-            "labels": (0..crate::labels::MAX_LABELS)
-                .map(|i| (format!("{i:0>63}"), "\u{1}".repeat(crate::labels::MAX_VALUE).into()))
-                .collect::<serde_json::Map<String, serde_json::Value>>(),
         });
-        let body = serde_json::to_vec(&body).unwrap();
+        // Every label as long as it may be, as JSON may write it at its
+        // longest: each key character escaped, each value character an
+        // escaped surrogate pair (as Python's `json.dumps` writes 😀).
+        let mut body = serde_json::to_vec(&body).unwrap();
+        let labels: Vec<String> = (0..crate::labels::MAX_LABELS)
+            .map(|i| {
+                let key: String = format!("{i:0>63}")
+                    .chars()
+                    .map(|c| format!("\\u{:04x}", c as u32))
+                    .collect();
+                format!(
+                    "\"{key}\":\"{}\"",
+                    "\\ud83d\\ude00".repeat(crate::labels::MAX_VALUE)
+                )
+            })
+            .collect();
+        body.pop();
+        body.extend_from_slice(format!(",\"labels\":{{{}}}}}", labels.join(",")).as_bytes());
         let limit = body_limit(&cfg);
         eprintln!("the largest submit: {} bytes, limit {limit}", body.len());
         assert!(body.len() <= limit, "{} > {limit}", body.len());
         let parsed: SubmitBody = serde_json::from_slice(&body).unwrap();
+        let labels = crate::labels::parse(parsed.labels.clone()).expect("valid labels");
+        assert!(
+            labels
+                .values()
+                .all(|v| v == &"😀".repeat(crate::labels::MAX_VALUE))
+        );
         let parts: usize = parsed
             .outputs
             .iter()
