@@ -122,7 +122,7 @@ The progress is the job's own JSON, but for these fields of an object, which are
 | `fraction` | A number from 0 to 1. With both `done` and `total`, and `total` above 0, the server works it out, `done / total`, and shows that, whatever the job wrote: a client has one number to draw, and there is no `percent`. |
 | `message` | A string, for people. |
 
-- Every other field is the job's, passed through as it is (`stage` above), and so is a progress that isn't an object.
+- Every other field is the job's, passed through as it is (`stage` above), and so is a progress that isn't an object (but `null`, which is no progress).
 - A typed field that is `null` counts as absent. One that isn't what its type says is left out (with `done` above `total`, both are), and the server logs one line that says which field and why, never any of the progress. The job never fails over its progress. A file that isn't valid JSON shows no progress.
 - `GET /jobs/{id}?wait=60&wake=progress` ends its long-poll as soon as the progress changes (as soon as `progress_updated_at` moves), not only the state, so a client can follow it with one request open at a time. Without `wake`, a long-poll waits for the state, as ever.
 - While the server fetches a job's inputs, before its command runs, the progress is the fetch's, in bytes: `{"message": "fetching input 1/2 (audio.flac)", "done": 52428800, "total": 209715200, "unit": "bytes", "fraction": 0.25}` (`total` once the input's length is known).

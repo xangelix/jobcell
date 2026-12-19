@@ -35,9 +35,13 @@ pub struct Tracked {
 
 /// The progress a job's file holds: its JSON with its typed fields
 /// checked ([`checked`]). `None` when it isn't JSON (as before typed
-/// fields: an unreadable file shows no progress).
+/// fields: an unreadable file shows no progress), or is `null` (no
+/// progress, as a typed field that is `null` is none).
 pub fn read(bytes: &[u8]) -> Option<Value> {
-    serde_json::from_slice(bytes).ok().map(checked)
+    serde_json::from_slice(bytes)
+        .ok()
+        .filter(|v: &Value| !v.is_null())
+        .map(checked)
 }
 
 /// `value` with its typed fields checked. Anything but an object is passed
@@ -311,6 +315,8 @@ mod tests {
             assert_eq!(of(v.clone()), v);
         }
         assert_eq!(read(b"not json"), None);
+        assert_eq!(read(b"null"), None, "null is no progress");
+        assert_eq!(read(b" null\n"), None);
         assert_eq!(
             read(br#"{"message": "x", "fraction": 0.5}"#),
             Some(json!({"message": "x", "fraction": 0.5}))
