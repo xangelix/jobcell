@@ -775,7 +775,7 @@
         "oneOf": [
           {
             "const": "draining",
-            "description": "It is stopping (it was sent `SIGTERM` or `SIGINT`).",
+            "description": "It is stopping (it was sent `SIGTERM`, `SIGINT` or `SIGQUIT`, or is shutting down).",
             "type": "string"
           },
           {
@@ -1124,7 +1124,7 @@
             }
           },
           {
-            "description": "The page after the last: the previous page's `next_cursor`, as it is (with `limit`, and the same filters). One the server didn't give is a `400` (`jobcell.query.cursor`).",
+            "description": "The page after the last: the previous page's `next_cursor`, as it is (with `limit`, and the same filters). One that isn't in the form the server gives is a `400` (`jobcell.query.cursor`).",
             "in": "query",
             "name": "cursor",
             "required": false,

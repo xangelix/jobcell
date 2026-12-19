@@ -121,7 +121,8 @@ pub fn parse(query: &str) -> Result<Query, Refused> {
                 q.cursor = Some(decode(&value).ok_or_else(|| {
                     (
                         Refusal::Cursor,
-                        "cursor is not one this server gave (pass next_cursor as it is)".into(),
+                        "cursor is not a cursor of this server's (pass next_cursor as it is)"
+                            .into(),
                     )
                 })?);
             }
@@ -292,7 +293,7 @@ mod tests {
             assert_eq!(refusal, Refusal::Cursor, "{bad}");
             assert_eq!(
                 msg,
-                "cursor is not one this server gave (pass next_cursor as it is)"
+                "cursor is not a cursor of this server's (pass next_cursor as it is)"
             );
         }
         // Another version byte is not a cursor of this one.

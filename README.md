@@ -161,7 +161,7 @@ curl -s -H "Authorization: Bearer $KEY" "localhost:8080/jobs?state=failed&label=
 
 - **Order.** Jobs are in the order of their ids, newest first. A job id is a UUIDv7, whose first bits are the time it was made in milliseconds, so that is the order the jobs were made in, and no two jobs tie.
 - **Stable pages.** A cursor is the place after a page's last job, and the next page holds the jobs after it. So a job made while you page (newer than every job listed) never shows up on a later page, and one that expires or is deleted meanwhile only leaves its page shorter: every job that is there throughout is listed exactly once, in order. Start again without a cursor to see the new ones.
-- **Opaque.** Pass `next_cursor` back as it is, with the same `limit` and filters; its form may change. It holds nothing the page doesn't show. One the server didn't give is a `400` (`jobcell.query.cursor`), and a cursor without `limit` is one too (`jobcell.query.invalid`).
+- **Opaque.** Pass `next_cursor` back as it is, with the same `limit` and filters; its form may change. It holds nothing the page doesn't show: only the place of the page's last job, so a cursor made up to look like one only starts a page at some place among the caller's own jobs. One that isn't in the form the server gives is a `400` (`jobcell.query.cursor`), and a cursor without `limit` is one too (`jobcell.query.invalid`).
 - `next_cursor` is `null` on the last page. A page that is full while jobs are left that may match has one, so the page after it may be empty.
 - A filter that isn't valid (an unknown state, a bound that isn't a unix second, a `label` that isn't `key:value`), a `limit` out of range, or a parameter that takes one value given twice, is a `400` (`jobcell.query.invalid`, see [Refusals](#refusals)). Other parameters are passed over, as before.
 
@@ -240,7 +240,7 @@ Some refused requests say why for programs too: beside `error`, the error's body
 | `jobcell.submit.timeout_secs` | `400` | `false` | A submit's `timeout_secs` is 0, or above `JOB_TIMEOUT_SECS`. |
 | `jobcell.submit.labels` | `400` | `false` | A submit's `labels` aren't valid (see [Labels](#labels)). |
 | `jobcell.query.invalid` | `400` | `false` | A query parameter that isn't valid: `wake` other than `state` or `progress`; a `GET /jobs` filter, `limit` or a parameter given twice that takes one value; a `cursor` without `limit`. |
-| `jobcell.query.cursor` | `400` | `false` | A `GET /jobs` `cursor` that isn't one the server gave (see [Listing](#listing)). |
+| `jobcell.query.cursor` | `400` | `false` | A `GET /jobs` `cursor` that isn't in the form the server gives (see [Listing](#listing)). |
 
 `retryable` says whether the same request, unchanged, may be taken later; `false`, that it has to change. Every other error has `error` alone, as before.
 

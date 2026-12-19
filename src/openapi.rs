@@ -281,8 +281,8 @@ fn list(s: &mut Schemas) -> Value {
             query("limit", "A page of at most this many jobs, rather than every one.",
                 json!({ "type": "integer", "minimum": 1, "maximum": crate::listing::MAX_LIMIT })),
             query("cursor", "The page after the last: the previous page's `next_cursor`, \
-                as it is (with `limit`, and the same filters). One the server didn't give is \
-                a `400` (`jobcell.query.cursor`).", json!({ "type": "string" })),
+                as it is (with `limit`, and the same filters). One that isn't in the form the \
+                server gives is a `400` (`jobcell.query.cursor`).", json!({ "type": "string" })),
         ],
         "responses": with(errors(&["400", "401", "500", "502"]), json!({
             "200": {

@@ -218,7 +218,7 @@ pub enum Refusal {
     Query,
     /// A submit's `labels` aren't valid.
     Labels,
-    /// A `cursor` that isn't one the server gave.
+    /// A `cursor` that isn't in the form the server gives.
     Cursor,
 }
 

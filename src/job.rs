@@ -533,7 +533,8 @@ pub struct ReadyView {
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ReadyReason {
-    /// It is stopping (it was sent `SIGTERM` or `SIGINT`).
+    /// It is stopping (it was sent `SIGTERM`, `SIGINT` or `SIGQUIT`, or is
+    /// shutting down).
     Draining,
     /// Its scratch dir (`SCRATCH_DIR`) is missing, or isn't a directory.
     ScratchMissing,
