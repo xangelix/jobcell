@@ -174,7 +174,7 @@ pub struct Engine {
     /// Serializes submits that carry an `Idempotency-Key`, so two racing
     /// submits with one key create one job.
     keyed_submits: tokio::sync::Mutex<()>,
-    /// With `MAX_QUEUED_JOBS_PER_TENANT`: each tenant's jobs being created,
+    /// Each tenant's jobs being created (their manifests being written),
     /// which count as queued until they are. Locked after `active`.
     creating: Mutex<HashMap<String, usize>>,
     /// `JOB_MODE=worker` only.
@@ -835,39 +835,42 @@ impl Engine {
     /// Room for one more job in the queue: fewer than `MAX_QUEUED_JOBS`
     /// beyond the running ones, and with `MAX_QUEUED_JOBS_PER_TENANT`,
     /// fewer of the tenant's own jobs waiting for a slot than that. The
-    /// tenant's room is reserved until the job is queued (the guard
-    /// returned), so submits made at once can't all take the last of it.
-    fn room_in_the_queue(&self, tenant: &str) -> Result<Option<Reserved<'_>>, EngineError> {
+    /// room is reserved until the job is queued (the guard returned): the
+    /// jobs being created count as queued, so submits made at once can't
+    /// all take the last of it.
+    fn room_in_the_queue(&self, tenant: &str) -> Result<Reserved<'_>, EngineError> {
         let active = self.active.lock().unwrap();
-        if active.len() >= self.cfg.max_queued_jobs + self.cfg.max_concurrent_jobs {
+        let mut creating = self.creating.lock().unwrap();
+        let all_creating: usize = creating.values().sum();
+        if active.len() + all_creating >= self.cfg.max_queued_jobs + self.cfg.max_concurrent_jobs {
             return Err(EngineError::Refused(
                 Refusal::QueueFull,
                 "queue full, retry later".into(),
             ));
         }
-        let Some(cap) = self.cfg.max_queued_jobs_per_tenant else {
-            return Ok(None);
-        };
-        let mut creating = self.creating.lock().unwrap();
-        let queued = active
-            .values()
-            .filter(|a| a.tenant == tenant && a.cell.manifest.borrow().state == JobState::Queued)
-            .count();
-        let reserved = creating.get(tenant).copied().unwrap_or(0);
-        if queued + reserved >= cap {
-            return Err(EngineError::Refused(
-                Refusal::TenantQueueFull,
-                format!(
-                    "this tenant has {cap} jobs queued already (MAX_QUEUED_JOBS_PER_TENANT), \
-                     retry later"
-                ),
-            ));
+        if let Some(cap) = self.cfg.max_queued_jobs_per_tenant {
+            let queued = active
+                .values()
+                .filter(|a| {
+                    a.tenant == tenant && a.cell.manifest.borrow().state == JobState::Queued
+                })
+                .count();
+            let reserved = creating.get(tenant).copied().unwrap_or(0);
+            if queued + reserved >= cap {
+                return Err(EngineError::Refused(
+                    Refusal::TenantQueueFull,
+                    format!(
+                        "this tenant has {cap} jobs queued already \
+                         (MAX_QUEUED_JOBS_PER_TENANT), retry later"
+                    ),
+                ));
+            }
         }
         *creating.entry(tenant.to_string()).or_default() += 1;
-        Ok(Some(Reserved {
+        Ok(Reserved {
             creating: &self.creating,
             tenant: tenant.to_string(),
-        }))
+        })
     }
 
     /// Whether a new job with a webhook may be accepted. Jobs that only wait

@@ -875,3 +875,36 @@ async fn the_metrics_count_jobs() {
         "{text}"
     );
 }
+
+/// `MAX_QUEUED_JOBS` holds however many submits come at once: the jobs
+/// being created count as queued until they are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_queue_bound_holds_under_concurrent_submits() {
+    let (s3, bin, scratch) = (FakeS3::start(), TempDir::new(), TempDir::new());
+    let cmd = script(&bin, "sleepy", "#!/bin/sh\nexec sleep 30\n");
+    let mut cfg = config(&s3, &scratch, &cmd);
+    (cfg.max_concurrent_jobs, cfg.max_queued_jobs) = (1, 2);
+    let engine = start_with(cfg).await;
+    let all: Vec<_> = (0..12)
+        .map(|_| {
+            let engine = engine.clone();
+            tokio::spawn(async move { engine.submit(TENANT, Submission::default(), None).await })
+        })
+        .collect();
+    let (mut accepted, mut refused) = (Vec::new(), 0);
+    for job in all {
+        match job.await.unwrap() {
+            Ok(s) => accepted.push(s.view.id),
+            Err(EngineError::Refused(Refusal::QueueFull, _)) => refused += 1,
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+    assert_eq!(
+        (accepted.len(), refused),
+        (3, 9),
+        "one running and two queued"
+    );
+    for id in &accepted {
+        engine.cancel(TENANT, id).await.unwrap();
+    }
+}
