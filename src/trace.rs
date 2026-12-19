@@ -338,6 +338,19 @@ mod tests {
         assert!(check_tracestate(&format!("k={}", "v".repeat(256))).is_ok());
         assert!(check_tracestate(&format!("{}=v", "k".repeat(256))).is_ok());
         assert!(check_tracestate(&format!("{}=v", "k".repeat(257))).is_err());
+        // At most 512 characters, whatever its members: three valid ones
+        // of 202 characters are too long together, and dropped.
+        let member = |k: &str, n: usize| format!("{k}={}", "v".repeat(n));
+        let long = [member("a", 200), member("b", 200), member("c", 200)].join(",");
+        assert_eq!(long.len(), 608);
+        assert_eq!(
+            check_tracestate(&long),
+            Err("it is longer than 512 characters")
+        );
+        let exact = [member("a", 254), member("b", 253)].join(",");
+        assert_eq!(exact.len(), MAX_TRACESTATE);
+        assert_eq!(check_tracestate(&exact), Ok(()));
+        assert_eq!(from_headers(&[GOOD], &[&long]).unwrap().tracestate, None);
     }
 
     #[test]
